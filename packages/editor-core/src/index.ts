@@ -1,6 +1,6 @@
 /* Editor core: the backend contract, both backends, and the
  * display tokenizer, extracted from the vanilla frontend so the
- * React app consumes them as a package. */
+ * Svelte app consumes them as a package. */
 
 import { createMemoryBackend } from "./memory";
 import { createTauriBackend, hasTauri } from "./tauri";
