@@ -743,12 +743,29 @@ export class EditorStore {
       this.#setMessage("");
       await this.#applyStats(stats, { outline: true });
     }
-    /* A save-as into the workspace tree appears without
-     * reopening the directory. */
-    const separator = path.includes("\\") ? "\\" : "/";
-    const parent = path.slice(0, path.lastIndexOf(separator));
-    if (parent && this.directoryEntries[parent]) {
-      await this.#refreshListing(parent);
+    /* A save-as into the workspace tree appears in Files
+     * without reopening the directory: refresh every ancestor
+     * listing up to the workspace root and expand the chain,
+     * so a file created in a collapsed folder is visible, not
+     * merely present on disk. */
+    /* The backend may resolve the chosen name against the
+     * workspace (the preview does), so trust the saved path. */
+    const savedPath = stats.path ?? path;
+    if (this.workspacePath && savedPath.startsWith(this.workspacePath)) {
+      const separator = savedPath.includes("\\") ? "\\" : "/";
+      const ancestors: string[] = [];
+      let parent = savedPath.slice(0, savedPath.lastIndexOf(separator));
+      while (parent.length >= this.workspacePath.length) {
+        ancestors.unshift(parent);
+        if (parent === this.workspacePath) break;
+        parent = parent.slice(0, parent.lastIndexOf(separator));
+      }
+      for (const ancestor of ancestors) {
+        await this.#refreshListing(ancestor).catch(() => undefined);
+      }
+      this.expandedDirectories = [
+        ...new Set([...this.expandedDirectories, ...ancestors]),
+      ];
     }
     if (closeAfter) await this.#closeNow(id, false);
   }

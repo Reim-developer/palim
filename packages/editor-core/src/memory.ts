@@ -375,9 +375,22 @@ export function createMemoryBackend(
       doc.encoding,
     );
 
+  /* A saved document joins the picked-directory tree, so a
+   * file created in the preview shows in Files like a picked
+   * one and can be reopened from there. */
+  const registerVirtualFile = (doc: MemoryDocument): void => {
+    if (!doc.path || settingsScopeOf(doc.path)) return;
+    if (typeof File === "undefined") return;
+    virtualFiles.set(
+      doc.path,
+      new File([doc.savedBytes.buffer as ArrayBuffer], doc.name),
+    );
+  };
+
   const markSaved = (doc: MemoryDocument): void => {
     doc.savedBytes = encodeDocument(doc);
     doc.dirty = false;
+    registerVirtualFile(doc);
     const scope = doc.path === null ? null : settingsScopeOf(doc.path);
     if (scope) {
       settingsText[scope] = doc.lines.join("\n");
@@ -509,8 +522,18 @@ export function createMemoryBackend(
       markSaved(doc);
       return stats(doc);
     },
-    async saveAs(id: number, path: string): Promise<Stats> {
+    async saveAs(id: number, rawPath: string): Promise<Stats> {
       const doc = byId(id);
+      /* A bare name saved while a directory is open belongs to
+       * that workspace, so the new file appears in its tree
+       * instead of vanishing from Files. */
+      const path =
+        workspaceRoot &&
+        !rawPath.startsWith(`${workspaceRoot}/`) &&
+        !rawPath.includes("://") &&
+        !settingsScopeOf(rawPath)
+          ? `${workspaceRoot}/${rawPath.replace(/^\/+/, "")}`
+          : rawPath;
       const owner = docs.find(
         (entry) => entry.id !== id && entry.path === path,
       );
@@ -524,6 +547,7 @@ export function createMemoryBackend(
       doc.name = path.split(/[\\/]/).pop() || path;
       doc.savedBytes = savedBytes;
       doc.dirty = false;
+      registerVirtualFile(doc);
       const scope = settingsScopeOf(path);
       if (scope) {
         settingsText[scope] = doc.lines.join("\n");

@@ -240,6 +240,20 @@ describe("memory backend", () => {
     ).rejects.toThrow("already open");
   });
 
+  it("lists a newly saved file in its directory tree", async () => {
+    const backend = createMemoryBackend();
+    const untitled = await backend.newDocument();
+    await backend.insert(untitled.id, 0, 0, "draft");
+    await backend.saveAs(untitled.id, "notes/draft.md");
+    const listing = await backend.listDirectory("notes");
+    expect(listing.entries.map((entry) => entry.name)).toEqual([
+      "draft.md",
+    ]);
+    await backend.close(untitled.id, false);
+    const reopened = await backend.open("notes/draft.md");
+    expect(await backend.getLines(reopened.id, 0, 1)).toEqual(["draft"]);
+  });
+
   it("closes documents by id and lists the rest in tab order", async () => {
     const backend = createMemoryBackend(seed("note"));
     const untitled = await backend.newDocument();

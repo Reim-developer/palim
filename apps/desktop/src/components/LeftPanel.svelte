@@ -49,6 +49,16 @@
     return rows;
   });
 
+  /* Open documents the tree cannot show yet: untitled files
+   * have no path, and before a directory is opened there is
+   * no tree at all. A newly created file belongs in Files
+   * from the moment it exists, not only after save-as. */
+  const openDocuments = $derived(
+    editor.docs.filter(
+      (doc) => doc.path === null || editor.workspacePath === null,
+    ),
+  );
+
   function dirtyAt(path: string): boolean {
     /* The active document's dirty state is in its tab and the
      * status bar; the tree dot is for the other documents. */
@@ -88,6 +98,24 @@
   </div>
 
   <section class="panel-body" hidden={editor.panel !== "files"}>
+    {#if openDocuments.length > 0}
+      <div class="tree open-documents">
+        {#each openDocuments as doc (doc.id)}
+          <button
+            type="button"
+            class="tree-row"
+            class:selected={editor.stats?.id === doc.id}
+            title={doc.path ?? doc.name}
+            onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
+          >
+            <span class="twisty"></span>
+            <Icon name="file" class="node-icon file" />
+            <span>{doc.name}</span>
+            {#if doc.dirty}<span class="dirty-dot" title="Unsaved"></span>{/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if editor.workspacePath}
       <div class="tree">
         <button
@@ -142,7 +170,7 @@
       </div>
     {:else}
       <div class="tree-empty">
-        <p>No directory open.</p>
+        {#if openDocuments.length === 0}<p>No directory open.</p>{/if}
         <button
           class="text-btn"
           onclick={() => void editor.openDirectory().then(focusEditor)}

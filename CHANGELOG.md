@@ -74,3 +74,7 @@
 - Errors are light corner notifications in the VS Code manner
   instead of truncated sticky status-bar text; confirmation
   dialogs are in-app and lose the heavy backdrop and shadow.
+- A newly created file shows in Files immediately: untitled
+  documents are listed there, and save-as into the workspace
+  refreshes and expands the ancestor chain so the file is
+  visible in the tree.

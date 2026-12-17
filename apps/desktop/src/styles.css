@@ -656,6 +656,8 @@ kbd {
 .scroll-mark.diagnostic { background: var(--red); }
 .scroll-mark.diagnostic.warning { background: var(--yellow); }
 
+.open-documents { padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line-soft); }
+
 /* ---------- notifications ---------- */
 .notifications {
   position: fixed; right: 14px; bottom: 40px; z-index: 45;
