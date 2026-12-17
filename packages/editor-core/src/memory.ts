@@ -24,6 +24,7 @@ import {
   encodeText,
 } from "./encoding";
 import { MAX_IMAGE_BYTES, imageDataUrl, imageMimeForName } from "./image";
+import { inspectImage } from "./image-info";
 import { ENCODINGS, FIND_LIMIT } from "./types";
 import type { Detection } from "./encoding";
 import type {
@@ -483,6 +484,7 @@ export function createMemoryBackend(
         mime: doc.imageMime,
         dataUrl: imageDataUrl(doc.imageMime, doc.savedBytes),
         bytes: doc.savedBytes.length,
+        info: await inspectImage(doc.savedBytes, doc.imageMime),
       };
     },
     async insert(

@@ -31,6 +31,7 @@ import type {
   Stats,
   TailPollResult,
 } from "./types";
+import { inspectImageBase64 } from "./image-info";
 
 interface TauriBridge {
   core: {
@@ -138,7 +139,15 @@ export function createTauriBackend(): TauriBackend {
         "get_image_data",
         { id },
       );
-      return { mime: raw.mime, dataUrl: raw.data_url, bytes: raw.bytes };
+      /* Header inspection reads the payload already received
+       * for the data URL, decoding only header offsets. */
+      const payload = raw.data_url.slice(raw.data_url.indexOf(",") + 1);
+      return {
+        mime: raw.mime,
+        dataUrl: raw.data_url,
+        bytes: raw.bytes,
+        info: await inspectImageBase64(payload, raw.mime),
+      };
     },
     insert: (id: number, line: number, column: number, text: string) =>
       tracked(invoke<Stats>("insert_text", { id, line, column, text })),

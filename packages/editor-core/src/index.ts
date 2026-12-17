@@ -54,6 +54,8 @@ export {
 } from "./encoding";
 export { KEYWORDS, tokenize } from "./tokenize";
 export { MAX_IMAGE_BYTES, imageDataUrl, imageMimeForName } from "./image";
+export { inspectImage, inspectImageBase64 } from "./image-info";
+export type { ImageInfo, ImageInfoRow, ImageInfoSection } from "./image-info";
 export type { Token, TokenClass, TokenizeLanguage } from "./tokenize";
 
 /** The real core under Tauri, the in-memory preview anywhere else. */

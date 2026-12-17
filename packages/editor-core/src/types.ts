@@ -115,11 +115,14 @@ export interface DocumentSummary {
 export type EncodingMode = "reopen" | "convert";
 
 /** Image bytes for the viewer, as a data URL the webview can
- * render without network or filesystem access. */
+ * render without network or filesystem access, plus the deep
+ * header inspection (format, ICC, EXIF, structure) parsed
+ * from those same bytes. */
 export interface ImageData {
   mime: string;
   dataUrl: string;
   bytes: number;
+  info: import("./image-info").ImageInfo;
 }
 
 /** Settings scope: user (~/.palim) or workspace (<root>/.palim). */
