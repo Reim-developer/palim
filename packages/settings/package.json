@@ -1,0 +1,20 @@
+{
+    "dependencies": {
+        "@palim/keybindings": "workspace:*"
+    },
+    "exports": {
+        ".": "./src/index.ts",
+        "./settings.schema.json": "./settings.schema.json"
+    },
+    "main": "./src/index.ts",
+    "name": "@palim/settings",
+    "private": true,
+    "scripts": {
+        "test": "vitest run",
+        "typecheck": "tsc --noEmit"
+    },
+    "sideEffects": false,
+    "type": "module",
+    "types": "./src/index.ts",
+    "version": "0.1.0"
+}

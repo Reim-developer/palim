@@ -9,6 +9,7 @@ import {
   isSequence,
   mergeBindings,
   normalizeKeys,
+  validateKeys,
 } from "./index";
 import type { KeyBinding, KeyEventLike } from "./index";
 
@@ -223,5 +224,33 @@ describe("mergeBindings", () => {
     expect(DEFAULT_BINDINGS.find((b) => b.command === "save")?.keys).toBe(
       "ctrl+s",
     );
+  });
+});
+
+describe("validateKeys", () => {
+  it("accepts chords, sequences, named keys, and function keys", () => {
+    for (const keys of [
+      "ctrl+k",
+      "ctrl+shift+z",
+      "space e",
+      "g g",
+      "G",
+      ",",
+      "escape",
+      "shift+tab",
+      "f5",
+      "ctrl+f12",
+    ]) {
+      expect(validateKeys(keys), keys).toBeNull();
+    }
+  });
+
+  it("names the problem in unusable bindings", () => {
+    expect(validateKeys("")).toContain("empty");
+    expect(validateKeys("ctrl+banana+k")).toContain("not a modifier");
+    expect(validateKeys("banana")).toContain("not a key name");
+    expect(validateKeys("ctrl+ctrl+k")).toContain("repeats");
+    expect(validateKeys("ctrl+")).toContain("empty part");
+    expect(validateKeys("a b c d")).toContain("at most three");
   });
 });

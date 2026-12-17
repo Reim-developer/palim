@@ -236,6 +236,65 @@ export function normalizeKeys(keys: string): string {
   return normalized.join(" ");
 }
 
+/* Named keys a binding may use beside single characters. The
+ * event normalizer can produce more (dead keys, media keys), but a
+ * stored binding naming one is a typo, not a feature. */
+const BINDABLE_NAMED_KEYS: ReadonlySet<string> = new Set([
+  "space",
+  "escape",
+  "enter",
+  "tab",
+  "backspace",
+  "delete",
+  "home",
+  "end",
+  "pageup",
+  "pagedown",
+  "arrowleft",
+  "arrowright",
+  "arrowup",
+  "arrowdown",
+]);
+
+/**
+ * Why a stored keys string is not a usable binding, or null when
+ * it is. Settings diagnostics surface this verbatim, so messages
+ * name the offending chord: unknown modifier, duplicated
+ * modifier, unknown named key ("banana" is not a key), or an
+ * empty sequence.
+ */
+export function validateKeys(keys: string): string | null {
+  const chords = keys.trim().split(/\s+/).filter(Boolean);
+  if (chords.length === 0) return "keys must not be empty";
+  if (chords.length > 3) return "a binding is at most three chords";
+  for (const chord of chords) {
+    const parts = chord.split("+");
+    if (parts.some((part) => part === "")) {
+      return `"${chord}" has an empty part`;
+    }
+    const key = parts[parts.length - 1] ?? "";
+    const modifiers = parts.slice(0, -1).map((part) => part.toLowerCase());
+    for (const modifier of modifiers) {
+      if (!["ctrl", "alt", "shift", "meta"].includes(modifier)) {
+        return `"${modifier}" is not a modifier (ctrl, alt, shift)`;
+      }
+    }
+    const canonical = modifiers.map((modifier) =>
+      modifier === "meta" ? "ctrl" : modifier,
+    );
+    if (new Set(canonical).size !== canonical.length) {
+      return `"${chord}" repeats a modifier`;
+    }
+    if (key.length > 1) {
+      const named = NAMED_KEYS[key.toLowerCase()] ?? key.toLowerCase();
+      if (!BINDABLE_NAMED_KEYS.has(named) && !/^f([1-9]|1\d|2[0-4])$/.test(named)) {
+        return `"${key}" is not a key name`;
+      }
+    }
+  }
+  return null;
+}
+
 /** True for "space e" and "g g"; false for "space", "ctrl+k", "". */
 export function isSequence(keys: string): boolean {
   return keys.trim().split(/\s+/).filter(Boolean).length > 1;

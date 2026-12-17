@@ -1,0 +1,260 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { COMMAND_IDS } from "@palim/keybindings";
+import {
+  SETTINGS_SCHEMA,
+  SETTINGS_TEMPLATE,
+  clearKeyBindingsInText,
+  isSettingsPath,
+  mergeSettings,
+  parseSettings,
+  setEditorSettingInText,
+  setKeyBindingInText,
+} from "./index";
+
+describe("parseSettings", () => {
+  it("parses JSONC comments and trailing commas", () => {
+    const parsed = parseSettings(`{
+      // my bindings
+      "editor": { "tabSize": 2, },
+      /* block
+         comment */
+      "keyBindings": [
+        { "command": "palette", "keys": "ctrl+p", },
+      ],
+    }`);
+    expect(parsed.validSyntax).toBe(true);
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.editor).toEqual({ tabSize: 2 });
+    expect(parsed.keyBindings).toEqual([{ command: "palette", keys: "ctrl+p" }]);
+  });
+
+  it("treats empty and comment-only files as no overrides", () => {
+    for (const text of ["", "  \n", "// nothing yet\n"]) {
+      const parsed = parseSettings(text);
+      expect(parsed.validSyntax).toBe(true);
+      expect(parsed.diagnostics).toEqual([]);
+      expect(parsed.keyBindings).toEqual([]);
+    }
+    expect(parseSettings(SETTINGS_TEMPLATE).diagnostics).toEqual([]);
+  });
+
+  it("suggests the intended field on a typo and keeps valid entries", () => {
+    const parsed = parseSettings(`{
+      "keyBinding": [],
+      "editor": { "tabsize": 2, "insertSpaces": false },
+      "keyBindings": [{ "command": "save", "keys": "ctrl+w" }],
+    }`);
+    const messages = parsed.diagnostics.map((d) => d.message);
+    expect(messages).toContain(
+      'Unknown setting "keyBinding". Did you mean "keyBindings"?',
+    );
+    expect(messages).toContain(
+      'Unknown editor setting "tabsize". Did you mean "tabSize"?',
+    );
+    expect(parsed.diagnostics[0]?.suggestion).toBe("keyBindings");
+    /* One typo does not disable the rest of the file. */
+    expect(parsed.editor).toEqual({ insertSpaces: false });
+    expect(parsed.keyBindings).toEqual([{ command: "save", keys: "ctrl+w" }]);
+  });
+
+  it("underlines the typo at its line and column", () => {
+    const text = '{\n    "keyBinding": []\n}';
+    const [diagnostic] = parseSettings(text).diagnostics;
+    expect(diagnostic?.line).toBe(1);
+    expect(diagnostic?.column).toBe(4);
+    expect(text.slice(diagnostic?.start, diagnostic?.end)).toBe('"keyBinding"');
+  });
+
+  it("reports unknown commands, fields, scopes, and bad keys", () => {
+    const parsed = parseSettings(`{
+      "keyBindings": [
+        { "command": "pallete", "keys": "ctrl+p" },
+        { "command": "save", "key": "ctrl+w" },
+        { "command": "undo", "keys": "banana" },
+        { "command": "redo", "keys": "ctrl+y", "scope": "globel" },
+        { "command": "find", "keys": 7 },
+        { "keys": "ctrl+f" },
+      ],
+    }`);
+    const messages = parsed.diagnostics.map((d) => d.message).join("\n");
+    expect(messages).toContain('Unknown command "pallete". Did you mean "palette"?');
+    expect(messages).toContain('Unknown key binding field "key". Did you mean "keys"?');
+    expect(messages).toContain('Invalid keys "banana"');
+    expect(messages).toContain('Unknown scope "globel". Did you mean "global"?');
+    expect(messages).toContain('"keys" must be a string');
+    expect(messages).toContain('"command" is missing');
+    expect(parsed.keyBindings).toEqual([]);
+  });
+
+  it("reports wrong types and out-of-range values", () => {
+    const parsed = parseSettings(`{
+      "editor": { "tabSize": 99, "insertSpaces": "yes" },
+      "keyBindings": { "palette": "ctrl+p" },
+    }`);
+    const messages = parsed.diagnostics.map((d) => d.message).join("\n");
+    expect(messages).toContain('"tabSize" must be an integer from 1 to 16');
+    expect(messages).toContain('"insertSpaces" must be true or false');
+    expect(messages).toContain('"keyBindings" must be an array, not object');
+  });
+
+  it("warns on duplicate commands and conflicting keys", () => {
+    const parsed = parseSettings(`{
+      "keyBindings": [
+        { "command": "palette", "keys": "ctrl+p" },
+        { "command": "palette", "keys": "ctrl+o" },
+        { "command": "save", "keys": "ctrl+o" },
+      ],
+    }`);
+    const warnings = parsed.diagnostics.filter((d) => d.severity === "warning");
+    expect(warnings.map((d) => d.message).join("\n")).toContain(
+      'Duplicate binding for "palette"',
+    );
+    expect(warnings.map((d) => d.message).join("\n")).toContain(
+      '"ctrl+o" is also bound to "palette"',
+    );
+    /* Later entry wins at merge time. */
+    const effective = mergeSettings([{ source: "user", settings: parsed }]);
+    expect(
+      effective.keyBindings.find((b) => b.command === "palette")?.keys,
+    ).toBe("ctrl+o");
+  });
+
+  it("reports syntax errors with a position and no entries", () => {
+    const parsed = parseSettings('{ "keyBindings": [ }');
+    expect(parsed.validSyntax).toBe(false);
+    expect(parsed.keyBindings).toEqual([]);
+    expect(parsed.diagnostics[0]?.severity).toBe("error");
+    expect(parsed.diagnostics[0]?.line).toBe(0);
+
+    const unterminated = parseSettings('{ "editor": { "tabSize": "x } }');
+    expect(unterminated.validSyntax).toBe(false);
+    expect(unterminated.diagnostics[0]?.message).toContain("Unterminated string");
+  });
+
+  it("normalizes keys and honors an explicit scope", () => {
+    const parsed = parseSettings(
+      '{ "keyBindings": [{ "command": "save", "keys": "Meta+W", "scope": "normal" }] }',
+    );
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.keyBindings).toEqual([
+      { command: "save", keys: "ctrl+w", scope: "normal" },
+    ]);
+  });
+});
+
+describe("mergeSettings", () => {
+  it("applies defaults, then user, then workspace", () => {
+    const user = parseSettings(`{
+      "editor": { "tabSize": 2 },
+      "keyBindings": [{ "command": "palette", "keys": "ctrl+p" }],
+    }`);
+    const workspace = parseSettings(`{
+      "editor": { "insertSpaces": false },
+      "keyBindings": [{ "command": "palette", "keys": "ctrl+o" }],
+    }`);
+    const effective = mergeSettings([
+      { source: "user", settings: user },
+      { source: "workspace", settings: workspace },
+    ]);
+    expect(effective.editor).toEqual({ tabSize: 2, insertSpaces: false });
+    expect(effective.editorSources).toEqual({
+      tabSize: "user",
+      insertSpaces: "workspace",
+    });
+    expect(
+      effective.keyBindings.find((b) => b.command === "palette")?.keys,
+    ).toBe("ctrl+o");
+    expect(effective.bindingSources.palette).toBe("workspace");
+    /* Unlisted commands keep defaults and default provenance. */
+    expect(effective.keyBindings.find((b) => b.command === "save")?.keys).toBe(
+      "ctrl+s",
+    );
+    expect(effective.bindingSources.save).toBe("default");
+  });
+});
+
+describe("rewriting settings text", () => {
+  it("updates an existing binding in place, keeping comments", () => {
+    const text = `{
+    // keep me
+    "keyBindings": [
+        { "command": "palette", "keys": "ctrl+k" }, // palette here
+    ],
+}
+`;
+    const next = setKeyBindingInText(text, { command: "palette", keys: "ctrl+p" });
+    expect(next).toContain("// keep me");
+    expect(next).toContain("// palette here");
+    expect(parseSettings(next).keyBindings).toEqual([
+      { command: "palette", keys: "ctrl+p" },
+    ]);
+    expect(parseSettings(next).diagnostics).toEqual([]);
+  });
+
+  it("appends bindings and creates the array when absent", () => {
+    const appended = setKeyBindingInText(SETTINGS_TEMPLATE, {
+      command: "save",
+      keys: "ctrl+w",
+      scope: "global",
+    });
+    expect(parseSettings(appended).keyBindings).toEqual([
+      { command: "save", keys: "ctrl+w", scope: "global" },
+    ]);
+    expect(appended).toContain("// Palim settings");
+
+    const created = setKeyBindingInText('{ "editor": { "tabSize": 2 } }', {
+      command: "find",
+      keys: "ctrl+g",
+    });
+    expect(parseSettings(created).keyBindings).toEqual([
+      { command: "find", keys: "ctrl+g" },
+    ]);
+    expect(parseSettings(created).editor).toEqual({ tabSize: 2 });
+  });
+
+  it("sets editor values and clears bindings", () => {
+    const next = setEditorSettingInText(SETTINGS_TEMPLATE, "tabSize", 8);
+    expect(parseSettings(next).editor.tabSize).toBe(8);
+    const withBinding = setKeyBindingInText(next, {
+      command: "save",
+      keys: "ctrl+w",
+    });
+    const cleared = clearKeyBindingsInText(withBinding);
+    expect(parseSettings(cleared).keyBindings).toEqual([]);
+    expect(parseSettings(cleared).editor.tabSize).toBe(8);
+  });
+
+  it("refuses to rewrite a syntactically broken file", () => {
+    expect(() =>
+      setKeyBindingInText('{ "keyBindings": [ }', {
+        command: "save",
+        keys: "ctrl+w",
+      }),
+    ).toThrow(/syntax error/);
+  });
+});
+
+describe("schema", () => {
+  it("ships a schema file matching the built-in schema", () => {
+    const shipped = JSON.parse(
+      readFileSync(new URL("../settings.schema.json", import.meta.url), "utf8"),
+    ) as typeof SETTINGS_SCHEMA;
+    expect(shipped).toEqual(JSON.parse(JSON.stringify(SETTINGS_SCHEMA)));
+    expect(shipped.properties.keyBindings.items.properties.command.enum).toEqual([
+      ...COMMAND_IDS,
+    ]);
+  });
+
+  it("recognizes settings paths", () => {
+    expect(isSettingsPath("/home/anh/.palim/settings.json")).toBe(true);
+    expect(isSettingsPath("C:\\work\\app\\.palim\\settings.json")).toBe(true);
+    expect(isSettingsPath("/home/anh/settings.json")).toBe(false);
+    expect(isSettingsPath("/home/anh/.palim/keybindings.json")).toBe(false);
+  });
+});

@@ -1,0 +1,89 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "palim://schemas/settings.json",
+    "title": "Palim settings",
+    "description": "Palim settings (JSONC). User settings live in ~/.palim/settings.json; workspace settings in <workspace>/.palim/settings.json and override user settings.",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+        "$schema": {
+            "type": "string"
+        },
+        "editor": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "tabSize": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16,
+                    "default": 4,
+                    "description": "Spaces per tab stop when insertSpaces is on."
+                },
+                "insertSpaces": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Insert spaces instead of a tab character."
+                }
+            }
+        },
+        "keyBindings": {
+            "type": "array",
+            "description": "Key binding overrides. Later entries win; unlisted commands keep their default keys.",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "command",
+                    "keys"
+                ],
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "enum": [
+                            "palette",
+                            "save",
+                            "undo",
+                            "redo",
+                            "find",
+                            "focusMode",
+                            "settings",
+                            "panelFiles",
+                            "panelFind",
+                            "panelLayers",
+                            "panelOutline",
+                            "normalMode",
+                            "insertMode",
+                            "appendMode",
+                            "moveLeft",
+                            "moveRight",
+                            "moveUp",
+                            "moveDown",
+                            "wordForward",
+                            "wordBack",
+                            "goTop",
+                            "goBottom",
+                            "toggleSelect",
+                            "deleteChar",
+                            "undoNormal",
+                            "redoNormal",
+                            "leader"
+                        ]
+                    },
+                    "keys": {
+                        "type": "string",
+                        "description": "A chord (\"ctrl+k\") or sequence (\"space e\", \"g g\"). Modifiers: ctrl, alt, shift."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": [
+                            "global",
+                            "normal"
+                        ],
+                        "description": "global fires in every mode; normal only in Normal mode. Defaults to the command's built-in scope."
+                    }
+                }
+            }
+        }
+    }
+}

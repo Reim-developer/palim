@@ -47,6 +47,12 @@ importers:
 
   packages/keybindings: {}
 
+  packages/settings:
+    dependencies:
+      '@palim/keybindings':
+        specifier: workspace:*
+        version: link:../keybindings
+
 packages:
 
   '@esbuild/aix-ppc64@0.25.12':
