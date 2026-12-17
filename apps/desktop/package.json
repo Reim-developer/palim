@@ -3,7 +3,11 @@
         "@palim/editor-core": "workspace:*",
         "@palim/keybindings": "workspace:*",
         "@palim/settings": "workspace:*",
-        "svelte": "^5.0.0"
+        "svelte": "^5.0.0",
+        "tree-sitter-javascript": "^0.25.0",
+        "tree-sitter-python": "^0.25.0",
+        "tree-sitter-typescript": "^0.23.2",
+        "web-tree-sitter": "0.27.3"
     },
     "devDependencies": {
         "@sveltejs/vite-plugin-svelte": "^5.0.0",

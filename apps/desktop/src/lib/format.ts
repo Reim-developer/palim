@@ -49,30 +49,6 @@ export function selectionRange(
     : { start: cursor, end: anchor };
 }
 
-/** Headings and Rust-style definitions in the first window of lines. */
-export function extractOutline(lines: readonly string[]): OutlineEntry[] {
-  const outline: OutlineEntry[] = [];
-  lines.forEach((text, line) => {
-    const heading = text.match(/^(#{1,6})\s+(.*)$/);
-    if (heading?.[1] && heading[2] !== undefined) {
-      outline.push({
-        line,
-        level: heading[1].length,
-        kind: "§",
-        label: heading[2],
-      });
-      return;
-    }
-    const definition = text.match(
-      /^\s*(?:pub\s+)?(?:fn|struct|enum|trait|impl)\s+([A-Za-z_][A-Za-z0-9_]*)/,
-    );
-    if (definition?.[1]) {
-      outline.push({ line, level: 1, kind: "ƒ", label: definition[1] });
-    }
-  });
-  return outline;
-}
-
 /** Subsequence fuzzy score for the command palette; -1 is no match. */
 export function fuzzyScore(query: string, label: string): number {
   const q = query.toLowerCase();

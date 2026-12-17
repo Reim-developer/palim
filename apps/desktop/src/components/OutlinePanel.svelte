@@ -28,13 +28,17 @@
     </button>
   </div>
   <div class="panel-body">
-    {#if editor.stats && editor.stats.lines > 1000}
+    {#if editor.stats && editor.stats.lines > 10000}
       <div class="panel-note">
-        First 1,000 of {editor.stats.lines.toLocaleString()} lines.
+        First 10,000 of {editor.stats.lines.toLocaleString()} lines.
       </div>
     {/if}
     {#if editor.outline.length === 0}
-      <div class="panel-note">No Markdown headings or Rust definitions found.</div>
+      <div class="panel-note">
+        {editor.outlineSupported
+          ? "No definitions found."
+          : "No tree-sitter grammar for this file type yet."}
+      </div>
     {:else}
       {#each editor.outline as entry (entry.line + "-" + entry.label)}
         <button
@@ -43,7 +47,7 @@
           style:padding-left="{6 + (entry.level - 1) * 14}px"
           onclick={() => void editor.goTo(entry.line, 0).then(focusEditor)}
         >
-          <span class="kind" title={entry.kind === "§" ? "Heading" : "Definition"}>{entry.kind}</span>
+          <span class="kind" title="Definition">{entry.kind}</span>
           <span class="label" title={entry.label}>{entry.label}</span>
           <span class="where">{entry.line + 1}</span>
         </button>

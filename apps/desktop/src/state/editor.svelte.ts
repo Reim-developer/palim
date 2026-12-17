@@ -19,12 +19,8 @@ import { isSettingsPath } from "@palim/settings";
 import type { Diagnostic } from "@palim/settings";
 import { backend, normalizeStats } from "@/lib/backend";
 import type { DocEntry, StatsView } from "@/lib/backend";
-import {
-  charLength,
-  clamp,
-  extractOutline,
-  selectionRange,
-} from "@/lib/format";
+import { charLength, clamp, selectionRange } from "@/lib/format";
+import { extractOutline } from "@/lib/outline";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
 
 /* Editor state and every operation on it.
@@ -58,6 +54,7 @@ export type DocumentListener = (path: string, text: string | null) => void;
 export type WorkspaceListener = (path: string) => void;
 
 const FIND_RESULT_LIMIT = 200;
+const OUTLINE_LINE_LIMIT = 10000;
 
 export class EditorStore {
   stats = $state<StatsView | null>(null);
@@ -81,6 +78,8 @@ export class EditorStore {
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
   outline = $state<OutlineEntry[]>([]);
+  /** False when no tree-sitter grammar ships for the file type. */
+  outlineSupported = $state(true);
   /** Schema/syntax diagnostics for the active settings document. */
   diagnostics = $state<Diagnostic[]>([]);
   mode = $state<Mode>("insert");
@@ -185,8 +184,14 @@ export class EditorStore {
   }
 
   async #refreshOutline(stats: StatsView): Promise<void> {
-    const head = await this.#backend.getLines(stats.id, 0, Math.min(1000, stats.lines));
-    this.outline = extractOutline(head);
+    const head = await this.#backend.getLines(
+      stats.id,
+      0,
+      Math.min(OUTLINE_LINE_LIMIT, stats.lines),
+    );
+    const entries = await extractOutline(head.join("\n"), stats.path ?? stats.name);
+    this.outlineSupported = entries !== null;
+    this.outline = entries ?? [];
   }
 
   #outlineTimer: ReturnType<typeof setTimeout> | null = null;
