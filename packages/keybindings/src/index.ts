@@ -42,6 +42,8 @@ export type CommandId =
   | "findNext"
   | "findPrevious"
   | "focusMode"
+  | "filterLines"
+  | "followTail"
   | "settings"
   | "panelFiles"
   | "panelLayers"
@@ -107,6 +109,8 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "findNext",
   "findPrevious",
   "focusMode",
+  "filterLines",
+  "followTail",
   "settings",
   "panelFiles",
   "panelLayers",
@@ -151,11 +155,13 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "findNext", label: "Find next", keys: "ctrl+g", scope: "global" },
   { command: "findPrevious", label: "Find previous", keys: "ctrl+shift+g", scope: "global" },
   { command: "focusMode", label: "Focus mode", keys: "ctrl+shift+f", scope: "global" },
+  { command: "filterLines", label: "Filter lines", keys: "ctrl+shift+l", scope: "global" },
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
   { command: "panelLayers", label: "Layers panel", keys: "space l", scope: "normal" },
   { command: "panelOutline", label: "Outline panel", keys: "space o", scope: "normal" },
+  { command: "followTail", label: "Follow tail", keys: "space t", scope: "normal" },
   { command: "leader", label: "Leader", keys: "space", scope: "normal" },
   { command: "insertMode", label: "Insert mode", keys: "i", scope: "normal" },
   { command: "appendMode", label: "Append", keys: "a", scope: "normal" },

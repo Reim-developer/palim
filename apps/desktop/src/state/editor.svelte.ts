@@ -21,6 +21,7 @@ import { backend, normalizeStats } from "@/lib/backend";
 import type { DocEntry, StatsView } from "@/lib/backend";
 import { charLength, clamp, selectionRange } from "@/lib/format";
 import { extractOutline } from "@/lib/outline";
+import { treeSitterLanguage } from "@/lib/treesitter";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
 
 /* Editor state and every operation on it.
@@ -64,6 +65,16 @@ export class EditorStore {
   anchor = $state<Pos | null>(null);
   selecting = $state(false);
   lines = $state<string[]>([]);
+  /** Original line number per rendered row; identity unfiltered. */
+  rowLines = $state<number[]>([]);
+  /** Log filter bar: only matching lines render, gutter keeps
+   * original numbers. The view is read-only while filtered. */
+  filterOpen = $state(false);
+  filterQuery = $state("");
+  /** Matching-line count, or null when unfiltered. */
+  filterTotal = $state<number | null>(null);
+  /** Tail following (tail -f) for the active document. */
+  followTail = $state(false);
   matches = $state<Match[]>([]);
   matchQuery = $state("");
   findSummary = $state("");
@@ -112,6 +123,12 @@ export class EditorStore {
   selection: SelectionRange | null = $derived(
     selectionRange(this.anchor, this.cursor),
   );
+
+  /** Rows in the current view: filtered count or all lines. */
+  viewRows: number = $derived(
+    this.filterTotal ?? this.stats?.lines ?? 0,
+  );
+  filtered: boolean = $derived(this.filterTotal !== null);
 
   readonly backendKind: "tauri" | "memory";
   #backend: Backend;
@@ -163,24 +180,46 @@ export class EditorStore {
   async #refresh(mode: RefreshMode = "cursor"): Promise<void> {
     if (!this.stats) {
       this.lines = [];
+      this.rowLines = [];
       return;
     }
     const count = Math.max(1, this.viewportLines);
-    let topLine = this.topLine;
-    if (mode === "recenter") {
-      topLine = this.cursor.line - Math.floor(count / 3);
-    } else if (mode === "cursor") {
-      if (this.cursor.line < topLine) topLine = this.cursor.line;
-      if (this.cursor.line >= topLine + count) {
-        topLine = this.cursor.line - count + 1;
+    const viewRows = Math.max(1, this.viewRows);
+    let topRow = this.topLine;
+    if (mode !== "scroll") {
+      const cursorRow = this.filtered
+        ? await this.#backend.rowOfLine(this.stats.id, this.cursor.line)
+        : this.cursor.line;
+      if (cursorRow !== null) {
+        if (mode === "recenter") {
+          topRow = cursorRow - Math.floor(count / 3);
+        } else {
+          if (cursorRow < topRow) topRow = cursorRow;
+          if (cursorRow >= topRow + count) topRow = cursorRow - count + 1;
+        }
       }
     }
-    topLine = clamp(topLine, 0, Math.max(0, this.stats.lines - 1));
-    const lines = await this.#backend.getLines(this.stats.id, topLine, count);
+    topRow = clamp(topRow, 0, Math.max(0, viewRows - 1));
+    let lines: string[];
+    let rowLines: number[];
+    if (this.filtered) {
+      const rows = await this.#backend.getFilteredLines(
+        this.stats.id,
+        topRow,
+        count,
+      );
+      lines = rows.map((row) => row.text);
+      rowLines = rows.map((row) => row.line);
+    } else {
+      lines = await this.#backend.getLines(this.stats.id, topRow, count);
+      rowLines = lines.map((_, index) => topRow + index);
+    }
     const cursorLine = clamp(this.cursor.line, 0, this.stats.lines - 1);
-    const cursorText = lines[cursorLine - topLine];
-    this.topLine = topLine;
+    const cursorIndex = rowLines.indexOf(cursorLine);
+    const cursorText = cursorIndex === -1 ? undefined : lines[cursorIndex];
+    this.topLine = topRow;
     this.lines = lines;
+    this.rowLines = rowLines;
     this.cursor = {
       line: cursorLine,
       column:
@@ -191,6 +230,11 @@ export class EditorStore {
   }
 
   async #refreshOutline(stats: StatsView): Promise<void> {
+    if (!treeSitterLanguage(stats.path ?? stats.name)) {
+      this.outlineSupported = false;
+      this.outline = [];
+      return;
+    }
     const head = await this.#backend.getLines(
       stats.id,
       0,
@@ -244,6 +288,11 @@ export class EditorStore {
     this.findResults = [];
     this.currentMatch = -1;
     this.diagnostics = [];
+    this.filterOpen = false;
+    this.filterQuery = "";
+    this.filterTotal = null;
+    this.rowLines = [];
+    this.#stopFollowTail();
   }
 
   /* Edits move match positions; stale highlights would point at
@@ -397,6 +446,7 @@ export class EditorStore {
       this.topLine = saved.topLine;
     }
     this.#setMessage("");
+    await this.#backend.setFilter(raw.id, null).catch(() => undefined);
     await this.#applyStats(raw, { outline: true });
   }
 
@@ -562,6 +612,10 @@ export class EditorStore {
     this.outline = [];
     this.anchor = null;
     this.selecting = false;
+    this.filterOpen = false;
+    this.filterTotal = null;
+    this.rowLines = [];
+    this.#stopFollowTail();
   }
 
   save(): Promise<void> {
@@ -705,9 +759,18 @@ export class EditorStore {
     });
   }
 
+  /** Filtered view is read-only: editing a row whose neighbours
+   * are hidden would mislead. Returns true when blocked. */
+  #blockedByFilter(): boolean {
+    if (!this.filtered) return false;
+    this.#setMessage("Clear the filter to edit");
+    return true;
+  }
+
   undo(): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
+      if (!this.stats || this.#blockedByFilter()) return;
+      this.#stopFollowTail();
       this.#invalidateFind();
       this.anchor = null;
       this.selecting = false;
@@ -717,7 +780,8 @@ export class EditorStore {
 
   redo(): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
+      if (!this.stats || this.#blockedByFilter()) return;
+      this.#stopFollowTail();
       this.#invalidateFind();
       this.anchor = null;
       this.selecting = false;
@@ -747,7 +811,8 @@ export class EditorStore {
 
   insertText(text: string): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
+      if (!this.stats || this.#blockedByFilter()) return;
+      this.#stopFollowTail();
       this.#invalidateFind();
       const sel = this.selection;
       if (sel) {
@@ -775,7 +840,8 @@ export class EditorStore {
 
   backspace(): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
+      if (!this.stats || this.#blockedByFilter()) return;
+      this.#stopFollowTail();
       this.#invalidateFind();
       if (await this.#deleteSelection()) return;
       const { line, column } = this.cursor;
@@ -805,11 +871,12 @@ export class EditorStore {
 
   deleteChar(): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
+      if (!this.stats || this.#blockedByFilter()) return;
+      this.#stopFollowTail();
       this.#invalidateFind();
       if (await this.#deleteSelection()) return;
       const { line, column } = this.cursor;
-      const current = this.lines[line - this.topLine] ?? "";
+      const current = this.lines[this.rowLines.indexOf(line)] ?? "";
       if (column < charLength(current)) {
         const stats = await this.#backend.deleteRange(this.stats.id, 
           line,
@@ -829,16 +896,41 @@ export class EditorStore {
     return this.#enqueue(async () => {
       if (!this.stats) return;
       this.anchor = extend ? (this.anchor ?? { ...this.cursor }) : null;
-      this.cursor = {
-        line: clamp(line, 0, this.stats.lines - 1),
-        column: Math.max(0, column),
-      };
+      let target = clamp(line, 0, this.stats.lines - 1);
+      if (this.filtered && target !== this.cursor.line) {
+        /* Vertical motion steps through filtered rows. A jump
+         * past one row means top/bottom of the view. */
+        const row = await this.#backend.rowOfLine(
+          this.stats.id,
+          this.cursor.line,
+        );
+        if (row !== null) {
+          const delta = target - this.cursor.line;
+          const targetRow =
+            Math.abs(delta) > 1
+              ? delta > 0
+                ? this.viewRows - 1
+                : 0
+              : clamp(row + delta, 0, Math.max(0, this.viewRows - 1));
+          const rows = await this.#backend.getFilteredLines(
+            this.stats.id,
+            targetRow,
+            1,
+          );
+          if (rows[0]) target = rows[0].line;
+        }
+      }
+      this.cursor = { line: target, column: Math.max(0, column) };
       await this.#refresh();
     });
   }
 
   goTo(line: number, column: number): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.stats && this.filtered) {
+        const row = await this.#backend.rowOfLine(this.stats.id, line);
+        if (row === null) await this.#clearFilterLocked();
+      }
       this.cursor = { line, column };
       this.anchor = null;
       this.selecting = false;
@@ -849,39 +941,61 @@ export class EditorStore {
   wordMove(direction: 1 | -1): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
-      const lines = await this.#backend.getLines(this.stats.id, 0, this.stats.lines);
-      const flat: { line: number; column: number; ch: string }[] = [];
-      lines.forEach((text, line) => {
-        Array.from(text).forEach((ch, column) =>
-          flat.push({ line, column, ch }),
+      /* Fetch a window around the cursor, never the whole
+       * document: word motion in a huge log stays O(window).
+       * The window doubles while the target sits on its edge. */
+      let span = 200;
+      for (;;) {
+        const start = Math.max(0, this.cursor.line - span);
+        const lines = await this.#backend.getLines(
+          this.stats.id,
+          start,
+          span * 2 + 1,
         );
-        flat.push({ line, column: charLength(text), ch: "\n" });
-      });
-      let index = flat.findIndex(
-        (entry) =>
-          entry.line === this.cursor.line &&
-          entry.column === this.cursor.column,
-      );
-      if (index === -1) index = flat.length - 1;
-      const isWord = (ch: string): boolean => /[\p{L}\p{N}_]/u.test(ch);
-      if (direction > 0) {
-        while (index < flat.length - 1 && isWord(flat[index]?.ch ?? "")) {
-          index += 1;
+        const flat: { line: number; column: number; ch: string }[] = [];
+        lines.forEach((text, offset) => {
+          const line = start + offset;
+          Array.from(text).forEach((ch, column) =>
+            flat.push({ line, column, ch }),
+          );
+          flat.push({ line, column: charLength(text), ch: "\n" });
+        });
+        let index = flat.findIndex(
+          (entry) =>
+            entry.line === this.cursor.line &&
+            entry.column === this.cursor.column,
+        );
+        if (index === -1) index = flat.length - 1;
+        const isWord = (ch: string): boolean => /[\p{L}\p{N}_]/u.test(ch);
+        if (direction > 0) {
+          while (index < flat.length - 1 && isWord(flat[index]?.ch ?? "")) {
+            index += 1;
+          }
+          while (index < flat.length - 1 && !isWord(flat[index]?.ch ?? "")) {
+            index += 1;
+          }
+        } else {
+          index = Math.max(0, index - 1);
+          while (index > 0 && !isWord(flat[index]?.ch ?? "")) index -= 1;
+          while (index > 0 && isWord(flat[index - 1]?.ch ?? "")) index -= 1;
         }
-        while (index < flat.length - 1 && !isWord(flat[index]?.ch ?? "")) {
-          index += 1;
+        const target = flat[index] ?? { line: 0, column: 0 };
+        const atEdge =
+          (direction > 0 &&
+            target.line >= start + lines.length - 1 &&
+            start + lines.length < this.stats.lines) ||
+          (direction < 0 && target.line <= start && start > 0);
+        if (atEdge && span < 102400) {
+          span *= 4;
+          continue;
         }
-      } else {
-        index = Math.max(0, index - 1);
-        while (index > 0 && !isWord(flat[index]?.ch ?? "")) index -= 1;
-        while (index > 0 && isWord(flat[index - 1]?.ch ?? "")) index -= 1;
+        this.anchor = this.selecting
+          ? (this.anchor ?? { ...this.cursor })
+          : null;
+        this.cursor = { line: target.line, column: target.column };
+        await this.#refresh();
+        return;
       }
-      const target = flat[index] ?? { line: 0, column: 0 };
-      this.anchor = this.selecting
-        ? (this.anchor ?? { ...this.cursor })
-        : null;
-      this.cursor = { line: target.line, column: target.column };
-      await this.#refresh();
     });
   }
 
@@ -943,6 +1057,7 @@ export class EditorStore {
 
   cutSelection(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.#blockedByFilter()) return;
       this.#invalidateFind();
       const text = await this.#selectedText();
       if (text && navigator.clipboard) {
@@ -990,16 +1105,145 @@ export class EditorStore {
   scrollBy(deltaLines: number): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
-      this.topLine = clamp(this.topLine + deltaLines, 0, this.stats.lines - 1);
+      if (deltaLines < 0) this.#stopFollowTail();
+      this.topLine = clamp(
+        this.topLine + deltaLines,
+        0,
+        Math.max(0, this.viewRows - 1),
+      );
       await this.#refresh("scroll");
     });
   }
 
   scrollTo(topLine: number): Promise<void> {
     return this.#enqueue(async () => {
+      if (topLine < this.viewRows - this.viewportLines) {
+        this.#stopFollowTail();
+      }
       this.topLine = topLine;
       await this.#refresh("scroll");
     });
+  }
+
+  /* ------------------------------------------------------------ */
+  /* Log filter and tail following                                 */
+  /* ------------------------------------------------------------ */
+
+  openFilter(): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      this.filterOpen = true;
+      if (this.filterQuery) await this.#applyFilterLocked(this.filterQuery);
+    });
+  }
+
+  async #applyFilterLocked(query: string): Promise<void> {
+    if (!this.stats) return;
+    this.filterQuery = query;
+    if (!query) {
+      await this.#clearFilterLocked();
+      return;
+    }
+    const { total } = await this.#backend.setFilter(this.stats.id, query);
+    this.filterTotal = total;
+    this.topLine = 0;
+    const rows = await this.#backend.getFilteredLines(this.stats.id, 0, 1);
+    if (rows[0]) {
+      this.cursor = { line: rows[0].line, column: 0 };
+      this.anchor = null;
+      this.selecting = false;
+    }
+    await this.#refresh("scroll");
+  }
+
+  applyFilter(query: string): Promise<void> {
+    return this.#enqueue(() => this.#applyFilterLocked(query));
+  }
+
+  async #clearFilterLocked(): Promise<void> {
+    if (this.stats) {
+      await this.#backend.setFilter(this.stats.id, null).catch(() => undefined);
+    }
+    this.filterTotal = null;
+    this.topLine = clamp(
+      this.cursor.line - Math.floor(this.viewportLines / 3),
+      0,
+      Math.max(0, (this.stats?.lines ?? 1) - 1),
+    );
+  }
+
+  closeFilter(): Promise<void> {
+    return this.#enqueue(async () => {
+      this.filterOpen = false;
+      await this.#clearFilterLocked();
+      await this.#refresh("scroll");
+    });
+  }
+
+  #tailTimer: ReturnType<typeof setInterval> | null = null;
+  #tailPollQueued = false;
+
+  #stopFollowTail(): void {
+    this.followTail = false;
+    if (this.#tailTimer) clearInterval(this.#tailTimer);
+    this.#tailTimer = null;
+  }
+
+  toggleFollowTail(): void {
+    if (this.followTail) {
+      this.#stopFollowTail();
+      return;
+    }
+    if (!this.stats) return;
+    if (this.backendKind !== "tauri" || this.stats.path === null) {
+      this.#setMessage("Follow tail needs a file on disk");
+      return;
+    }
+    if (this.stats.dirty) {
+      this.#setMessage("Save before following the tail");
+      return;
+    }
+    if (this.stats.encoding !== "UTF-8") {
+      this.#setMessage("Follow tail needs plain UTF-8");
+      return;
+    }
+    this.followTail = true;
+    this.#tailTimer = setInterval(() => {
+      if (this.#tailPollQueued || document.hidden) return;
+      this.#tailPollQueued = true;
+      void this.#enqueue(async () => {
+        this.#tailPollQueued = false;
+        await this.#pollTailLocked();
+      });
+    }, 750);
+    void this.#enqueue(async () => {
+      await this.#pollTailLocked(true);
+    });
+  }
+
+  async #pollTailLocked(pin = false): Promise<void> {
+    if (!this.stats || !this.followTail) return;
+    const id = this.stats.id;
+    const wasAtLastLine = this.cursor.line >= this.stats.lines - 1;
+    const result = await this.#backend.pollTail(id);
+    if (!this.stats || this.stats.id !== id) return;
+    if (result.outcome === "unchanged" && !pin) return;
+    if (result.outcome === "changed") {
+      this.#stopFollowTail();
+      this.#setMessage(
+        "File changed on disk in a way that is not an append; reopen to continue",
+        true,
+      );
+      return;
+    }
+    this.stats = normalizeStats(result.stats);
+    this.docs = this.#docsFromBackend();
+    if (result.filterTotal !== null) this.filterTotal = result.filterTotal;
+    if (wasAtLastLine) {
+      this.cursor = { line: this.stats.lines - 1, column: 0 };
+    }
+    this.topLine = Math.max(0, this.viewRows - this.viewportLines);
+    await this.#refresh("scroll");
   }
 
   /* ------------------------------------------------------------ */
@@ -1111,7 +1355,7 @@ export class EditorStore {
 
   replaceAll(query: string, replacement: string): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats || !query) return;
+      if (!this.stats || !query || this.#blockedByFilter()) return;
       const result = await this.#backend.replaceAll(this.stats.id, query, replacement);
       await this.#applyStats(result.stats);
       this.#setMessage(

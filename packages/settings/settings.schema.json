@@ -59,6 +59,8 @@
                             "findNext",
                             "findPrevious",
                             "focusMode",
+                            "filterLines",
+                            "followTail",
                             "settings",
                             "panelFiles",
                             "panelLayers",

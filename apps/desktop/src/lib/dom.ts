@@ -12,6 +12,7 @@
 export const EDITOR_ID = "palim-editor";
 export const FIND_QUERY_ID = "palim-find-query";
 export const FIND_REPLACEMENT_ID = "palim-find-replacement";
+export const FILTER_QUERY_ID = "palim-filter-query";
 
 function focusById(id: string, select: boolean): void {
   window.setTimeout(() => {
@@ -31,6 +32,10 @@ export function focusEditor(): void {
 
 export function focusFindQuery(): void {
   focusById(FIND_QUERY_ID, true);
+}
+
+export function focusFilterQuery(): void {
+  focusById(FILTER_QUERY_ID, true);
 }
 
 export function focusReplacement(): void {

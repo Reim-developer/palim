@@ -4,7 +4,7 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { focusEditor, focusFindQuery } from "@/lib/dom";
+  import { focusEditor, focusFilterQuery, focusFindQuery } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
@@ -204,6 +204,29 @@
             run: () => {
               editor.paletteOpen = true;
             },
+          },
+          {
+            label: "Filter Lines…",
+            hint: hint("filterLines"),
+            checked: editor.filterOpen,
+            disabled: !hasDocument,
+            refocusEditor: false,
+            run: async () => {
+              await editor.openFilter();
+              focusFilterQuery();
+            },
+          },
+          {
+            label: "Follow Tail",
+            hint: hint("followTail"),
+            checked: editor.followTail,
+            disabled:
+              !hasDocument ||
+              editor.backendKind !== "tauri" ||
+              editor.stats?.path === null ||
+              editor.stats?.dirty === true,
+            refocusEditor: true,
+            run: () => editor.toggleFollowTail(),
           },
           {
             label: "Focus Mode",

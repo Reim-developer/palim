@@ -9,7 +9,12 @@ import {
   hasSequencePrefix,
 } from "@palim/keybindings";
 import type { BindingScope, CommandId } from "@palim/keybindings";
-import { focusEditor, focusFindQuery, isEditableTarget } from "@/lib/dom";
+import {
+  focusEditor,
+  focusFilterQuery,
+  focusFindQuery,
+  isEditableTarget,
+} from "@/lib/dom";
 import { editor } from "@/state/editor.svelte";
 import { keyBindings } from "@/state/keybindings.svelte";
 import { settings } from "@/state/settings.svelte";
@@ -36,6 +41,7 @@ const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
   "newFile",
   "openFile",
   "openDirectory",
+  "filterLines",
 ]);
 
 const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
@@ -107,6 +113,12 @@ function dispatch(command: CommandId): void {
       break;
     case "findPrevious":
       void editor.findStep(-1);
+      break;
+    case "filterLines":
+      void editor.openFilter().then(focusFilterQuery);
+      break;
+    case "followTail":
+      editor.toggleFollowTail();
       break;
     case "focusMode":
       editor.toggleFocusMode();

@@ -89,7 +89,16 @@
       >
         {editor.stats.lineEnding}
       </button>
-      <span class="status-item">{editor.stats.lines.toLocaleString()} lines</span>
+      {#if editor.followTail}
+        <span class="status-item">following tail</span>
+      {/if}
+      <span class="status-item">
+        {#if editor.filterTotal !== null}
+          {editor.filterTotal.toLocaleString()} of {editor.stats.lines.toLocaleString()} lines
+        {:else}
+          {editor.stats.lines.toLocaleString()} lines
+        {/if}
+      </span>
     </span>
   {/if}
 </footer>

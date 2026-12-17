@@ -6,7 +6,15 @@
    */
   import { isSettingsPath } from "@palim/settings";
   import Icon from "@/components/Icon.svelte";
-  import { EDITOR_ID, FIND_QUERY_ID, FIND_REPLACEMENT_ID, focusEditor, focusFindQuery } from "@/lib/dom";
+  import {
+    EDITOR_ID,
+    FILTER_QUERY_ID,
+    FIND_QUERY_ID,
+    FIND_REPLACEMENT_ID,
+    focusEditor,
+    focusFilterQuery,
+    focusFindQuery,
+  } from "@/lib/dom";
   import { charLength, clamp } from "@/lib/format";
   import type { Pos } from "@/lib/format";
   import { highlightLines } from "@/lib/highlight";
@@ -73,7 +81,7 @@
 
   const thumb = $derived.by(() => {
     if (!editor.stats || editorHeight === 0) return null;
-    const total = editor.stats.lines;
+    const total = Math.max(1, editor.viewRows);
     const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
     const height = Math.max(28, (visible / total) * editorHeight);
     const maxTop = Math.max(1, total - visible);
@@ -96,10 +104,12 @@
   function positionFromEvent(event: MouseEvent): Pos | null {
     if (!editorEl || !editor.stats) return null;
     const rect = editorEl.getBoundingClientRect();
-    const line =
+    const row =
       editor.topLine + Math.floor((event.clientY - rect.top - 6) / LINE_HEIGHT);
-    const clampedLine = clamp(line, 0, editor.stats.lines - 1);
-    const text = editor.lines[clampedLine - editor.topLine] ?? "";
+    const clampedRow = clamp(row, 0, Math.max(0, editor.viewRows - 1));
+    const clampedLine =
+      editor.rowLines[clampedRow - editor.topLine] ?? clampedRow;
+    const text = editor.lines[clampedRow - editor.topLine] ?? "";
     const column = Math.round(
       (event.clientX - rect.left - 70 + scrollX) / measureCharWidth(),
     );
@@ -181,13 +191,34 @@
     }
   }
 
+  let filterTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function onFilterInput(): void {
+    if (filterTimer) clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => {
+      filterTimer = null;
+      void editor.applyFilter(editor.filterQuery);
+    }, 300);
+  }
+
+  function onFilterKey(event: KeyboardEvent): void {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (filterTimer) clearTimeout(filterTimer);
+      void editor.applyFilter(editor.filterQuery).then(focusEditor);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      void editor.closeFilter().then(focusEditor);
+    }
+  }
+
   function scrollbarJump(event: MouseEvent): void {
     if (!editor.stats) return;
     const track = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const ratio = clamp((event.clientY - track.top) / track.height, 0, 1);
     const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
     void editor.scrollTo(
-      Math.floor(ratio * Math.max(0, editor.stats.lines - visible)),
+      Math.floor(ratio * Math.max(0, editor.viewRows - visible)),
     );
   }
 
@@ -248,7 +279,7 @@
           const ratio = clamp((event.clientY - track.top) / track.height, 0, 1);
           const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
           void editor.scrollTo(
-            Math.floor(ratio * Math.max(0, editor.stats.lines - visible)),
+            Math.floor(ratio * Math.max(0, editor.viewRows - visible)),
           );
         }
       }
@@ -411,9 +442,15 @@
       >
         <div class="lines">
           {#each editor.lines as text, index}
-            {@const lineNo = editor.topLine + index}
+            {@const lineNo = editor.rowLines[index] ?? editor.topLine + index}
             <div class="line" class:current={lineNo === editor.cursor.line}>
-              <span class="gutter">
+              <span
+                class="gutter"
+                style:min-width="{Math.max(
+                  58,
+                  String(editor.stats?.lines ?? 1).length * 8 + 22,
+                )}px"
+              >
                 {#if editor.diagnostics.some(
                   (d) => lineNo >= d.line && lineNo <= d.endLine,
                 )}
@@ -523,6 +560,38 @@
       </div>
     </div>
   </div>
+    {#if editor.filterOpen && editor.stats}
+      <div class="find-bar" role="search" aria-label="Filter lines">
+        <div class="find-row">
+          <span class="find-spacer"></span>
+          <input
+            id={FILTER_QUERY_ID}
+            class="field-input find-input"
+            type="text"
+            placeholder="Filter lines containing…"
+            spellcheck="false"
+            aria-label="Filter lines"
+            bind:value={editor.filterQuery}
+            oninput={onFilterInput}
+            onkeydown={onFilterKey}
+          />
+          <span class="find-count" aria-live="polite">
+            {editor.filterTotal !== null
+              ? `${editor.filterTotal.toLocaleString()} of ${editor.stats.lines.toLocaleString()}`
+              : ""}
+          </span>
+          <button
+            class="icon-btn small"
+            title="Close filter (Esc)"
+            aria-label="Close filter"
+            onclick={() => void editor.closeFilter().then(focusEditor)}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      </div>
+    {/if}
+
     {#if editor.findOpen && editor.stats}
       <div class="find-bar" role="search" aria-label="Find in file">
         <div class="find-row">
@@ -615,6 +684,9 @@
         {/if}
         <button class="menu-item" role="menuitem" onclick={() => { contextMenu = null; void editor.openFind().then(focusFindQuery); }}>
           <span class="menu-label">Find…</span><span class="menu-hint">{keyBindings.hintFor("find")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => { contextMenu = null; void editor.openFilter().then(focusFilterQuery); }}>
+          <span class="menu-label">Filter lines…</span><span class="menu-hint">{keyBindings.hintFor("filterLines")}</span>
         </button>
         <button class="menu-item" role="menuitem" onclick={() => { contextMenu = null; void editor.openFind({ replace: true }).then(focusFindQuery); }}>
           <span class="menu-label">Replace…</span><span class="menu-hint">{keyBindings.hintFor("replace")}</span>

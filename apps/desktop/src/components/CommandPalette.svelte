@@ -5,7 +5,7 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import SymbolIcon from "@/components/SymbolIcon.svelte";
-  import { focusEditor, focusFindQuery } from "@/lib/dom";
+  import { focusEditor, focusFilterQuery, focusFindQuery } from "@/lib/dom";
   import { fuzzyScore, type OutlineKind } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
@@ -171,6 +171,23 @@
       },
       {
         kind: "command",
+        label: "Filter lines",
+        hint: hint("filterLines"),
+        refocusEditor: false,
+        run: async () => {
+          await editor.openFilter();
+          focusFilterQuery();
+        },
+      },
+      {
+        kind: "command",
+        label: "Follow tail",
+        hint: hint("followTail"),
+        refocusEditor: true,
+        run: () => editor.toggleFollowTail(),
+      },
+      {
+        kind: "command",
         label: "Toggle Focus mode",
         hint: hint("focusMode"),
         refocusEditor: true,
@@ -219,6 +236,8 @@
         "Change line ending",
         "Go to top",
         "Go to bottom",
+        "Filter lines",
+        "Follow tail",
         "Enter Normal mode",
         "Enter Insert mode",
       ]) {
