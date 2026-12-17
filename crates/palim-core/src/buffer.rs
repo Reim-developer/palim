@@ -657,4 +657,60 @@ mod tests {
         assert_eq!(table.find_all("needle"), vec![5]);
         assert_eq!(table.find_all("o"), vec![0, 13]);
     }
+
+    #[test]
+    fn new_edit_clears_the_redo_stack() {
+        let mut table = PieceTable::from_text("abc");
+        table.insert(3, "d").unwrap();
+        assert!(table.undo());
+        assert!(table.can_redo());
+        table.insert(3, "x").unwrap();
+        assert!(!table.can_redo());
+        assert!(!table.redo());
+        assert_eq!(table.text().unwrap(), "abcx");
+    }
+
+    #[test]
+    fn out_of_range_edits_are_errors_and_change_nothing() {
+        let mut table = PieceTable::from_text("abc");
+        assert!(table.insert(4, "x").is_err());
+        assert!(table.delete(2..4).is_err());
+        let (start, end) = (2, 1);
+        assert!(table.delete(start..end).is_err());
+        assert_eq!(table.text().unwrap(), "abc");
+        assert!(!table.can_undo());
+    }
+
+    #[test]
+    fn find_all_is_non_overlapping_and_empty_needle_matches_nothing() {
+        let table = PieceTable::from_text("aaaa");
+        assert_eq!(table.find_all("aa"), vec![0, 2]);
+        assert_eq!(table.find_all(""), Vec::<usize>::new());
+        assert_eq!(table.find_all("aaaaa"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn delete_everything_then_undo_and_write_to() {
+        let mut table = PieceTable::from_text("hello");
+        table.insert(5, " world").unwrap();
+        let mut written = Vec::new();
+        table.write_to(&mut written).unwrap();
+        assert_eq!(written, b"hello world");
+        table.delete(0..table.len()).unwrap();
+        assert!(table.is_empty());
+        assert_eq!(table.line_count(), 1);
+        assert!(table.undo());
+        assert_eq!(table.text().unwrap(), "hello world");
+    }
+
+    #[test]
+    fn peek_undo_reports_without_applying() {
+        let mut table = PieceTable::from_text("abc");
+        table.insert(3, "d").unwrap();
+        let peeked = table.peek_undo();
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(table.text().unwrap(), "abcd");
+        assert!(table.undo());
+        assert_eq!(table.text().unwrap(), "abc");
+    }
 }
