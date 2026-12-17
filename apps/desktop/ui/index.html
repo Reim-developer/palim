@@ -75,6 +75,10 @@
         <div class="search-row">
           <input id="query" type="text" placeholder="Find in file" spellcheck="false" aria-label="Find in file" />
         </div>
+        <div class="search-row replace-row">
+          <input id="replacement" type="text" placeholder="Replace with" spellcheck="false" aria-label="Replace with" />
+          <button id="replace-all" class="text-btn">Replace all</button>
+        </div>
         <div id="find-summary" class="panel-note"></div>
         <div id="find-results" class="result-list"></div>
       </section>
@@ -149,6 +153,9 @@
     <span class="status-spacer"></span>
     <span id="status-right" class="status-group"></span>
   </footer>
+
+  <!-- Encoding / line-ending menu, opened from the status bar. -->
+  <div id="encoding-menu" hidden></div>
 
   <!-- Command palette -->
   <div id="palette" hidden>

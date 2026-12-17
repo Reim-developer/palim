@@ -32,6 +32,12 @@ const tauriBackend = {
   redo: () => tauriBackend.invoke("redo"),
   save: () => tauriBackend.invoke("save"),
   find: (query) => tauriBackend.invoke("find", { query }),
+  setEncoding: (encoding, mode) =>
+    tauriBackend.invoke("set_encoding", { encoding, mode }),
+  setLineEnding: (lineEnding) =>
+    tauriBackend.invoke("set_line_ending", { lineEnding }),
+  replaceAll: (query, replacement) =>
+    tauriBackend.invoke("replace_all", { query, replacement }),
 };
 
 const SAMPLE_DOCS = [
@@ -48,9 +54,9 @@ const SAMPLE_DOCS = [
       "",
       "## Try it",
       "",
-      "- Click anywhere and type. The journal pill tracks",
-      "  unsaved state; the Layers panel draws history as",
-      "  strata, one sheet per layer of edits.",
+      "- Click anywhere and type. The status bar tracks",
+      "  unsaved state, encoding, and line ending; Layers",
+      "  draws history as strata, one sheet per edit layer.",
       "- Ctrl+K opens the command palette: every action,",
       "  file, and heading in one place.",
       "- Esc enters Normal mode (hjkl, w, b, gg, G, v, x, u).",
@@ -116,6 +122,9 @@ function createMemoryBackend() {
     undoStack: [],
     redoStack: [],
     dirty: false,
+    encoding: "UTF-8",
+    detection: "valid UTF-8",
+    lineEnding: "LF",
   }));
   let active = docs[0];
 
@@ -128,6 +137,10 @@ function createMemoryBackend() {
     torn_tail: false,
     can_undo: active.undoStack.length > 0,
     can_redo: active.redoStack.length > 0,
+    encoding: active.encoding,
+    detection: active.detection,
+    decode_errors: false,
+    line_ending: active.lineEnding,
   });
   const snapshot = () => {
     active.undoStack.push(active.lines.slice());
@@ -156,6 +169,9 @@ function createMemoryBackend() {
           undoStack: [],
           redoStack: [],
           dirty: false,
+          encoding: "UTF-8",
+          detection: "valid UTF-8",
+          lineEnding: "LF",
         };
         docs.push(doc);
       }
@@ -211,6 +227,37 @@ function createMemoryBackend() {
     async save() {
       active.dirty = false;
       return stats();
+    },
+    async setEncoding(encoding, mode) {
+      // The preview holds decoded text, so reopen and convert
+      // differ only in the label the next save would use.
+      if (encoding !== active.encoding) {
+        active.encoding = encoding;
+        active.detection = "chosen by user";
+        if (mode === "convert") active.dirty = true;
+      }
+      return stats();
+    },
+    async setLineEnding(lineEnding) {
+      if (lineEnding !== active.lineEnding) {
+        active.lineEnding = lineEnding;
+        active.dirty = true;
+      }
+      return stats();
+    },
+    async replaceAll(query, replacement) {
+      if (!query) return { stats: stats(), replaced: 0 };
+      let replaced = 0;
+      const next = active.lines.map((line) => {
+        const parts = line.split(query);
+        replaced += parts.length - 1;
+        return parts.join(replacement);
+      });
+      if (replaced > 0) {
+        snapshot();
+        active.lines = next;
+      }
+      return { stats: stats(), replaced };
     },
     async find(query) {
       const matches = [];
@@ -675,6 +722,22 @@ function renderStatus() {
     item(left, "web preview, not durable", "warn");
   }
   item(right, `Ln ${state.cursor.line + 1}, Col ${state.cursor.column + 1}`);
+  const encodingBtn = document.createElement("button");
+  encodingBtn.className = "status-item status-btn";
+  encodingBtn.textContent = s.encoding || "UTF-8";
+  encodingBtn.title = `Encoding (${s.detection || "detected"}). Click to reopen or convert.`;
+  if (s.decode_errors) {
+    encodingBtn.classList.add("warn");
+    encodingBtn.title += " Invalid sequences were replaced on open.";
+  }
+  encodingBtn.addEventListener("click", () => toggleEncodingMenu());
+  right.append(encodingBtn);
+  const eolBtn = document.createElement("button");
+  eolBtn.className = "status-item status-btn";
+  eolBtn.textContent = s.line_ending || "LF";
+  eolBtn.title = "Line ending. Click to convert.";
+  eolBtn.addEventListener("click", () => toggleEncodingMenu("eol"));
+  right.append(eolBtn);
   item(right, `${s.lines.toLocaleString()} lines`);
 }
 
@@ -1327,6 +1390,148 @@ $("query").addEventListener("keydown", (event) => {
 });
 
 /* ------------------------------------------------------------------ */
+/* Encoding and line endings: status-bar menu                          */
+/* ------------------------------------------------------------------ */
+
+const ENCODINGS = [
+  "UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE", "UTF-32 LE",
+  "UTF-32 BE", "Windows-1252", "Windows-1258", "Shift_JIS", "GBK",
+  "Big5", "EUC-KR",
+];
+
+function hideEncodingMenu() {
+  $("encoding-menu").hidden = true;
+}
+
+async function applyEncoding(encoding, mode) {
+  hideEncodingMenu();
+  if (mode === "reopen" && state.stats && state.stats.dirty) {
+    const proceed = window.confirm(
+      "Reopen with a different encoding discards unsaved edits. Continue?",
+    );
+    if (!proceed) return;
+  }
+  try {
+    await applyStats(await backend.setEncoding(encoding, mode));
+    notify(
+      mode === "reopen"
+        ? `Reopened as ${encoding}`
+        : `Will save as ${encoding}`,
+    );
+  } catch (error) {
+    notify(String(error));
+  }
+  editor.focus();
+}
+
+async function applyLineEnding(lineEnding) {
+  hideEncodingMenu();
+  try {
+    await applyStats(await backend.setLineEnding(lineEnding));
+    notify(`Line endings convert to ${lineEnding} on save`);
+  } catch (error) {
+    notify(String(error));
+  }
+  editor.focus();
+}
+
+function toggleEncodingMenu(focus = "encoding") {
+  const menu = $("encoding-menu");
+  if (!menu.hidden) {
+    hideEncodingMenu();
+    return;
+  }
+  if (!state.stats) return;
+  menu.textContent = "";
+  const head = document.createElement("div");
+  head.className = "encoding-head";
+  head.textContent = `${state.stats.encoding} · ${state.stats.line_ending}`;
+  const note = document.createElement("div");
+  note.className = "encoding-note";
+  note.textContent = state.stats.decode_errors
+    ? `Detected by ${state.stats.detection}; invalid sequences were replaced. Reopen with the right encoding to recover them.`
+    : `Detected by ${state.stats.detection}.`;
+  menu.append(head, note);
+  const section = (label) => {
+    const el = document.createElement("div");
+    el.className = "encoding-section";
+    el.textContent = label;
+    menu.append(el);
+  };
+  const row = (label, checked, run) => {
+    const button = document.createElement("button");
+    button.className = "encoding-row";
+    const check = document.createElement("span");
+    check.className = "check";
+    check.textContent = checked ? "\u2713" : "";
+    const text = document.createElement("span");
+    text.textContent = label;
+    button.append(check, text);
+    button.addEventListener("click", run);
+    menu.append(button);
+  };
+  const encodingSections = () => {
+    section("Save with encoding (convert)");
+    for (const encoding of ENCODINGS) {
+      row(encoding, encoding === state.stats.encoding, () =>
+        applyEncoding(encoding, "convert"),
+      );
+    }
+    section("Reopen with encoding (discards unsaved edits)");
+    for (const encoding of ENCODINGS) {
+      row(encoding, encoding === state.stats.encoding, () =>
+        applyEncoding(encoding, "reopen"),
+      );
+    }
+  };
+  const eolSection = () => {
+    section("Line ending (convert on save)");
+    for (const eol of ["LF", "CRLF"]) {
+      row(eol, eol === state.stats.line_ending, () => applyLineEnding(eol));
+    }
+  };
+  if (focus === "eol") {
+    eolSection();
+    encodingSections();
+  } else {
+    encodingSections();
+    eolSection();
+  }
+  menu.hidden = false;
+}
+
+document.addEventListener("click", (event) => {
+  const menu = $("encoding-menu");
+  if (!menu.hidden && !menu.contains(event.target) &&
+      !event.target.closest(".status-btn")) {
+    hideEncodingMenu();
+  }
+});
+
+async function runReplaceAll() {
+  const query = $("query").value;
+  const replacement = $("replacement").value;
+  if (!state.stats || !query) return;
+  try {
+    const result = await backend.replaceAll(query, replacement);
+    await applyStats(result.stats);
+    notify(
+      result.replaced === 0
+        ? "No matches to replace"
+        : `Replaced ${result.replaced} occurrence${result.replaced === 1 ? "" : "s"} (one undo step)`,
+    );
+    await runFind();
+  } catch (error) {
+    notify(String(error));
+  }
+}
+$("replace-all").addEventListener("click", runReplaceAll);
+$("replacement").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") runReplaceAll();
+  if (event.key === "Escape") editor.focus();
+});
+
+/* ------------------------------------------------------------------ */
 /* Panels: cards summoned from the rail, never permanent chrome       */
 /* ------------------------------------------------------------------ */
 
@@ -1422,6 +1627,9 @@ function paletteActions() {
     { kind: "command", label: "Undo", hint: "Ctrl+Z", run: async () => { state.anchor = null; await applyStats(await backend.undo()); } },
     { kind: "command", label: "Redo", hint: "Ctrl+Shift+Z", run: async () => { state.anchor = null; await applyStats(await backend.redo()); } },
     { kind: "command", label: "Find in file", hint: "Ctrl+F", run: () => { showPanel("search"); $("query").focus(); $("query").select(); } },
+    { kind: "command", label: "Replace all in file", hint: "Find panel", run: () => { showPanel("search"); $("replacement").focus(); } },
+    { kind: "command", label: "Change encoding (reopen or convert)", hint: state.stats ? state.stats.encoding : "", run: () => toggleEncodingMenu() },
+    { kind: "command", label: "Change line ending", hint: state.stats ? state.stats.line_ending : "", run: () => toggleEncodingMenu("eol") },
     { kind: "command", label: "Toggle Files panel", hint: "", run: () => (state.leftOpen && state.panel === "project" ? hideLeftPanel() : showPanel("project")) },
     { kind: "command", label: "Toggle Layers panel", hint: "journal", run: () => (state.leftOpen && state.panel === "journal" ? hideLeftPanel() : showPanel("journal")) },
     { kind: "command", label: "Toggle Outline", hint: "", run: () => setRightOpen(!state.rightOpen) },

@@ -350,6 +350,39 @@ body[data-mode="normal"] #status-mode { color: var(--teal); }
 #status-message { overflow: hidden; text-overflow: ellipsis; color: var(--red); }
 .status-item { display: inline-flex; align-items: center; gap: 5px; }
 .status-item.accent { color: var(--accent); }
+.status-btn {
+  background: none; border: 0; padding: 2px 4px; margin: -2px -4px;
+  color: inherit; font: inherit; cursor: pointer; border-radius: 5px;
+}
+.status-btn:hover { background: var(--sheet-hover); color: var(--ink); }
+.replace-row { display: flex; gap: 6px; align-items: center; }
+.replace-row input { flex: 1; min-width: 0; }
+
+/* ---------- encoding menu ---------- */
+#encoding-menu {
+  position: fixed; right: 12px; bottom: 36px; z-index: 35;
+  width: 280px; max-height: 70vh; overflow-y: auto;
+  background: var(--sheet-raised); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: 0 18px 48px rgba(0, 0, 0, .5);
+  padding: 8px;
+}
+.encoding-head {
+  font-family: var(--serif); color: var(--ink); font-size: 13px;
+  padding: 4px 8px 2px;
+}
+.encoding-note { color: var(--ink-faint); font-size: 11px; padding: 0 8px 6px; }
+.encoding-section {
+  color: var(--ink-faint); font-size: 10.5px; letter-spacing: .08em;
+  text-transform: uppercase; padding: 8px 8px 3px;
+}
+.encoding-row {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  background: none; border: 0; text-align: left; cursor: pointer;
+  padding: 5px 8px; border-radius: 7px; color: var(--ink-soft);
+  font: inherit; font-size: 12.5px;
+}
+.encoding-row:hover { background: var(--sheet-hover); color: var(--ink); }
+.encoding-row .check { width: 14px; flex: none; color: var(--accent); }
 .status-item.warn { color: var(--yellow); }
 
 /* ---------- command palette ---------- */

@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use palim_core::Document;
+use palim_core::{Document, LineEnding, TextEncoding};
 use serde::Serialize;
 use tauri::State;
 
@@ -30,6 +30,10 @@ pub struct Stats {
     torn_tail: bool,
     can_undo: bool,
     can_redo: bool,
+    encoding: String,
+    detection: String,
+    decode_errors: bool,
+    line_ending: String,
 }
 
 fn stats(document: &mut Document) -> Stats {
@@ -42,6 +46,10 @@ fn stats(document: &mut Document) -> Stats {
         torn_tail: document.recovery().torn_tail,
         can_undo: document.table().can_undo(),
         can_redo: document.table().can_redo(),
+        encoding: document.encoding().label().to_owned(),
+        detection: document.detection().label().to_owned(),
+        decode_errors: document.had_decode_errors(),
+        line_ending: document.line_ending().label().to_owned(),
     }
 }
 
@@ -220,6 +228,68 @@ fn find(state: State<'_, EditorState>, query: &str) -> Result<Vec<FindMatch>, St
     })
 }
 
+/// Changes the document encoding. Mode `convert` keeps the text
+/// and re-encodes on save; mode `reopen` re-reads the file bytes
+/// under the new encoding, discarding unsaved edits.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn set_encoding(
+    state: State<'_, EditorState>,
+    encoding: &str,
+    mode: &str,
+) -> Result<Stats, String> {
+    let encoding =
+        TextEncoding::from_label(encoding).ok_or_else(|| format!("unknown encoding {encoding}"))?;
+    with_document(&state, |document| {
+        match mode {
+            "convert" => document.set_encoding(encoding),
+            "reopen" => document
+                .reopen_with_encoding(encoding)
+                .map_err(|error| error.to_string())?,
+            other => return Err(format!("unknown encoding mode {other}")),
+        }
+        Ok(stats(document))
+    })
+}
+
+/// Converts line endings on the next save.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn set_line_ending(state: State<'_, EditorState>, line_ending: &str) -> Result<Stats, String> {
+    let line_ending = LineEnding::from_label(line_ending)
+        .ok_or_else(|| format!("unknown line ending {line_ending}"))?;
+    with_document(&state, |document| {
+        document.set_line_ending(line_ending);
+        Ok(stats(document))
+    })
+}
+
+/// Replace-all outcome: new statistics plus the replacement count.
+#[derive(Serialize)]
+pub struct ReplaceResult {
+    stats: Stats,
+    replaced: usize,
+}
+
+/// Replaces every occurrence of `query` as one undo step.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn replace_all(
+    state: State<'_, EditorState>,
+    query: &str,
+    replacement: &str,
+) -> Result<ReplaceResult, String> {
+    with_document(&state, |document| {
+        let replaced = document
+            .replace_all(query, replacement)
+            .map_err(|error| error.to_string())?;
+        Ok(ReplaceResult {
+            stats: stats(document),
+            replaced,
+        })
+    })
+}
+
 /// Runs the Palim desktop application.
 ///
 /// # Panics
@@ -236,7 +306,10 @@ pub fn run() {
             undo,
             redo,
             save,
-            find
+            find,
+            set_encoding,
+            set_line_ending,
+            replace_all
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Palim");
