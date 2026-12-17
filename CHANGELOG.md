@@ -111,3 +111,8 @@
   the Tauri bridge and native drag-and-drop use the official
   @tauri-apps/api, and the desktop shell uses base64, url,
   fs-err, fs_extra, trash, and tauri-plugin-opener.
+- Files tree presentation in the VS Code manner: full-bleed
+  22 px rows, indent guides, chevrons, an uppercase workspace
+  root and Open editors section, file icons colored by
+  language, symlink marks, hover-revealed panel actions, and
+  a one-line "No folder opened" empty state.

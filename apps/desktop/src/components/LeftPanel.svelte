@@ -11,6 +11,7 @@
   import { imageMimeForName } from "@palim/editor-core";
   import type { DirectoryEntry } from "@palim/editor-core";
   import { focusEditor } from "@/lib/dom";
+  import { fileIconClass } from "@/lib/file-icons";
   import { collectDroppedFiles, PALIM_PATHS_TYPE } from "@/lib/drop";
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
@@ -570,7 +571,7 @@
 
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <section
-    class="panel-body"
+    class="panel-body files-body"
     hidden={editor.panel !== "files"}
     oncontextmenu={emptyMenu}
     ondragover={(event) => {
@@ -582,6 +583,7 @@
     ondragleave={() => (dropTarget = null)}
   >
     {#if openDocuments.length > 0}
+      <div class="tree-section">Open editors</div>
       <div class="tree open-documents">
         {#each openDocuments as doc (doc.id)}
           <button
@@ -595,9 +597,11 @@
             <span class="twisty"></span>
             <Icon
               name={doc.kind === "image" ? "image" : "file"}
-              class="node-icon file"
+              class="node-icon {doc.kind === 'image'
+                ? 'kind-image'
+                : fileIconClass(doc.name)}"
             />
-            <span>{doc.name}</span>
+            <span class="tree-name">{doc.name}</span>
             {#if doc.dirty}<span class="dirty-dot" title="Unsaved"></span>{/if}
           </button>
         {/each}
@@ -615,7 +619,7 @@
       >
         <button
           type="button"
-          class="tree-row"
+          class="tree-row tree-root"
           class:selected={editor.selectedPaths.includes(root)}
           class:drop-target={dropTarget === root}
           data-tree-path={root}
@@ -642,18 +646,18 @@
           ondragover={(event) => onDragOver(event, root)}
           ondrop={(event) => onDrop(event, root)}
         >
-          <span class="twisty">
-            {editor.expandedDirectories.includes(root) ? "▾" : "▸"}
-          </span>
-          <Icon name="folder" class="node-icon dir" />
-          <span>{editor.workspaceName}</span>
+          <span
+            class="twisty chevron"
+            class:expanded={editor.expandedDirectories.includes(root)}
+          ></span>
+          <span class="tree-name">{editor.workspaceName}</span>
         </button>
         {#if inlineEdit && inlineEdit.parent === root && inlineEdit.mode !== "rename"}
-          <div class="tree-row" style:padding-left="21px">
+          <div class="tree-row" style:padding-left="20px" style:--depth="1">
             <span class="twisty"></span>
             <Icon
               name={inlineEdit.mode === "create-folder" ? "folder" : "file"}
-              class="node-icon {inlineEdit.mode === 'create-folder' ? 'dir' : 'file'}"
+              class="node-icon {inlineEdit.mode === 'create-folder' ? 'dir' : 'kind-file'}"
             />
             <input
               class="tree-input"
@@ -670,7 +674,7 @@
           </div>
         {/if}
         {#if editor.expandedDirectories.includes(root) && (editor.directoryEntries[root]?.length ?? 0) === 0 && !inlineEdit}
-          <div class="tree-row tree-note" style:padding-left="21px">
+          <div class="tree-row tree-note" style:padding-left="20px" style:--depth="1">
             <span>Empty folder</span>
           </div>
         {/if}
@@ -680,12 +684,12 @@
             {#if inlineEdit?.mode === "rename" && inlineEdit.path === entry.path}
               <div
                 class="tree-row"
-                style:padding-left="{7 + row.depth * 14}px"
+                style:padding-left="{8 + row.depth * 12}px" style:--depth={row.depth}
               >
                 <span class="twisty"></span>
                 <Icon
                   name={entry.isDirectory ? "folder" : "file"}
-                  class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
+                  class="node-icon {entry.isDirectory ? 'dir' : fileIconClass(entry.name)}"
                 />
                 <input
                   class="tree-input"
@@ -713,7 +717,7 @@
                 data-tree-path={entry.path}
                 data-tree-dir={entry.isDirectory ? "true" : "false"}
                 draggable="true"
-                style:padding-left="{7 + row.depth * 14}px"
+                style:padding-left="{8 + row.depth * 12}px" style:--depth={row.depth}
                 title={entry.isSymlink ? `${entry.path} (symlink)` : entry.path}
                 onclick={(event) => onRowClick(event, entry)}
                 oncontextmenu={(event) => entryMenu(event, entry, row.depth)}
@@ -725,34 +729,40 @@
                   if (entry.isDirectory) onDrop(event, entry.path);
                 }}
               >
-                <span class="twisty">
-                  {entry.isDirectory
-                    ? editor.expandedDirectories.includes(entry.path)
-                      ? "▾"
-                      : "▸"
-                    : ""}
-                </span>
+                <span
+                  class="twisty"
+                  class:chevron={entry.isDirectory}
+                  class:expanded={entry.isDirectory &&
+                    editor.expandedDirectories.includes(entry.path)}
+                ></span>
                 <Icon
                   name={entry.isDirectory
                     ? "folder"
                     : imageMimeForName(entry.name)
                       ? "image"
                       : "file"}
-                  class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
+                  class="node-icon {entry.isDirectory
+                    ? editor.expandedDirectories.includes(entry.path)
+                      ? 'dir open'
+                      : 'dir'
+                    : imageMimeForName(entry.name)
+                      ? 'kind-image'
+                      : fileIconClass(entry.name)}"
                 />
-                <span>{entry.name}</span>
+                <span class="tree-name">{entry.name}</span>
+                {#if entry.isSymlink}<span class="tree-symlink">↗</span>{/if}
                 {#if dirtyAt(entry.path)}<span class="dirty-dot" title="Unsaved"></span>{/if}
               </button>
             {/if}
             {#if inlineEdit && inlineEdit.mode !== "rename" && inlineEdit.parent === entry.path}
               <div
                 class="tree-row"
-                style:padding-left="{7 + (row.depth + 1) * 14}px"
+                style:padding-left="{8 + (row.depth + 1) * 12}px" style:--depth={row.depth + 1}
               >
                 <span class="twisty"></span>
                 <Icon
                   name={inlineEdit.mode === "create-folder" ? "folder" : "file"}
-                  class="node-icon {inlineEdit.mode === 'create-folder' ? 'dir' : 'file'}"
+                  class="node-icon {inlineEdit.mode === 'create-folder' ? 'dir' : 'kind-file'}"
                 />
                 <input
                   class="tree-input"
@@ -771,7 +781,7 @@
           {:else}
             <div
               class="tree-row tree-note"
-              style:padding-left="{7 + row.depth * 14}px"
+              style:padding-left="{8 + row.depth * 12}px" style:--depth={row.depth}
             >
               <span>{row.note}</span>
             </div>
@@ -782,7 +792,7 @@
       <!-- A short label, as in VS Code: opening a directory
            lives in the File menu and the palette, so the empty
            panel does not repeat it as a button. -->
-      <p class="tree-empty">No folder opened</p>
+      <div class="tree-section tree-empty">No folder opened</div>
     {/if}
   </section>
 
