@@ -45,3 +45,9 @@
   filter with original line numbers (Ctrl+Shift+L), and tail
   following that folds in only appended bytes. Word motion
   fetches a window around the cursor instead of the document.
+- Bounded resident memory on huge files: full-document scans
+  release mapped pages chunk by chunk, the filter index holds
+  four bytes per matching line, and journal validation
+  simulates on a shared-buffer clone instead of copying the
+  document. The preview backend records inverse edits for
+  undo instead of line-array snapshots.
