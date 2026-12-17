@@ -5,9 +5,9 @@
  */
 
 /* In-memory backend for the browser preview. Same interface and
- * stats shape as the Tauri commands; editing, undo, find, and
- * tabs behave identically, only durability differs, and the
- * status bar says so. */
+ * stats shape as the Tauri commands, documents addressed by id in
+ * both; editing, undo, find, and tabs behave identically, only
+ * durability differs, and the status bar says so. */
 
 import { SETTINGS_TEMPLATE } from "@palim/settings";
 
@@ -156,7 +156,6 @@ export interface MemoryDocument extends DocumentSummary {
   lines: string[];
   undoStack: string[][];
   redoStack: string[][];
-  dirty: boolean;
   encoding: string;
   detection: string;
   lineEnding: string;
@@ -165,13 +164,15 @@ export interface MemoryDocument extends DocumentSummary {
 export interface MemoryBackend extends Backend {
   kind: "memory";
   docs: MemoryDocument[];
-  activate(name: string): Stats;
 }
 
 export function createMemoryBackend(
   seedDocs: readonly SampleDoc[] = SAMPLE_DOCS,
 ): MemoryBackend {
+  let nextId = 0;
+  let untitledCounter = 0;
   const docs: MemoryDocument[] = seedDocs.map((seed) => ({
+    id: ++nextId,
     name: seed.name,
     path: seed.path,
     lines: seed.text.split("\n"),
@@ -182,11 +183,9 @@ export function createMemoryBackend(
     detection: "valid UTF-8",
     lineEnding: "LF",
   }));
-  const first = docs[0];
-  if (first === undefined) {
+  if (docs.length === 0) {
     throw new Error("createMemoryBackend needs at least one seed document");
   }
-  let active: MemoryDocument = first;
 
   const settingsText: Record<SettingsScope, string> = {
     user: storedSettings("user") ?? SETTINGS_TEMPLATE,
@@ -203,9 +202,11 @@ export function createMemoryBackend(
   const applySettingsText = (scope: SettingsScope, text: string): void => {
     settingsText[scope] = text;
     storeSettings(scope, text);
-    const path = settingsPath(scope);
     const doc = docs.find(
-      (entry) => entry.path === path || settingsScopeOf(entry.path) === scope,
+      (entry) =>
+        entry.path !== null &&
+        (entry.path === settingsPath(scope) ||
+          settingsScopeOf(entry.path) === scope),
     );
     if (doc) {
       doc.lines = text.split("\n");
@@ -213,168 +214,236 @@ export function createMemoryBackend(
     }
   };
 
-  const stats = (): Stats => {
+  const byId = (id: number): MemoryDocument => {
+    const doc = docs.find((entry) => entry.id === id);
+    if (!doc) throw new Error(`document ${id} is not open`);
+    return doc;
+  };
+
+  const stats = (doc: MemoryDocument): Stats => {
     /* Unsaved settings edits persist like a journal: reloading
      * the preview reapplies them, as journal recovery does on
      * the desktop. The dirty flag still tracks unsaved state. */
-    const scope = settingsScopeOf(active.path);
+    const scope = doc.path === null ? null : settingsScopeOf(doc.path);
     if (scope) {
-      settingsText[scope] = active.lines.join("\n");
+      settingsText[scope] = doc.lines.join("\n");
       storeSettings(scope, settingsText[scope]);
     }
     return {
-    path: active.path,
-    bytes: active.lines.join("\n").length,
-    lines: active.lines.length,
-    dirty: active.dirty,
-    recovered_transactions: 0,
-    torn_tail: false,
-    can_undo: active.undoStack.length > 0,
-    can_redo: active.redoStack.length > 0,
-    encoding: active.encoding,
-    detection: active.detection,
-    decode_errors: false,
-    line_ending: active.lineEnding,
+      id: doc.id,
+      name: doc.name,
+      path: doc.path,
+      bytes: doc.lines.join("\n").length,
+      lines: doc.lines.length,
+      dirty: doc.dirty,
+      recovered_transactions: 0,
+      torn_tail: false,
+      can_undo: doc.undoStack.length > 0,
+      can_redo: doc.redoStack.length > 0,
+      encoding: doc.encoding,
+      detection: doc.detection,
+      decode_errors: false,
+      line_ending: doc.lineEnding,
     };
   };
-  const snapshot = (): void => {
-    active.undoStack.push(active.lines.slice());
-    if (active.undoStack.length > 200) active.undoStack.shift();
-    active.redoStack.length = 0;
-    active.dirty = true;
+  const snapshot = (doc: MemoryDocument): void => {
+    doc.undoStack.push(doc.lines.slice());
+    if (doc.undoStack.length > 200) doc.undoStack.shift();
+    doc.redoStack.length = 0;
+    doc.dirty = true;
   };
-  const chars = (line: number): string[] =>
-    Array.from(active.lines[line] ?? "");
+  const chars = (doc: MemoryDocument, line: number): string[] =>
+    Array.from(doc.lines[line] ?? "");
 
-  return {
+  const addDocument = (
+    name: string,
+    path: string | null,
+    text: string,
+  ): MemoryDocument => {
+    const doc: MemoryDocument = {
+      id: ++nextId,
+      name,
+      path,
+      lines: text.split("\n"),
+      undoStack: [],
+      redoStack: [],
+      dirty: false,
+      encoding: "UTF-8",
+      detection: "valid UTF-8",
+      lineEnding: "LF",
+    };
+    docs.push(doc);
+    return doc;
+  };
+
+  const backend: MemoryBackend = {
     kind: "memory",
     docs,
-    activate(name: string): Stats {
-      /* Path first: two settings documents share a file name. */
-      const found =
-        docs.find((doc) => doc.path === name) ??
-        docs.find((doc) => doc.name === name);
-      if (found) active = found;
-      return stats();
-    },
     async open(path: string): Promise<Stats> {
+      const existing = docs.find((entry) => entry.path === path);
+      if (existing) return stats(existing);
       const scope = settingsScopeOf(path);
       const name = scope
         ? `settings.json (${scope === "user" ? "User" : "Workspace"})`
         : path.split(/[\\/]/).pop() || path;
-      let doc = docs.find((entry) => entry.path === path);
-      if (!doc) {
-        doc = {
-          name,
-          path,
-          lines: scope ? settingsText[scope].split("\n") : [""],
-          undoStack: [],
-          redoStack: [],
-          dirty: false,
-          encoding: "UTF-8",
-          detection: "valid UTF-8",
-          lineEnding: "LF",
-        };
-        docs.push(doc);
-      }
-      active = doc;
-      return stats();
+      return stats(
+        addDocument(name, path, scope ? settingsText[scope] : ""),
+      );
     },
-    async getLines(start: number, count: number): Promise<string[]> {
-      return active.lines.slice(start, start + count);
+    async newDocument(): Promise<Stats> {
+      untitledCounter += 1;
+      return stats(addDocument(`Untitled-${untitledCounter}`, null, ""));
     },
-    async insert(line: number, column: number, text: string): Promise<Stats> {
-      snapshot();
+    async activate(id: number): Promise<Stats> {
+      return stats(byId(id));
+    },
+    async listDocuments(): Promise<DocumentSummary[]> {
+      return docs;
+    },
+    async close(id: number): Promise<DocumentSummary[]> {
+      const index = docs.findIndex((entry) => entry.id === id);
+      if (index !== -1) docs.splice(index, 1);
+      return docs;
+    },
+    async getLines(id: number, start: number, count: number): Promise<string[]> {
+      return byId(id).lines.slice(start, start + count);
+    },
+    async insert(
+      id: number,
+      line: number,
+      column: number,
+      text: string,
+    ): Promise<Stats> {
+      const doc = byId(id);
+      snapshot(doc);
       const parts = text.split("\n");
-      const current = chars(line);
+      const current = chars(doc, line);
       const before = current.slice(0, column).join("");
       const after = current.slice(column).join("");
       if (parts.length === 1) {
-        active.lines[line] = before + text + after;
+        doc.lines[line] = before + text + after;
       } else {
         const replacement = parts.map((part, index) => {
           if (index === 0) return before + part;
           if (index === parts.length - 1) return part + after;
           return part;
         });
-        active.lines.splice(line, 1, ...replacement);
+        doc.lines.splice(line, 1, ...replacement);
       }
-      return stats();
+      return stats(doc);
     },
     async deleteRange(
+      id: number,
       startLine: number,
       startColumn: number,
       endLine: number,
       endColumn: number,
     ): Promise<Stats> {
-      snapshot();
-      const head = chars(startLine).slice(0, startColumn).join("");
-      const tail = chars(endLine).slice(endColumn).join("");
-      active.lines.splice(startLine, endLine - startLine + 1, head + tail);
-      return stats();
+      const doc = byId(id);
+      snapshot(doc);
+      const head = chars(doc, startLine).slice(0, startColumn).join("");
+      const tail = chars(doc, endLine).slice(endColumn).join("");
+      doc.lines.splice(startLine, endLine - startLine + 1, head + tail);
+      return stats(doc);
     },
-    async undo(): Promise<Stats> {
-      const previous = active.undoStack.pop();
+    async undo(id: number): Promise<Stats> {
+      const doc = byId(id);
+      const previous = doc.undoStack.pop();
       if (previous) {
-        active.redoStack.push(active.lines.slice());
-        active.lines = previous;
-        active.dirty = true;
+        doc.redoStack.push(doc.lines.slice());
+        doc.lines = previous;
+        doc.dirty = true;
       }
-      return stats();
+      return stats(doc);
     },
-    async redo(): Promise<Stats> {
-      const next = active.redoStack.pop();
+    async redo(id: number): Promise<Stats> {
+      const doc = byId(id);
+      const next = doc.redoStack.pop();
       if (next) {
-        active.undoStack.push(active.lines.slice());
-        active.lines = next;
-        active.dirty = true;
+        doc.undoStack.push(doc.lines.slice());
+        doc.lines = next;
+        doc.dirty = true;
       }
-      return stats();
+      return stats(doc);
     },
-    async save(): Promise<Stats> {
-      active.dirty = false;
-      const scope = settingsScopeOf(active.path);
+    async save(id: number): Promise<Stats> {
+      const doc = byId(id);
+      if (doc.path === null) {
+        throw new Error("document is untitled; save it under a path first");
+      }
+      doc.dirty = false;
+      const scope = settingsScopeOf(doc.path);
       if (scope) {
-        settingsText[scope] = active.lines.join("\n");
+        settingsText[scope] = doc.lines.join("\n");
         storeSettings(scope, settingsText[scope]);
       }
-      return stats();
+      return stats(doc);
     },
-    async setEncoding(encoding: string, mode: EncodingMode): Promise<Stats> {
+    async saveAs(id: number, path: string): Promise<Stats> {
+      const doc = byId(id);
+      const owner = docs.find(
+        (entry) => entry.id !== id && entry.path === path,
+      );
+      if (owner) {
+        throw new Error(`${path} is already open in another tab`);
+      }
+      doc.path = path;
+      doc.name = path.split(/[\\/]/).pop() || path;
+      doc.dirty = false;
+      const scope = settingsScopeOf(path);
+      if (scope) {
+        settingsText[scope] = doc.lines.join("\n");
+        storeSettings(scope, settingsText[scope]);
+      }
+      return stats(doc);
+    },
+    async setEncoding(
+      id: number,
+      encoding: string,
+      mode: EncodingMode,
+    ): Promise<Stats> {
+      const doc = byId(id);
       /* The preview holds decoded text, so reopen and convert
        * differ only in the label the next save would use. */
-      if (encoding !== active.encoding) {
-        active.encoding = encoding;
-        active.detection = "chosen by user";
-        if (mode === "convert") active.dirty = true;
+      if (encoding !== doc.encoding) {
+        doc.encoding = encoding;
+        doc.detection = "chosen by user";
+        if (mode === "convert") doc.dirty = true;
       }
-      return stats();
+      return stats(doc);
     },
-    async setLineEnding(lineEnding: string): Promise<Stats> {
-      if (lineEnding !== active.lineEnding) {
-        active.lineEnding = lineEnding;
-        active.dirty = true;
+    async setLineEnding(id: number, lineEnding: string): Promise<Stats> {
+      const doc = byId(id);
+      if (lineEnding !== doc.lineEnding) {
+        doc.lineEnding = lineEnding;
+        doc.dirty = true;
       }
-      return stats();
+      return stats(doc);
     },
-    async replaceAll(query: string, replacement: string): Promise<ReplaceResult> {
-      if (!query) return { stats: stats(), replaced: 0 };
+    async replaceAll(
+      id: number,
+      query: string,
+      replacement: string,
+    ): Promise<ReplaceResult> {
+      const doc = byId(id);
+      if (!query) return { stats: stats(doc), replaced: 0 };
       let replaced = 0;
-      const next = active.lines.map((line) => {
+      const next = doc.lines.map((line) => {
         const parts = line.split(query);
         replaced += parts.length - 1;
         return parts.join(replacement);
       });
       if (replaced > 0) {
-        snapshot();
-        active.lines = next;
+        snapshot(doc);
+        doc.lines = next;
       }
-      return { stats: stats(), replaced };
+      return { stats: stats(doc), replaced };
     },
-    async find(query: string): Promise<Match[]> {
+    async find(id: number, query: string): Promise<Match[]> {
+      const doc = byId(id);
       const matches: Match[] = [];
       if (!query) return matches;
-      active.lines.forEach((text, line) => {
+      doc.lines.forEach((text, line) => {
         let from = 0;
         for (;;) {
           const at = text.indexOf(query, from);
@@ -388,6 +457,40 @@ export function createMemoryBackend(
         }
       });
       return matches;
+    },
+    pickOpenFile(): Promise<Stats | null> {
+      /* The preview has no filesystem path to hand back, so the
+       * picked file is read into a new in-memory document. */
+      return new Promise((resolve) => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.onchange = () => {
+          const file = input.files?.[0];
+          if (!file) {
+            resolve(null);
+            return;
+          }
+          void file
+            .text()
+            .then((text) =>
+              resolve(
+                stats(
+                  addDocument(
+                    file.name,
+                    `preview/${file.name}`,
+                    text.replace(/\r\n/g, "\n"),
+                  ),
+                ),
+              ),
+            )
+            .catch(() => resolve(null));
+        };
+        input.oncancel = () => resolve(null);
+        input.click();
+      });
+    },
+    async pickSaveFile(): Promise<string | null> {
+      return null;
     },
     async loadSettings(workspaceHint?: string): Promise<SettingsFiles> {
       return {
@@ -416,4 +519,5 @@ export function createMemoryBackend(
       return settingsFile(scope, workspaceHint);
     },
   };
+  return backend;
 }

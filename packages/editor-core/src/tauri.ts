@@ -5,12 +5,15 @@
  */
 
 /* Tauri backend: every call crosses to the Rust core, which owns
- * the document. Uses the injected global bridge directly, so this
- * package needs no @tauri-apps/api dependency. Command names and
- * argument shapes match the Rust side exactly. */
+ * every open document. Uses the injected global bridge directly,
+ * so this package needs no @tauri-apps/api dependency. Command
+ * names and argument shapes match the Rust side exactly. The tab
+ * summaries are cached here and updated from every result, so the
+ * UI reads one list whichever backend is live. */
 
 import type {
   Backend,
+  DocumentSummary,
   EncodingMode,
   Match,
   ReplaceResult,
@@ -55,35 +58,92 @@ export function createTauriBackend(): TauriBackend {
     return tauri.core.invoke<T>(command, args);
   };
 
-  return {
+  const docs: DocumentSummary[] = [];
+  const upsert = (stats: Stats): Stats => {
+    const summary: DocumentSummary = {
+      id: stats.id,
+      name: stats.name,
+      path: stats.path,
+      dirty: stats.dirty,
+    };
+    const index = docs.findIndex((doc) => doc.id === stats.id);
+    if (index === -1) docs.push(summary);
+    else docs[index] = summary;
+    return stats;
+  };
+  const tracked = async (pending: Promise<Stats>): Promise<Stats> =>
+    upsert(await pending);
+
+  const backend: TauriBackend = {
     kind: "tauri",
-    open: (path: string) => invoke<Stats>("open_document", { path }),
-    getLines: (start: number, count: number) =>
-      invoke<string[]>("get_lines", { start, count }),
-    insert: (line: number, column: number, text: string) =>
-      invoke<Stats>("insert_text", { line, column, text }),
+    docs,
+    open: (path: string) => tracked(invoke<Stats>("open_document", { path })),
+    newDocument: () => tracked(invoke<Stats>("new_document")),
+    activate: (id: number) =>
+      tracked(invoke<Stats>("activate_document", { id })),
+    async listDocuments(): Promise<DocumentSummary[]> {
+      const listed = await invoke<DocumentSummary[]>("list_documents");
+      docs.splice(0, docs.length, ...listed);
+      return docs;
+    },
+    async close(id: number, discard: boolean): Promise<DocumentSummary[]> {
+      const listed = await invoke<DocumentSummary[]>("close_document", {
+        id,
+        discard,
+      });
+      docs.splice(0, docs.length, ...listed);
+      return docs;
+    },
+    getLines: (id: number, start: number, count: number) =>
+      invoke<string[]>("get_lines", { id, start, count }),
+    insert: (id: number, line: number, column: number, text: string) =>
+      tracked(invoke<Stats>("insert_text", { id, line, column, text })),
     deleteRange: (
+      id: number,
       startLine: number,
       startColumn: number,
       endLine: number,
       endColumn: number,
     ) =>
-      invoke<Stats>("delete_range", {
-        startLine,
-        startColumn,
-        endLine,
-        endColumn,
-      }),
-    undo: () => invoke<Stats>("undo"),
-    redo: () => invoke<Stats>("redo"),
-    save: () => invoke<Stats>("save"),
-    find: (query: string) => invoke<Match[]>("find", { query }),
-    setEncoding: (encoding: string, mode: EncodingMode) =>
-      invoke<Stats>("set_encoding", { encoding, mode }),
-    setLineEnding: (lineEnding: string) =>
-      invoke<Stats>("set_line_ending", { lineEnding }),
-    replaceAll: (query: string, replacement: string) =>
-      invoke<ReplaceResult>("replace_all", { query, replacement }),
+      tracked(
+        invoke<Stats>("delete_range", {
+          id,
+          startLine,
+          startColumn,
+          endLine,
+          endColumn,
+        }),
+      ),
+    undo: (id: number) => tracked(invoke<Stats>("undo", { id })),
+    redo: (id: number) => tracked(invoke<Stats>("redo", { id })),
+    save: (id: number) => tracked(invoke<Stats>("save", { id })),
+    saveAs: (id: number, path: string) =>
+      tracked(invoke<Stats>("save_as", { id, path })),
+    find: (id: number, query: string) =>
+      invoke<Match[]>("find", { id, query }),
+    setEncoding: (id: number, encoding: string, mode: EncodingMode) =>
+      tracked(invoke<Stats>("set_encoding", { id, encoding, mode })),
+    setLineEnding: (id: number, lineEnding: string) =>
+      tracked(invoke<Stats>("set_line_ending", { id, lineEnding })),
+    async replaceAll(
+      id: number,
+      query: string,
+      replacement: string,
+    ): Promise<ReplaceResult> {
+      const result = await invoke<ReplaceResult>("replace_all", {
+        id,
+        query,
+        replacement,
+      });
+      upsert(result.stats);
+      return result;
+    },
+    async pickOpenFile(): Promise<Stats | null> {
+      const path = await invoke<string | null>("pick_open_file");
+      return path === null ? null : backend.open(path);
+    },
+    pickSaveFile: (defaultName: string) =>
+      invoke<string | null>("pick_save_file", { defaultName }),
     loadSettings: (workspaceHint?: string) =>
       invoke<SettingsFiles>("load_settings", {
         workspaceHint: workspaceHint ?? null,
@@ -100,4 +160,5 @@ export function createTauriBackend(): TauriBackend {
         workspaceHint: workspaceHint ?? null,
       }),
   };
+  return backend;
 }

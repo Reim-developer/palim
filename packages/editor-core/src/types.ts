@@ -5,15 +5,20 @@
  */
 
 /* The backend contract shared by the Tauri core and the in-memory
- * preview. The document never lives in the webview under Tauri:
- * the Rust core owns the piece table, journal, and undo history,
- * and the UI renders a virtualized window of lines fetched per
- * frame. Stats field names are snake_case because that is the
- * shape the Rust commands return; the memory backend mirrors it
- * exactly so the UI cannot tell the two apart except by kind. */
+ * preview. Documents are addressed by a stable numeric id in both:
+ * under Tauri the Rust core owns every open document, its piece
+ * table, journal, and undo history, and the UI renders a
+ * virtualized window of lines fetched per frame; the preview keeps
+ * the same documents in memory. Stats field names are snake_case
+ * because that is the shape the Rust commands return; the memory
+ * backend mirrors it exactly so the UI cannot tell the two apart
+ * except by kind. */
 
 export interface Stats {
-  path: string;
+  id: number;
+  name: string;
+  /** Null while the document is untitled. */
+  path: string | null;
   bytes: number;
   /** At least 1: an empty document is one empty line, and a
    * trailing newline adds a final empty line. Both backends
@@ -53,8 +58,10 @@ export interface SampleDoc {
 
 /** What the tab strip and file panel need to know about a document. */
 export interface DocumentSummary {
+  id: number;
   name: string;
-  path: string;
+  path: string | null;
+  dirty: boolean;
 }
 
 export type EncodingMode = "reopen" | "convert";
@@ -99,27 +106,48 @@ export const FIND_LIMIT = 1000;
 
 export interface Backend {
   kind: "tauri" | "memory";
-  /** Open documents; only the memory backend tracks several. */
-  docs?: DocumentSummary[];
-  /** Switch the active memory document. Synchronous: no I/O. */
-  activate?(name: string): Stats;
+  /** Open documents in tab order, kept current by every call. */
+  docs: DocumentSummary[];
+  /** Open a path, or activate the document already bound to it. */
   open(path: string): Promise<Stats>;
-  getLines(start: number, count: number): Promise<string[]>;
-  insert(line: number, column: number, text: string): Promise<Stats>;
+  /** Create a new untitled document. */
+  newDocument(): Promise<Stats>;
+  /** Statistics for an already open document (tab switch). */
+  activate(id: number): Promise<Stats>;
+  /** Refresh and return every open document in tab order. */
+  listDocuments(): Promise<DocumentSummary[]>;
+  /** Close a document. With discard, unsaved edits are dropped
+   * for good (the journal is checkpointed); without it, a dirty
+   * document's journal stays and reopening recovers the edits. */
+  close(id: number, discard: boolean): Promise<DocumentSummary[]>;
+  getLines(id: number, start: number, count: number): Promise<string[]>;
+  insert(id: number, line: number, column: number, text: string): Promise<Stats>;
   deleteRange(
+    id: number,
     startLine: number,
     startColumn: number,
     endLine: number,
     endColumn: number,
   ): Promise<Stats>;
-  undo(): Promise<Stats>;
-  redo(): Promise<Stats>;
-  save(): Promise<Stats>;
-  find(query: string): Promise<Match[]>;
-  setEncoding(encoding: string, mode: EncodingMode): Promise<Stats>;
-  setLineEnding(lineEnding: string): Promise<Stats>;
-  replaceAll(query: string, replacement: string): Promise<ReplaceResult>;
-  /** Both settings documents. The hint is the open document path,
+  undo(id: number): Promise<Stats>;
+  redo(id: number): Promise<Stats>;
+  save(id: number): Promise<Stats>;
+  /** Save under a new path and bind the document to it. Refused
+   * when another open document already owns the target. */
+  saveAs(id: number, path: string): Promise<Stats>;
+  find(id: number, query: string): Promise<Match[]>;
+  setEncoding(id: number, encoding: string, mode: EncodingMode): Promise<Stats>;
+  setLineEnding(id: number, lineEnding: string): Promise<Stats>;
+  replaceAll(id: number, query: string, replacement: string): Promise<ReplaceResult>;
+  /** Native open-file dialog, then open the chosen file. Null
+   * when the user cancels. The preview reads the picked file
+   * into a new in-memory document instead. */
+  pickOpenFile(): Promise<Stats | null>;
+  /** Native save-file dialog. Null when the user cancels, and
+   * always null in the preview, which has no filesystem: the UI
+   * asks for a name itself there. */
+  pickSaveFile(defaultName: string): Promise<string | null>;
+  /** Both settings documents. The hint is an open document path,
    * used to find the workspace root; nothing is created. */
   loadSettings(workspaceHint?: string): Promise<SettingsFiles>;
   /** Atomically replaces one settings document, creating
