@@ -10,6 +10,7 @@
   import EditorSurface from "@/components/EditorSurface.svelte";
   import EncodingMenu from "@/components/EncodingMenu.svelte";
   import LeftPanel from "@/components/LeftPanel.svelte";
+  import Notifications from "@/components/Notifications.svelte";
   import OutlinePanel from "@/components/OutlinePanel.svelte";
   import Rail from "@/components/Rail.svelte";
   import StatusBar from "@/components/StatusBar.svelte";
@@ -76,4 +77,5 @@
   <EncodingMenu />
   <CommandPalette />
   <DocumentDialogs />
+  <Notifications />
 </div>

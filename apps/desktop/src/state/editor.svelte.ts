@@ -97,6 +97,14 @@ export class EditorStore {
   menuOpen = $state(false);
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
+  /** Error notifications, VS Code style: light cards in the
+   * corner that never block typing, dismissed by hand. Errors
+   * do not live in the status bar, where they truncate and
+   * read as permanent state. */
+  notifications = $state<{ id: number; message: string }[]>([]);
+  /** Encoding reopen awaiting confirmation, because it
+   * discards unsaved edits. */
+  pendingEncodingReopen = $state<string | null>(null);
   outline = $state<OutlineEntry[]>([]);
   /** Diagnostics for the active document: settings schema
    * problems, or language-server diagnostics. One list, one
@@ -366,9 +374,30 @@ export class EditorStore {
 
   #messageTimer: ReturnType<typeof setTimeout> | null = null;
 
+  #notificationSeq = 0;
+
+  dismissNotification(id: number): void {
+    this.notifications = this.notifications.filter(
+      (entry) => entry.id !== id,
+    );
+  }
+
   /* Transient status messages expire instead of reading as
-   * current state forever; errors stay until the next action. */
+   * current state forever. Errors (sticky) become corner
+   * notifications instead: visible in full, dismissible, and
+   * never in the way of typing. */
   #setMessage(message: string, sticky = false): void {
+    if (sticky && message) {
+      const text = message.replace(/^Error:\s*/, "");
+      if (!this.notifications.some((entry) => entry.message === text)) {
+        this.#notificationSeq += 1;
+        this.notifications = [
+          ...this.notifications.slice(-4),
+          { id: this.#notificationSeq, message: text },
+        ];
+      }
+      return;
+    }
     this.message = message;
     if (this.#messageTimer) clearTimeout(this.#messageTimer);
     this.#messageTimer = null;
@@ -1582,16 +1611,32 @@ export class EditorStore {
       this.#invalidateFind();
       this.encodingMenu = null;
       if (mode === "reopen" && this.stats?.dirty) {
-        const proceed = window.confirm(
-          "Reopen with a different encoding discards unsaved edits. Continue?",
-        );
-        if (!proceed) return;
+        /* In-app confirmation, not a native dialog: the choice
+         * is made in DocumentDialogs and resumes here. */
+        this.pendingEncodingReopen = encoding;
+        return;
       }
       if (!this.stats) return;
       await this.#applyStats(
         await this.#backend.setEncoding(this.stats.id, encoding, mode),
       );
     });
+  }
+
+  confirmEncodingReopen(): Promise<void> {
+    const encoding = this.pendingEncodingReopen;
+    this.pendingEncodingReopen = null;
+    if (!encoding) return Promise.resolve();
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      await this.#applyStats(
+        await this.#backend.setEncoding(this.stats.id, encoding, "reopen"),
+      );
+    });
+  }
+
+  cancelEncodingReopen(): void {
+    this.pendingEncodingReopen = null;
   }
 
   applyLineEnding(lineEnding: string): Promise<void> {

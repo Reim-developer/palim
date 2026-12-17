@@ -512,12 +512,18 @@ kbd {
 .palette-foot span { display: inline-flex; gap: 5px; align-items: center; }
 
 /* ---------- document dialogs ---------- */
-.dialog-card {
-  width: min(420px, 92vw); background: var(--sheet-raised);
-  border: 1px solid var(--line); border-radius: 14px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, .55); padding: 18px;
+/* Dialogs stay light, VS Code manner: a whisper of backdrop,
+ * a small card, no blur and no heavy shadow. */
+.dialog-backdrop {
+  background: rgba(10, 8, 5, .28); backdrop-filter: none;
+  align-items: center; padding-top: 0;
 }
-.dialog-text { margin: 0 0 14px; color: var(--ink); font-size: 13.5px; }
+.dialog-card {
+  width: min(380px, 92vw); background: var(--sheet-raised);
+  border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .35); padding: 14px 16px;
+}
+.dialog-text { margin: 0 0 10px; color: var(--ink); font-size: 13.5px; }
 .dialog-note { margin: -8px 0 14px; color: var(--ink-faint); font-size: 12px; }
 .dialog-input { margin-bottom: 14px; }
 .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
@@ -649,3 +655,27 @@ kbd {
 .syn-property { color: #d9b45c; }
 .scroll-mark.diagnostic { background: var(--red); }
 .scroll-mark.diagnostic.warning { background: var(--yellow); }
+
+/* ---------- notifications ---------- */
+.notifications {
+  position: fixed; right: 14px; bottom: 40px; z-index: 45;
+  display: flex; flex-direction: column; gap: 8px;
+  width: min(360px, calc(100vw - 28px));
+}
+.notification {
+  display: flex; align-items: flex-start; gap: 10px;
+  background: var(--sheet-raised); border: 1px solid var(--line);
+  border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, .35);
+  padding: 10px 8px 10px 12px;
+}
+.notification-icon {
+  flex: none; width: 16px; height: 16px; margin-top: 1px;
+  display: grid; place-items: center; border-radius: 50%;
+  background: var(--red); color: #fff7ec;
+  font-size: 11px; font-weight: 700; line-height: 1;
+}
+.notification-text {
+  flex: 1; margin: 0; color: var(--ink-soft); font-size: 12.5px;
+  line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.notification-close { flex: none; margin-top: -3px; }

@@ -71,3 +71,6 @@
 - JetBrains Mono is bundled with the application (Fontsource,
   OFL-1.1), so the editor surface no longer depends on a
   locally installed font.
+- Errors are light corner notifications in the VS Code manner
+  instead of truncated sticky status-bar text; confirmation
+  dialogs are in-app and lose the heavy backdrop and shadow.

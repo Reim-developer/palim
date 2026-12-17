@@ -40,12 +40,21 @@
     editor.cancelSaveAs();
     focusEditor();
   }
+
+  function confirmEncodingReopen(): void {
+    void editor.confirmEncodingReopen().then(focusEditor);
+  }
+
+  function cancelEncodingReopen(): void {
+    editor.cancelEncodingReopen();
+    focusEditor();
+  }
 </script>
 
 {#if editor.pendingClose}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="palette"
+    class="palette dialog-backdrop"
     onmousedown={(event) => {
       if (event.target === event.currentTarget) confirmClose("cancel");
     }}
@@ -85,7 +94,7 @@
 {#if editor.saveAsPrompt}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="palette"
+    class="palette dialog-backdrop"
     onmousedown={(event) => {
       if (event.target === event.currentTarget) cancelSaveAs();
     }}
@@ -120,6 +129,42 @@
           type="button"
           class="text-btn dialog-quiet"
           onclick={cancelSaveAs}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if editor.pendingEncodingReopen}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="palette dialog-backdrop"
+    onmousedown={(event) => {
+      if (event.target === event.currentTarget) cancelEncodingReopen();
+    }}
+  >
+    <div class="dialog-card" role="alertdialog" aria-label="Reopen with encoding">
+      <p class="dialog-text">
+        Reopen as <strong>{editor.pendingEncodingReopen}</strong>?
+      </p>
+      <p class="dialog-note">
+        Unsaved edits are discarded; the file is decoded again
+        from its saved bytes.
+      </p>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="text-btn dialog-primary"
+          onclick={confirmEncodingReopen}
+        >
+          Reopen
+        </button>
+        <button
+          type="button"
+          class="text-btn dialog-quiet"
+          onclick={cancelEncodingReopen}
         >
           Cancel
         </button>

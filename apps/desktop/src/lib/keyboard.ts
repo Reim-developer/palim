@@ -220,6 +220,14 @@ export function attachKeyboard(): () => void {
       }
       return;
     }
+    if (editor.pendingEncodingReopen) {
+      event.preventDefault();
+      if (event.key === "Escape") {
+        editor.cancelEncodingReopen();
+        focusEditor();
+      }
+      return;
+    }
     if (editor.saveAsPrompt && !isEditableTarget(event.target)) {
       event.preventDefault();
       if (event.key === "Escape") {
