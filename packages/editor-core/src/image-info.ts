@@ -16,6 +16,8 @@
  * throws on hostile input: truncated or corrupt structures
  * are reported as rows, not exceptions. */
 
+import { buf as crc32buf } from "crc-32";
+
 export interface ImageInfoRow {
   label: string;
   value: string;
@@ -238,22 +240,10 @@ async function inflateZlib(bytes: Uint8Array): Promise<Uint8Array | null> {
   }
 }
 
-const CRC_TABLE: Uint32Array = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(bytes: Uint8Array, seed = 0xffffffff): number {
-  let crc = seed;
-  for (const byte of bytes) {
-    crc = (CRC_TABLE[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
-  }
-  return crc;
+/* PNG chunk CRCs come from the crc-32 library; chaining its
+ * seed over type then data avoids copying either. */
+function crc32(bytes: Uint8Array, seed?: number): number {
+  return crc32buf(bytes, seed) >>> 0;
 }
 
 /* ---- ICC profile ---- */
@@ -555,9 +545,9 @@ async function describePng(r: Reader, sections: Sections): Promise<HeaderFacts> 
      * data is the bulk of the file and skipping it keeps the
      * check O(header), which is what this panel inspects. */
     if (type !== "IDAT" && size <= 16 * 1024 * 1024) {
-      const crc = crc32(r.bytes(dataAt, size), crc32(r.bytes(at + 4, 4))) ^ 0xffffffff;
+      const crc = crc32(r.bytes(dataAt, size), crc32(r.bytes(at + 4, 4)) | 0);
       crcChecked += 1;
-      if ((crc >>> 0) !== u32be(r, dataAt + size)) crcBad += 1;
+      if (crc !== u32be(r, dataAt + size)) crcBad += 1;
     }
     if (type === "IHDR" && size >= 13) {
       width = u32be(r, dataAt);

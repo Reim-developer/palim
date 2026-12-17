@@ -11,6 +11,16 @@
  * were replaced; encoding fails on characters the target cannot
  * represent instead of substituting placeholders. */
 
+/// <reference path="./windows-1258.d.ts" />
+import { TextEncoder as LegacyTextEncoder } from "@kayahr/text-encoding/no-encodings";
+import "@kayahr/text-encoding/encodings/windows-1252.js";
+import "@kayahr/text-encoding/encodings/shift_jis.js";
+import "@kayahr/text-encoding/encodings/gbk.js";
+import "@kayahr/text-encoding/encodings/big5.js";
+import "@kayahr/text-encoding/encodings/euc-kr.js";
+import "@kayahr/text-encoding/encodings/utf-16le.js";
+import "@kayahr/text-encoding/encodings/utf-16be.js";
+import { encode as encodeWindows1258 } from "windows-1258";
 import type { Encoding } from "./types";
 
 export interface DecodedText {
@@ -112,30 +122,19 @@ function decodeUtf32(bytes: Uint8Array, littleEndian: boolean): DecodedText {
       : !littleEndian && startsWith(bytes, [0x00, 0x00, 0xfe, 0xff])
         ? bytes.slice(4)
         : bytes;
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
   let decodeErrors = body.length % 4 !== 0;
   let text = "";
-  for (let i = 0; i + 4 <= body.length; i += 4) {
-    const unit = littleEndian
-      ? (body[i] ?? 0) |
-        ((body[i + 1] ?? 0) << 8) |
-        ((body[i + 2] ?? 0) << 16) |
-        ((body[i + 3] ?? 0) << 24)
-      : ((body[i] ?? 0) << 24) |
-        ((body[i + 1] ?? 0) << 16) |
-        ((body[i + 2] ?? 0) << 8) |
-        (body[i + 3] ?? 0);
-    const codePoint = unit >>> 0;
-    if (
-      codePoint > 0x10ffff ||
-      (codePoint >= 0xd800 && codePoint <= 0xdfff)
-    ) {
-      text += "�";
+  for (let offset = 0; offset + 4 <= body.length; offset += 4) {
+    const codePoint = view.getUint32(offset, littleEndian);
+    if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+      text += "\uFFFD";
       decodeErrors = true;
     } else {
       text += String.fromCodePoint(codePoint);
     }
   }
-  if (decodeErrors && body.length % 4 !== 0) text += "�";
+  if (decodeErrors && body.length % 4 !== 0) text += "\uFFFD";
   return { text, decodeErrors };
 }
 
@@ -174,86 +173,65 @@ export function decodeBytes(
   }
 }
 
-/* Reverse decode tables for legacy encodings, built lazily by
- * decoding every candidate byte sequence once. First mapping
- * wins, so encoding is the exact inverse of decoding for the
- * characters the table reaches. */
-const legacyTables = new Map<string, Map<string, number[]>>();
+/* Legacy encoding is library work: @kayahr/text-encoding for
+ * the WHATWG legacy set and the windows-1258 package for
+ * Vietnamese. The only local logic is the windows-1258
+ * grapheme transform below: its index stores a precomposed
+ * vowel as a base byte plus a combining tone byte, so the
+ * encoder accepts "ê" + combining acute but not "ế" itself.
+ * Each grapheme is therefore offered to the library in the
+ * decomposed forms it can encode; the codec itself, including
+ * its error on unmappable characters, is the library's. */
 
-function legacyTable(label: string): Map<string, number[]> {
-  const cached = legacyTables.get(label);
-  if (cached) return cached;
-  const decoder = new TextDecoder(label, { fatal: true });
-  const table = new Map<string, number[]>();
-  const add = (bytes: number[]): void => {
-    try {
-      const text = decoder.decode(new Uint8Array(bytes));
-      if (Array.from(text).length === 1 && !table.has(text)) {
-        table.set(text, bytes);
-      }
-    } catch {
-      /* Not a valid sequence in this encoding. */
-    }
-  };
-  for (let byte = 0; byte < 256; byte += 1) add([byte]);
-  if (label !== "windows-1252" && label !== "windows-1258") {
-    for (let lead = 0x81; lead <= 0xfe; lead += 1) {
-      for (let trail = 0x40; trail <= 0xfe; trail += 1) {
-        if (trail !== 0x7f) add([lead, trail]);
-      }
-    }
-  }
-  legacyTables.set(label, table);
-  return table;
-}
-
-function encodeLegacy(text: string, encoding: Encoding): Uint8Array {
-  const label = LEGACY_LABELS[encoding];
-  if (!label) throw new Error(`unsupported encoding ${encoding}`);
-  const table = legacyTable(label);
+function encodeWindows1258Text(text: string): Uint8Array {
   const out: number[] = [];
-  for (const char of text) {
-    const direct = table.get(char);
-    if (direct) {
-      out.push(...direct);
-      continue;
+  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  for (const { segment } of segmenter.segment(text)) {
+    const parts = Array.from(segment.normalize("NFD"));
+    const candidates = [segment, segment.normalize("NFD")];
+    for (let skip = 1; skip < parts.length; skip += 1) {
+      const base = ((parts[0] ?? "") + (parts[skip] ?? "")).normalize("NFC");
+      const rest = parts.filter((_, index) => index !== 0 && index !== skip);
+      candidates.push(base + rest.join(""));
     }
-    /* Windows-1258 stores some Vietnamese vowels as a base byte
-     * plus a combining tone byte: compose the base with one
-     * modifier, then emit the remaining marks. */
-    const parts = Array.from(char.normalize("NFD"));
-    let encoded: number[] | null = null;
-    if (parts.length > 1) {
-      for (let skip = 1; skip < parts.length && !encoded; skip += 1) {
-        const base = ((parts[0] ?? "") + (parts[skip] ?? "")).normalize(
-          "NFC",
-        );
-        const baseBytes = table.get(base);
-        if (!baseBytes) continue;
-        const rest = parts.filter((_, index) => index !== 0 && index !== skip);
-        const restBytes = rest.map((part) => table.get(part));
-        if (restBytes.every((bytes) => bytes !== undefined)) {
-          encoded = [
-            ...baseBytes,
-            ...restBytes.flatMap((bytes) => bytes ?? []),
-          ];
-        }
-      }
-      if (!encoded) {
-        const partBytes = parts.map((part) => table.get(part));
-        if (partBytes.every((bytes) => bytes !== undefined)) {
-          encoded = partBytes.flatMap((bytes) => bytes ?? []);
-        }
+    let encoded: Uint16Array | null = null;
+    for (const candidate of candidates) {
+      try {
+        encoded = encodeWindows1258(candidate);
+        break;
+      } catch {
+        /* Try the next decomposition. */
       }
     }
     if (!encoded) {
       throw new Error(
-        `character ${JSON.stringify(char)} cannot be represented in ${encoding}`,
+        `character ${JSON.stringify(segment)} cannot be represented in Windows-1258`,
       );
     }
     out.push(...encoded);
   }
   return new Uint8Array(out);
+}
+
+function encodeLegacy(text: string, encoding: Encoding): Uint8Array {
+  if (encoding === "Windows-1258") return encodeWindows1258Text(text);
+  const label = LEGACY_LABELS[encoding];
+  if (!label) throw new Error(`unsupported encoding ${encoding}`);
+  try {
+    return new LegacyTextEncoder(label).encode(text);
+  } catch {
+    const bad = Array.from(text).find((char) => {
+      try {
+        new LegacyTextEncoder(label).encode(char);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    throw new Error(
+      `character ${JSON.stringify(bad ?? "")} cannot be represented in ${encoding}`,
+    );
+  }
 }
 
 /** Encodes text as `encoding`, with a byte order mark where the
@@ -272,14 +250,13 @@ export function encodeText(text: string, encoding: Encoding): Uint8Array {
     case "UTF-16 LE":
     case "UTF-16 BE": {
       const littleEndian = encoding === "UTF-16 LE";
-      const out = new Uint8Array(2 + text.length * 2);
+      const body = new LegacyTextEncoder(
+        littleEndian ? "utf-16le" : "utf-16be",
+      ).encode(text);
+      const out = new Uint8Array(2 + body.length);
       out[0] = littleEndian ? 0xff : 0xfe;
       out[1] = littleEndian ? 0xfe : 0xff;
-      for (let i = 0; i < text.length; i += 1) {
-        const unit = text.charCodeAt(i);
-        out[2 + i * 2] = littleEndian ? unit & 0xff : unit >> 8;
-        out[3 + i * 2] = littleEndian ? unit >> 8 : unit & 0xff;
-      }
+      out.set(body, 2);
       return out;
     }
     case "UTF-32 LE":
@@ -290,13 +267,9 @@ export function encodeText(text: string, encoding: Encoding): Uint8Array {
       out.set(
         littleEndian ? [0xff, 0xfe, 0x00, 0x00] : [0x00, 0x00, 0xfe, 0xff],
       );
+      const view = new DataView(out.buffer);
       chars.forEach((char, index) => {
-        const codePoint = char.codePointAt(0) ?? 0;
-        const at = 4 + index * 4;
-        for (let byte = 0; byte < 4; byte += 1) {
-          const shift = littleEndian ? byte * 8 : (3 - byte) * 8;
-          out[at + byte] = (codePoint >> shift) & 0xff;
-        }
+        view.setUint32(4 + index * 4, char.codePointAt(0) ?? 0, littleEndian);
       });
       return out;
     }

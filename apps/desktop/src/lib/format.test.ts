@@ -10,7 +10,7 @@ import {
   charLength,
   clamp,
   fileName,
-  fuzzyScore,
+  fuzzyRank,
   selectionRange,
   windowLines,
 } from "@/lib/format";
@@ -68,20 +68,22 @@ describe("selectionRange", () => {
   });
 });
 
-describe("fuzzyScore", () => {
-  it("scores an empty query as neutral and a miss as -1", () => {
-    expect(fuzzyScore("", "anything")).toBe(0);
-    expect(fuzzyScore("xyz", "palette")).toBe(-1);
+describe("fuzzyRank", () => {
+  const labels = ["open palette", "palette", "save file"];
+  const rank = (query: string): string[] =>
+    fuzzyRank(query, labels, (label) => label);
+
+  it("keeps order on an empty query and drops misses", () => {
+    expect(rank("")).toEqual(labels);
+    expect(rank("xyz")).toEqual([]);
   });
 
-  it("prefers a direct substring, earlier first", () => {
-    expect(fuzzyScore("pal", "palette")).toBeGreaterThan(
-      fuzzyScore("pal", "open palette"),
-    );
+  it("prefers the tighter match", () => {
+    expect(rank("pal")[0]).toBe("palette");
   });
 
   it("matches a subsequence case-insensitively", () => {
-    expect(fuzzyScore("OP", "open palette")).toBeGreaterThan(0);
-    expect(fuzzyScore("po", "open palette")).toBe(-1);
+    expect(rank("OP")).toContain("open palette");
+    expect(rank("po")).not.toContain("open palette");
   });
 });

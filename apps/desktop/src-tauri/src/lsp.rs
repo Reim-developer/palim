@@ -933,52 +933,17 @@ fn normalize_locations(result: &Value) -> Vec<LspLocation> {
         .collect()
 }
 
-/// `file://` URI for a path, percent-encoding everything outside
-/// the unreserved set plus `/` and the Windows drive colon.
+/// `file://` URI for a path, through the url crate: percent
+/// encoding and Windows drive handling are its job, not ours.
 fn path_to_uri(path: &Path) -> String {
-    let text = path.display().to_string().replace('\\', "/");
-    let mut uri = String::from("file://");
-    if !text.starts_with('/') {
-        uri.push('/');
-    }
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
-                uri.push(byte as char);
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(uri, "%{byte:02X}");
-            }
-        }
-    }
-    uri
+    url::Url::from_file_path(path).map_or_else(
+        |()| format!("file://{}", path.display()),
+        |uri| uri.to_string(),
+    )
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
-            decoded.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    let text = String::from_utf8(decoded).ok()?;
-    /* Windows URIs carry a leading slash before the drive. */
-    let text = if text.len() > 2 && text.starts_with('/') && text.as_bytes()[2] == b':' {
-        text[1..].to_owned()
-    } else {
-        text
-    };
-    Some(PathBuf::from(text))
+    url::Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 #[cfg(test)]
@@ -991,9 +956,11 @@ mod tests {
         let uri = path_to_uri(path);
         assert!(uri.starts_with("file:///home/user/my%20project/"));
         assert_eq!(uri_to_path(&uri).unwrap(), path);
+        /* Drive letters parse as drives only on Windows. */
+        #[cfg(windows)]
         assert_eq!(
             uri_to_path("file:///C:/code/main.ts").unwrap(),
-            PathBuf::from("C:/code/main.ts")
+            PathBuf::from(r"C:\code\main.ts")
         );
     }
 
@@ -1095,6 +1062,7 @@ mod tests {
     /// `--ignored`.
     #[test]
     #[ignore = "needs pyright-langserver and vtsls installed"]
+    #[allow(clippy::too_many_lines)] // One end-to-end scenario per server.
     fn real_servers_answer() {
         let root = std::env::temp_dir().join(format!("palim-lsp-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1176,12 +1144,22 @@ mod tests {
             "vtsls diagnostics missing: {diagnostics:?}"
         );
         let definition = manager
-            .definition(&snapshot, 3, 25, "const message: number = greet(\"palim\");")
+            .definition(
+                &snapshot,
+                3,
+                25,
+                "const message: number = greet(\"palim\");",
+            )
             .unwrap();
         assert_eq!(definition.len(), 1);
         assert_eq!(definition[0].line, 0);
         let hover = manager
-            .hover(&snapshot, 3, 25, "const message: number = greet(\"palim\");")
+            .hover(
+                &snapshot,
+                3,
+                25,
+                "const message: number = greet(\"palim\");",
+            )
             .unwrap();
         assert!(
             hover.is_some_and(|hover| hover.text.contains("greet")),

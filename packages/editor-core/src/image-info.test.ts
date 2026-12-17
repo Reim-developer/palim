@@ -6,6 +6,7 @@
 
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { buf as crc32 } from "crc-32";
 import { inspectImage, inspectImageBase64 } from "./image-info";
 import type { ImageInfo } from "./image-info";
 
@@ -133,18 +134,7 @@ function exifTiff(): Uint8Array {
 function pngChunk(type: string, data: Uint8Array): Uint8Array {
   /* CRC is filled with a real value by the crc32 below. */
   const body = concat([ascii(type), data]);
-  return concat([u32be(data.length), body, u32be(crc32(body))]);
-}
-
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let k = 0; k < 8; k += 1) {
-      crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+  return concat([u32be(data.length), body, u32be(crc32(body) >>> 0)]);
 }
 
 function samplePng(): Uint8Array {

@@ -4,6 +4,7 @@
         "@palim/editor-core": "workspace:*",
         "@palim/keybindings": "workspace:*",
         "@palim/settings": "workspace:*",
+        "fzf": "^0.5.2",
         "svelte": "^5.0.0",
         "tree-sitter-javascript": "^0.25.0",
         "tree-sitter-python": "^0.25.0",

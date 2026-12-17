@@ -57,16 +57,9 @@ impl BaseFingerprint {
 }
 const MAX_RECORD: u32 = 256 * 1024 * 1024;
 
+/* CRC-32 from crc32fast, never a local table or bit loop. */
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 fn encode_transaction(edits: &[Edit]) -> Result<Vec<u8>> {
@@ -341,7 +334,14 @@ impl Journal {
                 let hash = reader.u64()?;
                 let encoding_len = usize::from(reader.u8()?);
                 let encoding = String::from_utf8(reader.take(encoding_len)?.to_vec()).ok()?;
-                Some((reader.offset, BaseFingerprint { len, hash, encoding }))
+                Some((
+                    reader.offset,
+                    BaseFingerprint {
+                        len,
+                        hash,
+                        encoding,
+                    },
+                ))
             })();
             match parsed {
                 Some((offset, base)) => (offset, Some(base)),

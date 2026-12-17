@@ -6,7 +6,7 @@
    */
   import SymbolIcon from "@/components/SymbolIcon.svelte";
   import { focusEditor, focusFilterQuery, focusFindQuery } from "@/lib/dom";
-  import { fuzzyScore, type OutlineKind } from "@/lib/format";
+  import { fuzzyRank, type OutlineKind } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
@@ -324,11 +324,7 @@
   }
 
   const items = $derived(
-    actions()
-      .map((item) => ({ item, score: fuzzyScore(query.trim(), item.label) }))
-      .filter((entry) => entry.score >= 0)
-      .sort((a, b) => b.score - a.score)
-      .map((entry) => entry.item),
+    fuzzyRank(query, actions(), (item) => item.label),
   );
 
   $effect(() => {
