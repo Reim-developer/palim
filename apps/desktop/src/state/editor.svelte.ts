@@ -30,9 +30,12 @@ import {
   windowLines,
 } from "@/lib/format";
 import { hoverPlainText, stripSnippet, wordRangeAt } from "@/lib/lsp";
+import { ListenerSet, SerialQueue } from "@/lib/observable";
 import { extractOutline } from "@/lib/outline";
 import { treeSitterLanguage } from "@/lib/treesitter";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
+import { NotificationCenter } from "@/state/notifications.svelte";
+import type { Notification } from "@/state/notifications.svelte";
 
 /* Editor state and every operation on it.
  *
@@ -98,11 +101,6 @@ export class EditorStore {
   menuOpen = $state(false);
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
-  /** Error notifications, VS Code style: light cards in the
-   * corner that never block typing, dismissed by hand. Errors
-   * do not live in the status bar, where they truncate and
-   * read as permanent state. */
-  notifications = $state<{ id: number; message: string }[]>([]);
   /** Encoding reopen awaiting confirmation, because it
    * discards unsaved edits. */
   pendingEncodingReopen = $state<string | null>(null);
@@ -160,12 +158,19 @@ export class EditorStore {
   /** The active document is a read-only image view. */
   isImage: boolean = $derived(this.stats?.kind === "image");
 
+  #notificationCenter = new NotificationCenter();
+
+  /** Visible error notifications, oldest first. */
+  get notifications(): Notification[] {
+    return this.#notificationCenter.items;
+  }
+
   readonly backendKind: "tauri" | "memory";
   #backend: Backend;
-  #queue: Promise<void> = Promise.resolve();
+  #queue = new SerialQueue((error) => this.#setMessage(String(error), true));
   #booted = false;
-  #listeners = new Set<DocumentListener>();
-  #workspaceListeners = new Set<WorkspaceListener>();
+  #listeners = new ListenerSet<[string, string | null]>();
+  #workspaceListeners = new ListenerSet<[string]>();
   #imageCache = new Map<number, ImageData>();
   /** Cursor and scroll per tab, restored on switch. */
   #viewStates = new Map<
@@ -179,13 +184,11 @@ export class EditorStore {
   }
 
   addDocumentListener(listener: DocumentListener): () => void {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    return this.#listeners.add(listener);
   }
 
   addWorkspaceListener(listener: WorkspaceListener): () => void {
-    this.#workspaceListeners.add(listener);
-    return () => this.#workspaceListeners.delete(listener);
+    return this.#workspaceListeners.add(listener);
   }
 
   /* ------------------------------------------------------------ */
@@ -193,15 +196,7 @@ export class EditorStore {
   /* ------------------------------------------------------------ */
 
   #enqueue(operation: () => Promise<void>): Promise<void> {
-    const run = async (): Promise<void> => {
-      try {
-        await operation();
-      } catch (error) {
-        this.#setMessage(String(error), true);
-      }
-    };
-    this.#queue = this.#queue.then(run, run);
-    return this.#queue;
+    return this.#queue.enqueue(operation);
   }
 
   #docsFromBackend(): DocEntry[] {
@@ -337,7 +332,7 @@ export class EditorStore {
       const text = isSettingsPath(stats.path)
         ? (await this.#backend.getLines(stats.id, 0, stats.lines)).join("\n")
         : null;
-      for (const listener of this.#listeners) listener(stats.path, text);
+      this.#listeners.emit(stats.path, text);
     }
   }
 
@@ -411,12 +406,8 @@ export class EditorStore {
 
   #messageTimer: ReturnType<typeof setTimeout> | null = null;
 
-  #notificationSeq = 0;
-
   dismissNotification(id: number): void {
-    this.notifications = this.notifications.filter(
-      (entry) => entry.id !== id,
-    );
+    this.#notificationCenter.dismiss(id);
   }
 
   /* Transient status messages expire instead of reading as
@@ -425,14 +416,7 @@ export class EditorStore {
    * never in the way of typing. */
   #setMessage(message: string, sticky = false): void {
     if (sticky && message) {
-      const text = message.replace(/^Error:\s*/, "");
-      if (!this.notifications.some((entry) => entry.message === text)) {
-        this.#notificationSeq += 1;
-        this.notifications = [
-          ...this.notifications.slice(-4),
-          { id: this.#notificationSeq, message: text },
-        ];
-      }
+      this.#notificationCenter.push(message.replace(/^Error:\s*/, ""));
       return;
     }
     this.message = message;
@@ -580,9 +564,7 @@ export class EditorStore {
       this.#adoptWorkspace(listing);
       this.panel = "files";
       this.leftOpen = true;
-      for (const listener of this.#workspaceListeners) {
-        listener(listing.path);
-      }
+      this.#workspaceListeners.emit(listing.path);
       await this.#refresh();
     });
   }
@@ -901,9 +883,7 @@ export class EditorStore {
           this.#adoptWorkspace(listing);
           this.panel = "files";
           this.leftOpen = true;
-          for (const listener of this.#workspaceListeners) {
-            listener(listing.path);
-          }
+          this.#workspaceListeners.emit(listing.path);
         } else {
           await this.#switchTo(await this.#backend.open(path));
         }
@@ -1166,9 +1146,7 @@ export class EditorStore {
         await this.#applyStats(stats, { outline: true });
       } else if (stats.path && this.#listeners.size > 0) {
         const fullText = isSettingsPath(stats.path) ? text : null;
-        for (const listener of this.#listeners) {
-          listener(stats.path, fullText);
-        }
+        this.#listeners.emit(stats.path, fullText);
       }
     });
   }

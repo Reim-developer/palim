@@ -32,6 +32,7 @@ import type {
 } from "./types";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { DocumentRegistry } from "./document-registry";
 import { inspectImageBase64 } from "./image-info";
 
 /** Directory listing as the Rust commands return it. */
@@ -106,22 +107,11 @@ export function createTauriBackend(): TauriBackend {
     args?: Record<string, unknown>,
   ): Promise<T> => tauriInvoke<T>(command, args);
 
-  const docs: DocumentSummary[] = [];
-  const upsert = (stats: Stats): Stats => {
-    const summary: DocumentSummary = {
-      id: stats.id,
-      kind: stats.kind,
-      name: stats.name,
-      path: stats.path,
-      dirty: stats.dirty,
-    };
-    const index = docs.findIndex((doc) => doc.id === stats.id);
-    if (index === -1) docs.push(summary);
-    else docs[index] = summary;
-    return stats;
-  };
-  const tracked = async (pending: Promise<Stats>): Promise<Stats> =>
-    upsert(await pending);
+  const registry = new DocumentRegistry();
+  const docs = registry.docs;
+  const upsert = (stats: Stats): Stats => registry.upsert(stats);
+  const tracked = (pending: Promise<Stats>): Promise<Stats> =>
+    registry.tracked(pending);
 
   const backend: TauriBackend = {
     kind: "tauri",
@@ -131,17 +121,14 @@ export function createTauriBackend(): TauriBackend {
     activate: (id: number) =>
       tracked(invoke<Stats>("activate_document", { id })),
     async listDocuments(): Promise<DocumentSummary[]> {
-      const listed = await invoke<DocumentSummary[]>("list_documents");
-      docs.splice(0, docs.length, ...listed);
-      return docs;
+      return registry.replace(
+        await invoke<DocumentSummary[]>("list_documents"),
+      );
     },
     async close(id: number, discard: boolean): Promise<DocumentSummary[]> {
-      const listed = await invoke<DocumentSummary[]>("close_document", {
-        id,
-        discard,
-      });
-      docs.splice(0, docs.length, ...listed);
-      return docs;
+      return registry.replace(
+        await invoke<DocumentSummary[]>("close_document", { id, discard }),
+      );
     },
     getLines: (id: number, start: number, count: number) =>
       invoke<string[]>("get_lines", { id, start, count }),
@@ -267,11 +254,9 @@ export function createTauriBackend(): TauriBackend {
     },
     revealEntry: (path: string) => invoke<void>("reveal_entry", { path }),
     async reorderDocuments(ids: number[]): Promise<DocumentSummary[]> {
-      const listed = await invoke<DocumentSummary[]>("reorder_documents", {
-        ids,
-      });
-      docs.splice(0, docs.length, ...listed);
-      return docs;
+      return registry.replace(
+        await invoke<DocumentSummary[]>("reorder_documents", { ids }),
+      );
     },
     async importFiles(): Promise<Stats[]> {
       /* Desktop drops carry paths, handled by the editor. */

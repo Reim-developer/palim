@@ -39,6 +39,7 @@ export type {
   Stats,
   TailPollResult,
 } from "./types";
+export { DocumentRegistry } from "./document-registry";
 export { createMemoryBackend } from "./memory";
 export type { MemoryBackend, MemoryDocument } from "./memory";
 export { createTauriBackend, hasTauri, onNativeFileDrop } from "./tauri";
