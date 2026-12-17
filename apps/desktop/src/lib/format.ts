@@ -14,10 +14,19 @@ export interface SelectionRange {
   end: Pos;
 }
 
+export type OutlineKind =
+  | "class"
+  | "interface"
+  | "function"
+  | "method"
+  | "constant"
+  | "module"
+  | "definition";
+
 export interface OutlineEntry {
   line: number;
   level: number;
-  kind: string;
+  kind: OutlineKind;
   label: string;
 }
 

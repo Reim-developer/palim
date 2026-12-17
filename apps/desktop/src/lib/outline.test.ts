@@ -43,6 +43,11 @@ describe("extractOutline (tree-sitter)", () => {
       "main",
     ]);
     expect(outline?.[1]?.level).toBe(2);
+    expect(outline?.map((entry) => entry.kind)).toEqual([
+      "class",
+      "method",
+      "function",
+    ]);
   });
 
   it("finds JavaScript functions, classes, and methods", async () => {
@@ -54,6 +59,7 @@ describe("extractOutline (tree-sitter)", () => {
         "class Buffer {",
         "  insert() {}",
         "}",
+        "const MAX_LINES = 10000;",
       ].join("\n"),
       "editor.js",
     );
@@ -62,6 +68,14 @@ describe("extractOutline (tree-sitter)", () => {
       "save",
       "Buffer",
       "insert",
+      "MAX_LINES",
+    ]);
+    expect(outline?.map((entry) => entry.kind)).toEqual([
+      "function",
+      "function",
+      "class",
+      "method",
+      "constant",
     ]);
   });
 
@@ -81,6 +95,12 @@ describe("extractOutline (tree-sitter)", () => {
     expect(outline?.map((entry) => entry.label)).toContain("Backend");
     expect(outline?.map((entry) => entry.label)).toContain("Memory");
     expect(outline?.map((entry) => entry.label)).toContain("boot");
+    expect(
+      outline?.find((entry) => entry.label === "Backend")?.kind,
+    ).toBe("interface");
+    expect(outline?.find((entry) => entry.label === "Memory")?.kind).toBe(
+      "class",
+    );
   });
 
   it("returns null without a grammar instead of guessing", async () => {

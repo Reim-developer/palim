@@ -4,8 +4,9 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
+  import SymbolIcon from "@/components/SymbolIcon.svelte";
   import { focusEditor, focusFindQuery } from "@/lib/dom";
-  import { fuzzyScore } from "@/lib/format";
+  import { fuzzyScore, type OutlineKind } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
@@ -15,6 +16,7 @@
 
   interface PaletteItem {
     kind: string;
+    symbolKind?: OutlineKind;
     label: string;
     hint: string;
     /** False when the action focuses a panel input itself. */
@@ -240,7 +242,8 @@
     }
     for (const entry of editor.outline) {
       items.push({
-        kind: "symbol",
+        kind: entry.kind,
+        symbolKind: entry.kind,
         label: entry.label,
         hint: `line ${entry.line + 1}`,
         refocusEditor: true,
@@ -330,7 +333,12 @@
               onclick={() => void runItem(at)}
               onmouseenter={() => (index = at)}
             >
-              <span class="kind">{item.kind}</span>
+              <span class="kind">
+                {#if item.symbolKind}
+                  <SymbolIcon kind={item.symbolKind} />
+                {/if}
+                <span>{item.kind}</span>
+              </span>
               <span class="label">{item.label}</span>
               <span class="hint" title={item.hint}>{item.hint}</span>
             </button>

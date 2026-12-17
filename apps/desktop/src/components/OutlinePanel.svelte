@@ -5,6 +5,7 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import Icon from "@/components/Icon.svelte";
+  import SymbolIcon from "@/components/SymbolIcon.svelte";
   import { focusEditor } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
 
@@ -45,9 +46,10 @@
           type="button"
           class="outline-row"
           style:padding-left="{6 + (entry.level - 1) * 14}px"
+          aria-label={`${entry.kind} ${entry.label}, line ${entry.line + 1}`}
           onclick={() => void editor.goTo(entry.line, 0).then(focusEditor)}
         >
-          <span class="kind" title="Definition">{entry.kind}</span>
+          <SymbolIcon kind={entry.kind} />
           <span class="label" title={entry.label}>{entry.label}</span>
           <span class="where">{entry.line + 1}</span>
         </button>

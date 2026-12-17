@@ -13,7 +13,7 @@ import typescriptWasmUrl from "tree-sitter-typescript/tree-sitter-typescript.was
 import tsxWasmUrl from "tree-sitter-typescript/tree-sitter-tsx.wasm?url";
 import typescriptTags from "tree-sitter-typescript/queries/tags.scm?raw";
 import { clamp, fileName } from "@/lib/format";
-import type { OutlineEntry } from "@/lib/format";
+import type { OutlineEntry, OutlineKind } from "@/lib/format";
 
 /* Outline from tree-sitter grammars (WASM), not regex.
  *
@@ -40,27 +40,68 @@ const EXTENSIONS: Record<string, OutlineLanguage> = {
   tsx: "tsx",
 };
 
+/* Upstream JavaScript tags only mark exported assignments as
+ * constants. A const declaration with a non-callable value is
+ * the outline constant users expect; const functions and
+ * classes keep their more specific definition kind. */
+const JAVASCRIPT_CONSTANTS = `
+(lexical_declaration
+  "const"
+  (variable_declarator
+    name: (identifier) @name
+    value: [
+      (number)
+      (string)
+      (template_string)
+      (true)
+      (false)
+      (null)
+      (undefined)
+      (array)
+      (object)
+      (binary_expression)
+      (call_expression)
+      (new_expression)
+      (member_expression)
+      (identifier)
+      (regex)
+      (unary_expression)
+      (parenthesized_expression)
+    ])) @definition.constant
+`;
+
 const GRAMMARS: Record<
   OutlineLanguage,
   { wasmUrl: string; tagsQuery: string }
 > = {
   python: { wasmUrl: pythonWasmUrl, tagsQuery: pythonTags },
-  javascript: { wasmUrl: javascriptWasmUrl, tagsQuery: javascriptTags },
+  javascript: {
+    wasmUrl: javascriptWasmUrl,
+    tagsQuery: `${javascriptTags}\n${JAVASCRIPT_CONSTANTS}`,
+  },
   typescript: {
     wasmUrl: typescriptWasmUrl,
-    tagsQuery: `${javascriptTags}\n${typescriptTags}`,
+    tagsQuery: `${javascriptTags}\n${typescriptTags}\n${JAVASCRIPT_CONSTANTS}`,
   },
-  tsx: { wasmUrl: tsxWasmUrl, tagsQuery: `${javascriptTags}\n${typescriptTags}` },
+  tsx: {
+    wasmUrl: tsxWasmUrl,
+    tagsQuery: `${javascriptTags}\n${typescriptTags}\n${JAVASCRIPT_CONSTANTS}`,
+  },
 };
 
-const KIND_SYMBOLS: Record<string, string> = {
-  function: "ƒ",
-  method: "ƒ",
-  class: "◆",
-  interface: "◇",
-  module: "§",
-  constant: "◆",
-};
+const OUTLINE_KINDS = new Set<OutlineKind>([
+  "class",
+  "interface",
+  "function",
+  "method",
+  "constant",
+  "module",
+]);
+
+function outlineKind(captureName: string): OutlineKind {
+  const kind = captureName.slice("definition.".length) as OutlineKind;
+  return OUTLINE_KINDS.has(kind) ? kind : "definition";
+}
 
 /** Tree-sitter language for a path, or null when no grammar ships. */
 export function outlineLanguage(
@@ -133,7 +174,7 @@ export async function extractOutline(
       column: number;
       endLine: number;
       endColumn: number;
-      kind: string;
+      kind: OutlineKind;
       label: string;
     }
     const found: Found[] = [];
@@ -148,8 +189,7 @@ export async function extractOutline(
         column: definition.node.startPosition.column,
         endLine: definition.node.endPosition.row,
         endColumn: definition.node.endPosition.column,
-        kind:
-          KIND_SYMBOLS[definition.name.slice("definition.".length)] ?? "◆",
+        kind: outlineKind(definition.name),
         label: name.node.text,
       });
     }
@@ -160,7 +200,7 @@ export async function extractOutline(
       const key = `${entry.line}:${entry.column}:${entry.label}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const depth = found.filter(
+      const parents = found.filter(
         (other) =>
           other !== entry &&
           (other.line < entry.line ||
@@ -168,11 +208,20 @@ export async function extractOutline(
           (other.endLine > entry.endLine ||
             (other.endLine === entry.endLine &&
               other.endColumn >= entry.endColumn)),
-      ).length;
+      );
+      const parent = parents.sort(
+        (a, b) => b.line - a.line || b.column - a.column,
+      )[0];
       entries.push({
         line: entry.line,
-        level: clamp(1 + depth, 1, 6),
-        kind: entry.kind,
+        level: clamp(1 + parents.length, 1, 6),
+        /* Python tags call every def a function; a def whose
+         * immediate container is a type is a method. */
+        kind:
+          entry.kind === "function" &&
+          (parent?.kind === "class" || parent?.kind === "interface")
+            ? "method"
+            : entry.kind,
         label: entry.label,
       });
     }
