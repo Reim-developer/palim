@@ -133,6 +133,11 @@
           <Icon name="folder" class="node-icon dir" />
           <span>{editor.workspaceName}</span>
         </button>
+        {#if editor.expandedDirectories.includes(editor.workspacePath) && (editor.directoryEntries[editor.workspacePath]?.length ?? 0) === 0}
+          <div class="tree-row tree-note" style:padding-left="21px">
+            <span>Empty folder</span>
+          </div>
+        {/if}
         {#each treeRows as row (row.entry?.path ?? row.note + row.depth)}
           {#if row.entry}
             {@const entry = row.entry}
@@ -168,16 +173,11 @@
           {/if}
         {/each}
       </div>
-    {:else}
-      <div class="tree-empty">
-        {#if openDocuments.length === 0}<p>No directory open.</p>{/if}
-        <button
-          class="text-btn"
-          onclick={() => void editor.openDirectory().then(focusEditor)}
-        >
-          Open Directory
-        </button>
-      </div>
+    {:else if openDocuments.length === 0}
+      <!-- A short label, as in VS Code: opening a directory
+           lives in the File menu and the palette, so the empty
+           panel does not repeat it as a button. -->
+      <p class="tree-empty">No folder opened</p>
     {/if}
   </section>
 
