@@ -26,7 +26,7 @@ and an append-only add buffer.
 | `peek_undo()`, `peek_redo()` | Effective edits an undo or redo would apply, without applying them |
 | `bytes_range(range)`, `text_range(range)`, `text()` | Materialize a range or the whole document |
 | `write_to(writer)` | Stream the document piece by piece |
-| `line_count()`, `line_range(line)`, `line_text(line)`, `line_start(line)` | Line index, built on demand and invalidated by edits; a trailing newline adds no empty line |
+| `line_count()`, `line_range(line)`, `line_text(line)`, `line_start(line)` | Line index, built on demand and invalidated by edits; an empty document is one empty line and a trailing newline adds a final empty line; line text excludes the newline |
 | `find_all(needle)` | Byte positions of non-overlapping matches, including matches spanning piece boundaries |
 
 ## `Edit`

@@ -15,6 +15,9 @@
 export interface Stats {
   path: string;
   bytes: number;
+  /** At least 1: an empty document is one empty line, and a
+   * trailing newline adds a final empty line. Both backends
+   * report the same count for the same text. */
   lines: number;
   dirty: boolean;
   recovered_transactions: number;

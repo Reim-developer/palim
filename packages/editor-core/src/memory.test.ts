@@ -30,6 +30,15 @@ describe("memory backend", () => {
     expect(stats.lines).toBe(SAMPLE_DOCS[0]?.text.split("\n").length);
   });
 
+  it("counts lines like the Rust core: trailing newline adds one", async () => {
+    const trailing = createMemoryBackend(seed("a\nb\n"));
+    expect((await trailing.open("palim/note.md")).lines).toBe(3);
+    expect(await trailing.getLines(0, 3)).toEqual(["a", "b", ""]);
+    const empty = createMemoryBackend(seed(""));
+    expect((await empty.open("palim/note.md")).lines).toBe(1);
+    expect(await empty.getLines(0, 1)).toEqual([""]);
+  });
+
   it("inserts within a line and across lines", async () => {
     const backend = createMemoryBackend(seed("hello world"));
     let stats = await backend.insert(0, 5, ",");

@@ -522,7 +522,7 @@ impl PieceTable {
             let slice = self.source_slice(piece.source);
             let bytes = &slice[piece.start..piece.start + piece.length];
             for (index, byte) in bytes.iter().enumerate() {
-                if *byte == b'\n' && offset + index + 1 < self.length {
+                if *byte == b'\n' {
                     starts.push(offset + index + 1);
                 }
             }
@@ -531,20 +531,15 @@ impl PieceTable {
         self.line_starts = Some(starts);
     }
 
-    /// Number of lines. A trailing newline does not add an empty line.
+    /// Number of lines. An empty document is one empty line, and a
+    /// trailing newline adds a final empty line.
     pub fn line_count(&mut self) -> usize {
-        if self.length == 0 {
-            return 0;
-        }
         self.ensure_line_index();
-        self.line_starts.as_ref().map_or(0, Vec::len)
+        self.line_starts.as_ref().map_or(1, Vec::len)
     }
 
     /// Byte range of zero-based `line`, excluding the newline.
     pub fn line_range(&mut self, line: usize) -> Option<Range<usize>> {
-        if self.length == 0 {
-            return None;
-        }
         self.ensure_line_index();
         let starts = self.line_starts.as_ref()?;
         let start = *starts.get(line)?;

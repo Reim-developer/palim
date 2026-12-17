@@ -39,7 +39,7 @@ export function normalizeStats(stats: Stats): StatsView {
   return {
     path: stats.path,
     bytes: stats.bytes,
-    lines: Math.max(1, stats.lines),
+    lines: stats.lines,
     dirty: stats.dirty,
     recoveredTransactions: stats.recovered_transactions,
     tornTail: stats.torn_tail,
