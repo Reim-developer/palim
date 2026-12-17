@@ -288,8 +288,6 @@
                           lineNo <= d.endLine,
                       )}
                   ></span>
-                {:else if editor.changedLines.includes(lineNo)}
-                  <span class="change-mark"></span>
                 {/if}
                 {lineNo + 1}
               </span>
@@ -326,7 +324,6 @@
               <div class="sheet sheet-mid"></div>
               <div class="sheet sheet-front"><Icon name="logo" /></div>
             </div>
-            <p class="welcome-tag">Text that is never lost.</p>
             <div class="welcome-keys">
               <span><kbd>{keyBindings.hintFor("openFile")}</kbd> open file</span>
               <span><kbd>{keyBindings.hintFor("newFile")}</kbd> new file</span>

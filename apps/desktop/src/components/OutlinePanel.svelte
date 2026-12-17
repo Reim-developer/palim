@@ -28,10 +28,13 @@
     </button>
   </div>
   <div class="panel-body">
-    {#if editor.outline.length === 0}
+    {#if editor.stats && editor.stats.lines > 1000}
       <div class="panel-note">
-        No headings or definitions in the first 1,000 lines.
+        First 1,000 of {editor.stats.lines.toLocaleString()} lines.
       </div>
+    {/if}
+    {#if editor.outline.length === 0}
+      <div class="panel-note">No headings or definitions found.</div>
     {:else}
       {#each editor.outline as entry (entry.line + "-" + entry.label)}
         <button

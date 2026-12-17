@@ -6,6 +6,20 @@
    */
   import { formatKeys } from "@palim/keybindings";
   import { editor } from "@/state/editor.svelte";
+
+  /* Saved state, stated only as far as it is true: an untitled
+   * document has never been saved, and the preview holds text
+   * in memory only. */
+  const savedLabel = $derived.by((): string => {
+    const stats = editor.stats;
+    if (!stats) return "";
+    if (stats.dirty) {
+      if (editor.backendKind === "memory") return "● unsaved, in memory";
+      return stats.path ? "● unsaved, journaled" : "● unsaved";
+    }
+    if (editor.backendKind === "memory") return "in memory only";
+    return stats.path ? "saved" : "not saved yet";
+  });
 </script>
 
 <!-- The one place that reports state: mode, saved state, message,
@@ -17,13 +31,7 @@
   {/if}
   <span class="status-group">
     {#if editor.stats}
-      <span class="status-item">
-        {editor.stats.dirty
-          ? editor.backendKind === "tauri" && editor.stats.path
-            ? "● unsaved, journaled"
-            : "● unsaved"
-          : "saved"}
-      </span>
+      <span class="status-item">{savedLabel}</span>
       {#if editor.stats.recoveredTransactions > 0}
         <span class="status-item warn">
           recovered {editor.stats.recoveredTransactions}{editor.stats.tornTail
@@ -31,9 +39,8 @@
             : ""}
         </span>
       {/if}
-      {#if editor.backendKind === "memory"}
-        <span class="status-item warn">web preview, not durable</span>
-      {/if}
+    {:else if editor.backendKind === "memory"}
+      <span class="status-item warn">web preview, not durable</span>
     {/if}
   </span>
   <span class="status-message">{editor.message}</span>

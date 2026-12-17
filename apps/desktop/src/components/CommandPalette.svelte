@@ -279,7 +279,7 @@
       <input
         class="palette-input"
         type="text"
-        placeholder="Type a command, file, or heading"
+        placeholder="Type a command, open file, or heading"
         spellcheck="false"
         aria-label="Command palette"
         bind:this={inputEl}
@@ -290,7 +290,7 @@
       <div class="palette-list" bind:this={listEl}>
         {#if items.length === 0}
           <div class="palette-empty">
-            No matching command, file, or heading.
+            No matching command, open file, or heading.
           </div>
         {:else}
           {#each items as item, at}

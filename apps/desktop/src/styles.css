@@ -328,10 +328,6 @@ kbd {
   color: var(--gutter); user-select: none; font-size: 12px; position: relative;
 }
 .line.current .gutter { color: var(--gutter-active); }
-.gutter .change-mark {
-  position: absolute; left: 5px; top: 3px; bottom: 3px; width: 3px;
-  border-radius: 2px; background: var(--green);
-}
 .text { flex: 1; padding-left: 12px; overflow: hidden; }
 .text .sel { background: var(--selection); }
 .text .match { background: var(--match); border-radius: 2px; }
@@ -383,7 +379,6 @@ kbd {
   box-shadow: var(--shadow);
 }
 .sheet-front svg { width: 46px; height: 46px; }
-.welcome-tag { font-family: var(--serif); font-style: italic; font-size: 15px; margin: 0; }
 .welcome-keys { display: flex; gap: 18px; margin-top: 22px; font-size: 12px; color: var(--ink-faint); }
 .welcome-keys span { display: inline-flex; gap: 6px; align-items: center; }
 

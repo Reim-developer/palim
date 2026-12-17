@@ -63,7 +63,6 @@ export class EditorStore {
   anchor = $state<Pos | null>(null);
   selecting = $state(false);
   lines = $state<string[]>([]);
-  changedLines = $state<number[]>([]);
   matches = $state<Match[]>([]);
   matchQuery = $state("");
   findSummary = $state("");
@@ -110,10 +109,10 @@ export class EditorStore {
   #booted = false;
   #listeners = new Set<DocumentListener>();
   #workspaceListeners = new Set<WorkspaceListener>();
-  /** Cursor, scroll, and change marks per tab, restored on switch. */
+  /** Cursor and scroll per tab, restored on switch. */
   #viewStates = new Map<
     number,
-    { cursor: Pos; topLine: number; changedLines: number[] }
+    { cursor: Pos; topLine: number }
   >();
 
   constructor() {
@@ -186,6 +185,8 @@ export class EditorStore {
     this.outline = extractOutline(head);
   }
 
+  #outlineTimer: ReturnType<typeof setTimeout> | null = null;
+
   async #applyStats(
     raw: Stats,
     options: { outline?: boolean } = {},
@@ -193,7 +194,17 @@ export class EditorStore {
     const stats = normalizeStats(raw);
     this.stats = stats;
     this.docs = this.#docsFromBackend();
-    if (options.outline) await this.#refreshOutline(stats);
+    if (options.outline) {
+      await this.#refreshOutline(stats);
+    } else if (this.rightOpen) {
+      /* Outline entries must not keep pre-edit line numbers;
+       * refresh shortly after typing pauses. */
+      if (this.#outlineTimer) clearTimeout(this.#outlineTimer);
+      this.#outlineTimer = setTimeout(() => {
+        this.#outlineTimer = null;
+        if (this.stats) void this.#refreshOutline(this.stats);
+      }, 300);
+    }
     await this.#refresh();
     if (!stats.path || !isSettingsPath(stats.path)) {
       this.diagnostics = [];
@@ -211,7 +222,6 @@ export class EditorStore {
     this.anchor = null;
     this.selecting = false;
     this.topLine = 0;
-    this.changedLines = [];
     this.matches = [];
     this.matchQuery = "";
     this.findSummary = "";
@@ -219,8 +229,12 @@ export class EditorStore {
     this.diagnostics = [];
   }
 
-  #markChanged(line: number): void {
-    if (!this.changedLines.includes(line)) this.changedLines.push(line);
+  /* Edits move match positions; stale highlights would point at
+   * the wrong text, so find results clear on mutation. */
+  #invalidateFind(): void {
+    this.matches = [];
+    this.findResults = [];
+    this.findSummary = "";
   }
 
   /* Boot: the memory backend seeds the sample documents; under
@@ -283,7 +297,10 @@ export class EditorStore {
 
   setRightOpen(open: boolean): void {
     this.rightOpen = open;
-    void this.#enqueue(() => this.#refresh());
+    void this.#enqueue(async () => {
+      if (open && this.stats) await this.#refreshOutline(this.stats);
+      await this.#refresh();
+    });
   }
 
   toggleOutline(): void {
@@ -310,7 +327,6 @@ export class EditorStore {
     this.#viewStates.set(this.stats.id, {
       cursor: { ...this.cursor },
       topLine: this.topLine,
-      changedLines: [...this.changedLines],
     });
   }
 
@@ -323,7 +339,6 @@ export class EditorStore {
     if (saved) {
       this.cursor = { ...saved.cursor };
       this.topLine = saved.topLine;
-      this.changedLines = [...saved.changedLines];
     }
     this.message = "";
     await this.#applyStats(raw, { outline: true });
@@ -487,7 +502,6 @@ export class EditorStore {
         return;
       }
       const stats = await this.#backend.save(this.stats.id);
-      this.changedLines = [];
       this.message = "";
       await this.#applyStats(stats);
     });
@@ -500,7 +514,6 @@ export class EditorStore {
       const stats = await this.#backend.save(id);
       this.docs = this.#docsFromBackend();
       if (this.stats && this.stats.id === id) {
-        this.changedLines = [];
         await this.#applyStats(stats);
       }
     });
@@ -550,7 +563,6 @@ export class EditorStore {
     const stats = await this.#backend.saveAs(id, path);
     this.docs = this.#docsFromBackend();
     if (this.stats && this.stats.id === id) {
-      this.changedLines = [];
       this.message = "";
       await this.#applyStats(stats, { outline: true });
     }
@@ -622,6 +634,7 @@ export class EditorStore {
   undo(): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
+      this.#invalidateFind();
       this.anchor = null;
       this.selecting = false;
       await this.#applyStats(await this.#backend.undo(this.stats.id));
@@ -631,6 +644,7 @@ export class EditorStore {
   redo(): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
+      this.#invalidateFind();
       this.anchor = null;
       this.selecting = false;
       await this.#applyStats(await this.#backend.redo(this.stats.id));
@@ -660,6 +674,7 @@ export class EditorStore {
   insertText(text: string): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
+      this.#invalidateFind();
       const sel = this.selection;
       if (sel) {
         await this.#backend.deleteRange(this.stats.id, 
@@ -674,7 +689,6 @@ export class EditorStore {
       }
       const { line, column } = this.cursor;
       const stats = await this.#backend.insert(this.stats.id, line, column, text);
-      this.#markChanged(line);
       const parts = text.split("\n");
       const last = parts[parts.length - 1] ?? "";
       this.cursor =
@@ -688,6 +702,7 @@ export class EditorStore {
   backspace(): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
+      this.#invalidateFind();
       if (await this.#deleteSelection()) return;
       const { line, column } = this.cursor;
       if (column > 0) {
@@ -698,7 +713,6 @@ export class EditorStore {
           column,
         );
         this.cursor = { line, column: column - 1 };
-        this.#markChanged(line);
         await this.#applyStats(stats);
       } else if (line > 0) {
         const previous = await this.#backend.getLines(this.stats.id, line - 1, 1);
@@ -718,6 +732,7 @@ export class EditorStore {
   deleteChar(): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
+      this.#invalidateFind();
       if (await this.#deleteSelection()) return;
       const { line, column } = this.cursor;
       const current = this.lines[line - this.topLine] ?? "";
@@ -728,7 +743,6 @@ export class EditorStore {
           line,
           column + 1,
         );
-        this.#markChanged(line);
         await this.#applyStats(stats);
       } else if (line + 1 < this.stats.lines) {
         const stats = await this.#backend.deleteRange(this.stats.id, line, column, line + 1, 0);
@@ -943,10 +957,14 @@ export class EditorStore {
       this.matches = matches;
       this.matchQuery = query;
       this.findResults = results;
+      const shown =
+        results.length < matches.length
+          ? `, showing first ${results.length}`
+          : "";
       this.findSummary =
         matches.length >= FIND_LIMIT
-          ? `${FIND_LIMIT}+ matches (truncated)`
-          : `${matches.length} match${matches.length === 1 ? "" : "es"}`;
+          ? `${FIND_LIMIT}+ matches${shown}`
+          : `${matches.length} match${matches.length === 1 ? "" : "es"}${shown}`;
     });
   }
 
