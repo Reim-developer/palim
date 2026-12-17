@@ -6,12 +6,8 @@
    */
   import Icon from "@/components/Icon.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
-  import {
-    FIND_QUERY_ID,
-    FIND_REPLACEMENT_ID,
-    PATH_INPUT_ID,
-    focusEditor,
-  } from "@/lib/dom";
+  import type { DirectoryEntry } from "@palim/editor-core";
+  import { FIND_QUERY_ID, FIND_REPLACEMENT_ID, focusEditor } from "@/lib/dom";
   import { charLength } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
@@ -25,14 +21,41 @@
     settings: "Settings",
   };
 
-  let path = $state("");
   let query = $state("");
   let replacement = $state("");
 
-  function openPath(): void {
-    const trimmed = path.trim();
-    if (!trimmed) return;
-    void editor.openPath(trimmed).then(focusEditor);
+  /* Visible tree rows, flattened from the lazily listed
+   * directories. A truncated level says so in place. */
+  interface TreeRow {
+    entry: DirectoryEntry | null;
+    depth: number;
+    note: string;
+  }
+
+  const treeRows = $derived.by((): TreeRow[] => {
+    const rows: TreeRow[] = [];
+    const walk = (directory: string, depth: number): void => {
+      for (const entry of editor.directoryEntries[directory] ?? []) {
+        rows.push({ entry, depth, note: "" });
+        if (entry.isDirectory && editor.expandedDirectories.includes(entry.path)) {
+          walk(entry.path, depth + 1);
+        }
+      }
+      if (editor.truncatedDirectories.includes(directory)) {
+        rows.push({ entry: null, depth, note: "More entries not shown" });
+      }
+    };
+    if (
+      editor.workspacePath &&
+      editor.expandedDirectories.includes(editor.workspacePath)
+    ) {
+      walk(editor.workspacePath, 1);
+    }
+    return rows;
+  });
+
+  function dirtyAt(path: string): boolean {
+    return editor.docs.some((doc) => doc.path === path && doc.dirty);
   }
 </script>
 
@@ -56,65 +79,69 @@
   </div>
 
   <section class="panel-body" hidden={editor.panel !== "files"}>
-    <div class="file-actions">
-      <button
-        class="text-btn"
-        onclick={() => void editor.newDocument().then(focusEditor)}
-      >
-        <Icon name="plus" /> New file
-      </button>
-      <button
-        class="text-btn"
-        onclick={() => void editor.openFile().then(focusEditor)}
-      >
-        <Icon name="open" /> Open file
-      </button>
-    </div>
-    <div class="open-box">
-      <input
-        id={PATH_INPUT_ID}
-        class="field-input"
-        type="text"
-        placeholder="Open file by path"
-        spellcheck="false"
-        aria-label="File path"
-        bind:value={path}
-        onkeydown={(event) => {
-          if (event.key === "Enter") openPath();
-          if (event.key === "Escape") focusEditor();
-        }}
-      />
-      <button class="text-btn" onclick={openPath}>Open</button>
-    </div>
-    <div class="tree">
-      <div class="tree-row">
-        <span class="twisty">▾</span>
-        <Icon name="folder" class="node-icon dir" />
-        <span>palim</span>
-      </div>
-      {#if editor.docs.length > 0}
-        {#each editor.docs as doc (doc.id)}
-          <button
-            type="button"
-            class="tree-row"
-            class:selected={Boolean(editor.stats && editor.stats.id === doc.id)}
-            style:padding-left="20px"
-            onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
-          >
-            <span class="twisty"></span>
-            <Icon name="file" class="node-icon file" />
-            <span>{doc.name}</span>
-            {#if doc.dirty}<span class="dirty-dot"></span>{/if}
-          </button>
+    {#if editor.workspacePath}
+      <div class="tree">
+        <button
+          type="button"
+          class="tree-row"
+          title={editor.workspacePath}
+          onclick={() =>
+            void editor.toggleDirectory(editor.workspacePath ?? "")}
+        >
+          <span class="twisty">
+            {editor.expandedDirectories.includes(editor.workspacePath)
+              ? "▾"
+              : "▸"}
+          </span>
+          <Icon name="folder" class="node-icon dir" />
+          <span>{editor.workspaceName}</span>
+        </button>
+        {#each treeRows as row (row.entry?.path ?? row.note + row.depth)}
+          {#if row.entry}
+            {@const entry = row.entry}
+            <button
+              type="button"
+              class="tree-row"
+              class:selected={editor.stats?.path === entry.path}
+              style:padding-left="{7 + row.depth * 14}px"
+              title={entry.path}
+              onclick={() => void editor.openEntry(entry).then(focusEditor)}
+            >
+              <span class="twisty">
+                {entry.isDirectory
+                  ? editor.expandedDirectories.includes(entry.path)
+                    ? "▾"
+                    : "▸"
+                  : ""}
+              </span>
+              <Icon
+                name={entry.isDirectory ? "folder" : "file"}
+                class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
+              />
+              <span>{entry.name}</span>
+              {#if dirtyAt(entry.path)}<span class="dirty-dot"></span>{/if}
+            </button>
+          {:else}
+            <div
+              class="tree-row tree-note"
+              style:padding-left="{7 + row.depth * 14}px"
+            >
+              <span>{row.note}</span>
+            </div>
+          {/if}
         {/each}
-      {:else}
-        <div class="tree-row" style:padding-left="20px">
-          <span class="twisty"></span>
-          <Icon name="file" class="node-icon file" />
-          <span>No document open</span>
-        </div>
-      {/if}
-    </div>
+      </div>
+    {:else}
+      <div class="tree-empty">
+        <p>No directory open.</p>
+        <button
+          class="text-btn"
+          onclick={() => void editor.openDirectory().then(focusEditor)}
+        >
+          Open Directory
+        </button>
+      </div>
+    {/if}
   </section>
 
   <section class="panel-body" hidden={editor.panel !== "find"}>

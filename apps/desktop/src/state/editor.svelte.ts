@@ -73,6 +73,8 @@ export class EditorStore {
   rightOpen = $state(false);
   focusMode = $state(false);
   paletteOpen = $state(false);
+  /** A menu-bar dropdown is open; it owns the keyboard. */
+  menuOpen = $state(false);
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
   outline = $state<OutlineEntry[]>([]);

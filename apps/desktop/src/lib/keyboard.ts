@@ -177,6 +177,13 @@ export function attachKeyboard(): () => void {
 
   const onKeyDown = (event: KeyboardEvent): void => {
     if (keyBindings.capturing) return; // Settings capture owns keys.
+    if (editor.menuOpen) return; // The open menu owns keys, Escape included.
+    if (editor.encodingMenu && event.key === "Escape") {
+      event.preventDefault();
+      editor.encodingMenu = null;
+      focusEditor();
+      return;
+    }
     if (editor.pendingClose) {
       /* The dialog owns keys; Escape cancels the close. */
       event.preventDefault();
