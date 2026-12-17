@@ -8,8 +8,9 @@ use crate::error::{Error, Result};
 const MAGIC: &[u8; 8] = b"PALMJRN1";
 const MAGIC_V2: &[u8; 8] = b"PALMJRN2";
 
-/// Identity of the document state a journal's edits apply to:
-/// decoded-text length, a hash of its head and tail, and the
+/// Identity of the document state a journal's edits apply to.
+///
+/// Decoded-text length, a hash of its head and tail, and the
 /// encoding it was decoded with. Recovery refuses to replay onto
 /// a different base instead of corrupting the text.
 #[derive(Clone, Debug, PartialEq, Eq)]

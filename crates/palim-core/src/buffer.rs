@@ -338,7 +338,7 @@ impl PieceTable {
         }
         let mut length = self.length;
         let mut scratch: Option<Vec<u8>> = None;
-        let mut materialize = |scratch: &mut Option<Vec<u8>>| -> bool {
+        let materialize = |scratch: &mut Option<Vec<u8>>| -> bool {
             if scratch.is_none() {
                 match self.bytes_range(0..self.length) {
                     Ok(bytes) => *scratch = Some(bytes),
@@ -356,7 +356,7 @@ impl PieceTable {
                     if !materialize(&mut scratch) {
                         return false;
                     }
-                    let bytes = scratch.as_mut().expect("scratch set");
+                    let Some(bytes) = scratch.as_mut() else { return false };
                     if !is_boundary(bytes, *position) {
                         return false;
                     }
@@ -371,7 +371,7 @@ impl PieceTable {
                     if !materialize(&mut scratch) {
                         return false;
                     }
-                    let bytes = scratch.as_mut().expect("scratch set");
+                    let Some(bytes) = scratch.as_mut() else { return false };
                     if bytes[*position..end] != *text.as_bytes() {
                         return false;
                     }

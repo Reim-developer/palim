@@ -42,6 +42,7 @@ pub struct Recovery {
 /// no journal: its edits are not durable until the first
 /// [`Document::save_as`], which binds it to a path and starts
 /// journaling from there.
+#[allow(clippy::struct_excessive_bools)] // Independent state flags.
 pub struct Document {
     table: PieceTable,
     journal: Option<Journal>,
