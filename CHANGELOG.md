@@ -128,3 +128,23 @@
   searches its virtual tree under the same contract, with
   gitignore semantics from the ignore package. Focus mode
   moves to Ctrl+Alt+F.
+- Split editor: editor groups in a nested row/column layout
+  with draggable sashes (double-click resets), per-group tabs
+  and view state, Split Right (Ctrl+\) and Split Down
+  (Ctrl+Alt+\), Open to Side, group focus commands
+  (Ctrl+Alt+arrows, Ctrl+1/2/3), and Close Group. Tabs drag
+  between groups and to a group edge to split; explorer files
+  drag to a group center or edge. A document shown in several
+  groups stays in sync and closes, with its dirty prompt, only
+  when its last tab closes.
+- Open-file, open-directory, and save-as pickers run outside
+  the editor operation queue, in the caller's gesture, and a
+  dismissed picker always resolves: opening a directory after
+  one is already open always reaches the picker, and cancel
+  never blocks later operations. In the preview, opening a
+  second directory keeps the previous directory's files
+  addressable for documents still open from it.
+- Search scope selector in the Search panel lists the
+  workspace subfolders, so a search scopes to a subfolder
+  without the tree context menu. Subfolder roots are covered
+  by tests in both backends.

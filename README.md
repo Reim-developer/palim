@@ -17,6 +17,11 @@ unsaved state.
   replaced.
 - Multiple documents, a workspace file tree, command palette,
   Insert and Normal modes, and customizable key bindings.
+- Split editor: editor groups in a nested row/column layout
+  with draggable sashes, per-group tabs and view state, tab
+  drag between groups and to group edges, Open to Side, and
+  group focus commands. A document shown in several groups
+  stays in sync and closes only with its last tab.
 - JSONC settings in user (`~/.palim/settings.json`) and
   workspace (`.palim/settings.json`) scopes, with typo
   diagnostics and suggestions.
@@ -42,8 +47,9 @@ unsaved state.
 - Search in folder (Ctrl+Shift+F): literal search across the
   workspace in the Rust backend, respecting ignore files,
   with match-case and whole-word toggles, results grouped by
-  file, and Find in Folder scoping from the tree. Unsaved
-  edits are searched from memory.
+  file, and a scope selector for subfolders (also Find in
+  Folder from the tree). Unsaved edits are searched from
+  memory.
 - Encoding detection and conversion: UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR, plus
   LF/CRLF conversion.
