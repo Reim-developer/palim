@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,27 @@ pub struct Recovery {
     /// Whether the journal belonged to different file content and
     /// was discarded instead of replayed.
     pub conflict: bool,
+}
+
+/// Outcome of polling the file behind a document for growth,
+/// the tail-follow path for log files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TailPoll {
+    /// The file is unchanged since the last poll or save.
+    Unchanged,
+    /// The file grew by appending; the new text is in the
+    /// document. `lines` counts newlines in the appended text.
+    Appended {
+        /// Bytes consumed from the file.
+        bytes: usize,
+        /// Newlines in the appended text.
+        lines: usize,
+    },
+    /// The file shrank, was replaced, changed in place, is not
+    /// plain UTF-8, or the document has unsaved edits: tail
+    /// following cannot safely continue. The document is
+    /// unchanged; reopening is the recovery path.
+    Changed,
 }
 
 /// A text document backed by a piece table and, once it has a
@@ -57,6 +78,10 @@ pub struct Document {
     decode_errors: bool,
     line_ending: LineEnding,
     saved_line_ending: LineEnding,
+    /// File size at last open, save, or tail poll.
+    disk_len: u64,
+    /// File modification time at the same moments.
+    disk_modified: Option<std::time::SystemTime>,
 }
 
 impl Document {
@@ -111,6 +136,8 @@ impl Document {
             decode_errors: false,
             line_ending: LineEnding::Lf,
             saved_line_ending: LineEnding::Lf,
+            disk_len: 0,
+            disk_modified: None,
         }
     }
 
@@ -152,9 +179,11 @@ impl Document {
         }
         let journal = Journal::open(&journal_path, &base)?;
         let line_ending = detect_line_ending(&table);
+        let metadata = std::fs::metadata(path).ok();
         let detection_sampled = forced.is_none()
-            && std::fs::metadata(path)
-                .is_ok_and(|meta| meta.len() > DETECTION_SAMPLE as u64);
+            && metadata
+                .as_ref()
+                .is_some_and(|meta| meta.len() > DETECTION_SAMPLE as u64);
         Ok(Self {
             table,
             journal: Some(journal),
@@ -173,6 +202,8 @@ impl Document {
             decode_errors,
             line_ending,
             saved_line_ending: line_ending,
+            disk_len: metadata.as_ref().map_or(0, fs::Metadata::len),
+            disk_modified: metadata.and_then(|meta| meta.modified().ok()),
         })
     }
 
@@ -254,6 +285,7 @@ impl Document {
         self.recovery = Recovery::default();
         self.journaled_transactions = 0;
         self.dirty = false;
+        self.note_disk_state();
         Ok(())
     }
 
@@ -480,6 +512,7 @@ impl Document {
         self.recovery = Recovery::default();
         self.journaled_transactions = 0;
         self.saved_line_ending = self.line_ending;
+        self.note_disk_state();
         Ok(())
     }
 
@@ -516,7 +549,93 @@ impl Document {
         self.recovery = Recovery::default();
         self.journaled_transactions = 0;
         self.saved_line_ending = self.line_ending;
+        self.note_disk_state();
         Ok(())
+    }
+
+    fn note_disk_state(&mut self) {
+        if let Some(path) = &self.path {
+            if let Ok(metadata) = fs::metadata(path) {
+                self.disk_len = metadata.len();
+                self.disk_modified = metadata.modified().ok();
+            }
+        }
+    }
+
+    /// Polls the file for appended content and folds it into the
+    /// document: the `tail -f` path. Only the new bytes are read,
+    /// the line index extends incrementally, and nothing is
+    /// journaled or recorded for undo. A trailing partial UTF-8
+    /// character is left for the next poll. Anything that is not
+    /// a clean append of plain UTF-8 to a clean document reports
+    /// [`TailPoll::Changed`] and leaves the document untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the file cannot be stat'ed or read.
+    pub fn poll_external_append(&mut self) -> Result<TailPoll> {
+        let Some(path) = self.path.clone() else {
+            return Ok(TailPoll::Changed);
+        };
+        if self.dirty || !self.encoding.is_plain_utf8() {
+            return Ok(TailPoll::Changed);
+        }
+        let metadata = fs::metadata(&path)?;
+        let len = metadata.len();
+        if len == self.disk_len {
+            let modified = metadata.modified().ok();
+            return Ok(if modified == self.disk_modified {
+                TailPoll::Unchanged
+            } else {
+                TailPoll::Changed
+            });
+        }
+        if len < self.disk_len {
+            return Ok(TailPoll::Changed);
+        }
+        let mut file = File::open(&path)?;
+        /* Append-only check: the tail of the known content must
+         * still be where it was. A replaced or rewritten file
+         * fails here instead of corrupting the document. */
+        let sample = usize::try_from(self.disk_len.min(64 * 1024)).unwrap_or(0);
+        if sample > 0 {
+            let from = self.disk_len - sample as u64;
+            let mut on_disk = vec![0_u8; sample];
+            file.seek(SeekFrom::Start(from))?;
+            file.read_exact(&mut on_disk)?;
+            let known = self
+                .table
+                .bytes_range(usize::try_from(from).unwrap_or(0)..self.table.len())
+                .unwrap_or_default();
+            if on_disk != known {
+                return Ok(TailPoll::Changed);
+            }
+        }
+        file.seek(SeekFrom::Start(self.disk_len))?;
+        let mut appended = Vec::new();
+        file.read_to_end(&mut appended)?;
+        let text = match std::str::from_utf8(&appended) {
+            Ok(text) => text.to_owned(),
+            Err(error) if error.error_len().is_none() => {
+                /* Writer is mid-character; consume the valid
+                 * prefix and leave the rest for the next poll. */
+                String::from_utf8_lossy(&appended[..error.valid_up_to()]).into_owned()
+            }
+            Err(_) => return Ok(TailPoll::Changed),
+        };
+        if text.is_empty() {
+            return Ok(TailPoll::Unchanged);
+        }
+        let lines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
+        let bytes = text.len();
+        self.table.append_external(&text);
+        self.disk_len += bytes as u64;
+        self.disk_modified = metadata.modified().ok();
+        self.exists_on_disk = true;
+        if let Some(journal) = &mut self.journal {
+            journal.checkpoint(&fingerprint(&self.table, self.encoding))?;
+        }
+        Ok(TailPoll::Appended { bytes, lines })
     }
 
     /// Discards the journal without saving, so reopening the file
@@ -809,6 +928,43 @@ mod tests {
         let mut reopened_source = Document::open(&source).unwrap();
         assert_eq!(reopened_source.recovery().transactions, 0);
         assert_eq!(reopened_source.table().text().unwrap(), "one");
+    }
+
+    #[test]
+    fn tail_poll_folds_appends_and_rejects_rewrites() {
+        use std::io::Write as _;
+        let path = temp_document("tail");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.poll_external_append().unwrap(), TailPoll::Unchanged);
+        let mut append = OpenOptions::new().append(true).open(&path).unwrap();
+        append.write_all(b"three\nfour").unwrap();
+        drop(append);
+        assert_eq!(
+            document.poll_external_append().unwrap(),
+            TailPoll::Appended { bytes: 10, lines: 1 }
+        );
+        assert_eq!(document.table().text().unwrap(), "one\ntwo\nthree\nfour");
+        assert!(!document.is_dirty());
+        /* Partial UTF-8 waits for the next poll. */
+        let mut append = OpenOptions::new().append(true).open(&path).unwrap();
+        append.write_all(&[0xc3]).unwrap();
+        drop(append);
+        assert_eq!(document.poll_external_append().unwrap(), TailPoll::Unchanged);
+        let mut append = OpenOptions::new().append(true).open(&path).unwrap();
+        append.write_all(&[0xa9, b'\n']).unwrap();
+        drop(append);
+        assert!(matches!(
+            document.poll_external_append().unwrap(),
+            TailPoll::Appended { .. }
+        ));
+        assert_eq!(document.table().line_text(3).unwrap().unwrap(), "fouré");
+        /* A rewrite is not an append. */
+        fs::write(&path, "replaced entirely, longer than before\n").unwrap();
+        assert_eq!(document.poll_external_append().unwrap(), TailPoll::Changed);
+        /* Unsaved edits block following. */
+        document.insert(0, "x").unwrap();
+        assert_eq!(document.poll_external_append().unwrap(), TailPoll::Changed);
     }
 
     #[test]

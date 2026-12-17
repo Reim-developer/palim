@@ -27,7 +27,7 @@ mod journal;
 mod settings;
 
 pub use buffer::{Edit, PieceTable};
-pub use document::{Document, Recovery};
+pub use document::{Document, Recovery, TailPoll};
 pub use encoding::{detect, Detection, LineEnding, TextEncoding};
 pub use error::{Error, Result};
 pub use journal::{BaseFingerprint, Journal, Replay};

@@ -8,5 +8,6 @@ description = "Piece-table text engine with memory-mapped files and a durable un
 
 [dependencies]
 memmap2 = "0.9"
+memchr = "2"
 encoding_rs = "0.8"
 unicode-normalization = "0.1"

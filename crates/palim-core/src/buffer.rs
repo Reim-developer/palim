@@ -70,6 +70,17 @@ struct Piece {
     length: usize,
 }
 
+/// Bytes between sparse line-index checkpoints. A checkpoint is a
+/// (line, byte offset) pair at a line start; locating a line scans
+/// at most roughly this many bytes from the nearest checkpoint, so
+/// index memory is O(bytes / `CHECKPOINT_BYTES`), not O(lines).
+const CHECKPOINT_BYTES: usize = 64 * 1024;
+
+struct LineIndex {
+    checkpoints: Vec<(usize, usize)>,
+    lines: usize,
+}
+
 enum Original {
     Owned(Vec<u8>),
     Mapped(Mmap),
@@ -99,7 +110,7 @@ pub struct PieceTable {
     undo_stack: Vec<Vec<Edit>>,
     redo_stack: Vec<Vec<Edit>>,
     open_transaction: Option<Vec<Edit>>,
-    line_starts: Option<Vec<usize>>,
+    line_index: Option<LineIndex>,
 }
 
 impl PieceTable {
@@ -130,7 +141,7 @@ impl PieceTable {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             open_transaction: None,
-            line_starts: None,
+            line_index: None,
         }
     }
 
@@ -167,7 +178,7 @@ impl PieceTable {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             open_transaction: None,
-            line_starts: None,
+            line_index: None,
         })
     }
 
@@ -474,13 +485,84 @@ impl PieceTable {
     }
 
     fn apply(&mut self, edit: &Edit) {
+        self.update_line_index(edit);
         match edit {
             Edit::Insert { position, text } => self.apply_insert(*position, text),
             Edit::Delete { position, text } => {
                 self.apply_delete(*position, text.len());
             }
         }
-        self.line_starts = None;
+    }
+
+    /// Keeps a built line index valid across an edit without
+    /// rescanning the document: checkpoints past the edit shift by
+    /// the edit's byte and line delta, checkpoints inside a deleted
+    /// range drop, and a large insertion gains its own checkpoints.
+    /// This is what makes tail appends and edits in a huge log
+    /// O(edit), not O(file).
+    fn update_line_index(&mut self, edit: &Edit) {
+        if self.line_index.is_none() {
+            return;
+        }
+        match edit {
+            Edit::Insert { position, text } => {
+                let added_lines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
+                let base_line = self.line_at_offset(*position);
+                let index = self.line_index.as_mut().expect("checked above");
+                for (line, offset) in &mut index.checkpoints {
+                    if *offset > *position {
+                        *offset += text.len();
+                        *line += added_lines;
+                    }
+                }
+                index.lines += added_lines;
+                if text.len() >= CHECKPOINT_BYTES {
+                    let mut line = base_line;
+                    let mut last = *position;
+                    for at in memchr::memchr_iter(b'\n', text.as_bytes()) {
+                        line += 1;
+                        let start = position + at + 1;
+                        if start - last >= CHECKPOINT_BYTES {
+                            index.checkpoints.push((line, start));
+                            last = start;
+                        }
+                    }
+                    index.checkpoints.sort_unstable();
+                    index.checkpoints.dedup();
+                }
+            }
+            Edit::Delete { position, text } => {
+                let removed_lines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
+                let end = position + text.len();
+                let index = self.line_index.as_mut().expect("checked above");
+                index.checkpoints.retain(|(_, offset)| {
+                    *offset <= *position || *offset >= end
+                });
+                for (line, offset) in &mut index.checkpoints {
+                    if *offset >= end && *offset > *position {
+                        *offset -= text.len();
+                        *line -= removed_lines;
+                    }
+                }
+                index.lines -= removed_lines;
+                index.checkpoints.dedup();
+            }
+        }
+    }
+
+    /// Appends text that arrived from outside the editor (a log
+    /// file growing on disk). Not recorded for undo: it is not the
+    /// user's edit.
+    pub fn append_external(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let position = self.length;
+        self.update_line_index(&Edit::Insert {
+            position,
+            text: text.to_owned(),
+        });
+        self.apply_insert(position, text);
     }
 
     fn apply_insert(&mut self, position: usize, text: &str) {
@@ -606,37 +688,122 @@ impl PieceTable {
     }
 
     fn ensure_line_index(&mut self) {
-        if self.line_starts.is_some() {
+        if self.line_index.is_some() {
             return;
         }
-        let mut starts = vec![0];
-        let mut offset = 0;
+        let mut checkpoints = vec![(0, 0)];
+        let mut lines = 1_usize;
+        let mut offset = 0_usize;
+        let mut last_checkpoint = 0_usize;
         for piece in &self.pieces {
             let slice = self.source_slice(piece.source);
             let bytes = &slice[piece.start..piece.start + piece.length];
-            for (index, byte) in bytes.iter().enumerate() {
-                if *byte == b'\n' {
-                    starts.push(offset + index + 1);
+            for at in memchr::memchr_iter(b'\n', bytes) {
+                lines += 1;
+                let start = offset + at + 1;
+                if start - last_checkpoint >= CHECKPOINT_BYTES {
+                    checkpoints.push((lines - 1, start));
+                    last_checkpoint = start;
                 }
             }
             offset += piece.length;
         }
-        self.line_starts = Some(starts);
+        self.line_index = Some(LineIndex { checkpoints, lines });
+    }
+
+    /// Number of sparse line-index checkpoints, building the index
+    /// first. Exposed so callers and benchmarks can verify index
+    /// memory stays proportional to bytes, not lines.
+    pub fn line_index_checkpoints(&mut self) -> usize {
+        self.ensure_line_index();
+        self.line_index.as_ref().map_or(0, |index| index.checkpoints.len())
     }
 
     /// Number of lines. An empty document is one empty line, and a
-    /// trailing newline adds a final empty line.
+    /// trailing newline adds a final empty line. The first call
+    /// builds the sparse index with a SIMD newline scan; later
+    /// calls are O(1), including after edits and tail appends.
     pub fn line_count(&mut self) -> usize {
         self.ensure_line_index();
-        self.line_starts.as_ref().map_or(1, Vec::len)
+        self.line_index.as_ref().map_or(1, |index| index.lines)
+    }
+
+    /// Offset just past the `count`-th newline at or after `from`,
+    /// scanning pieces in place. `None` when fewer remain.
+    fn after_newlines(&self, from: usize, count: usize) -> Option<usize> {
+        if count == 0 {
+            return Some(from);
+        }
+        let mut remaining = count;
+        let mut offset = 0_usize;
+        for piece in &self.pieces {
+            let piece_end = offset + piece.length;
+            if piece_end > from {
+                let slice = self.source_slice(piece.source);
+                let skip = from.saturating_sub(offset);
+                let bytes = &slice[piece.start + skip..piece.start + piece.length];
+                for at in memchr::memchr_iter(b'\n', bytes) {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Some(offset + skip + at + 1);
+                    }
+                }
+            }
+            offset = piece_end;
+        }
+        None
+    }
+
+    /// Newlines in the byte range `from..to`.
+    fn count_newlines(&self, from: usize, to: usize) -> usize {
+        let mut count = 0_usize;
+        let mut offset = 0_usize;
+        for piece in &self.pieces {
+            let piece_end = offset + piece.length;
+            if piece_end > from && offset < to {
+                let slice = self.source_slice(piece.source);
+                let start = from.saturating_sub(offset);
+                let end = (to - offset).min(piece.length);
+                count += memchr::memchr_iter(
+                    b'\n',
+                    &slice[piece.start + start..piece.start + end],
+                )
+                .count();
+            }
+            offset = piece_end;
+            if offset >= to {
+                break;
+            }
+        }
+        count
+    }
+
+    /// Zero-based line containing byte `offset`.
+    pub fn line_at_offset(&mut self, offset: usize) -> usize {
+        self.ensure_line_index();
+        let Some(index) = self.line_index.as_ref() else { return 0 };
+        let at = index
+            .checkpoints
+            .partition_point(|(_, start)| *start <= offset);
+        let (line, start) = index.checkpoints[at.saturating_sub(1)];
+        line + self.count_newlines(start, offset.min(self.length))
     }
 
     /// Byte range of zero-based `line`, excluding the newline.
     pub fn line_range(&mut self, line: usize) -> Option<Range<usize>> {
         self.ensure_line_index();
-        let starts = self.line_starts.as_ref()?;
-        let start = *starts.get(line)?;
-        let end = starts.get(line + 1).map_or(self.length, |next| next - 1);
+        let index = self.line_index.as_ref()?;
+        if line >= index.lines {
+            return None;
+        }
+        let at = index
+            .checkpoints
+            .partition_point(|(checkpoint_line, _)| *checkpoint_line <= line);
+        let (checkpoint_line, checkpoint_offset) = index.checkpoints[at.saturating_sub(1)];
+        let start = self.after_newlines(checkpoint_offset, line - checkpoint_line)?;
+        let end = self
+            .after_newlines(start, 1)
+            .map_or(self.length, |next| next - 1);
         Some(start..end)
     }
 
@@ -652,55 +819,117 @@ impl PieceTable {
         }
     }
 
+    /// Texts of `count` lines starting at zero-based `start`, in
+    /// one sequential pass: the virtual-scroll window fetch.
+    /// Fewer than `count` lines come back at the document end.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a line is not valid UTF-8.
+    pub fn lines_text(&mut self, start: usize, count: usize) -> Result<Vec<String>> {
+        let total = self.line_count();
+        let mut lines = Vec::with_capacity(count.min(total.saturating_sub(start)));
+        let Some(mut range) = self.line_range(start) else {
+            return Ok(lines);
+        };
+        for _ in 0..count {
+            lines.push(self.text_range(range.clone())?);
+            if range.end >= self.length {
+                break;
+            }
+            let next_start = range.end + 1;
+            let next_end = self
+                .after_newlines(next_start, 1)
+                .map_or(self.length, |next| next - 1);
+            range = next_start..next_end;
+            if lines.len() >= total - start {
+                break;
+            }
+        }
+        Ok(lines)
+    }
+
     /// Byte offset of the start of zero-based `line`.
     pub fn line_start(&mut self, line: usize) -> Option<usize> {
         self.line_range(line).map(|range| range.start)
     }
 
     /// Finds every non-overlapping occurrence of `needle`, as byte
-    /// positions, scanning piece by piece with overlap carry so matches
-    /// spanning piece boundaries are found.
+    /// positions. Each piece is searched in place with `memmem`
+    /// (SIMD); only the `needle.len() - 1` byte carry across a
+    /// piece boundary is ever copied, so searching a memory-mapped
+    /// log does not allocate a copy of the file.
     #[must_use]
     pub fn find_all(&self, needle: &str) -> Vec<usize> {
         if needle.is_empty() || needle.len() > self.length {
             return Vec::new();
         }
-        let needle = needle.as_bytes();
+        let finder = memchr::memmem::Finder::new(needle.as_bytes());
         let mut found = Vec::new();
         let mut carry: Vec<u8> = Vec::new();
-        let mut carry_start = 0;
-        let mut offset = 0;
-        let mut next_allowed = 0;
+        let mut carry_start = 0_usize;
+        let mut offset = 0_usize;
+        let mut next_allowed = 0_usize;
         for piece in &self.pieces {
             let slice = self.source_slice(piece.source);
             let bytes = &slice[piece.start..piece.start + piece.length];
-            let mut window = Vec::with_capacity(carry.len() + bytes.len());
-            window.extend_from_slice(&carry);
-            window.extend_from_slice(bytes);
-            let window_start = if carry.is_empty() {
-                offset
-            } else {
-                carry_start
-            };
-            let mut index = 0;
-            while index + needle.len() <= window.len() {
-                if &window[index..index + needle.len()] == needle {
-                    let position = window_start + index;
-                    if position >= next_allowed {
+            if !carry.is_empty() {
+                /* Matches spanning the boundary start in the carry
+                 * and end inside this piece's head. */
+                let head = (needle.len() - 1).min(bytes.len());
+                let mut window = Vec::with_capacity(carry.len() + head);
+                window.extend_from_slice(&carry);
+                window.extend_from_slice(&bytes[..head]);
+                for at in finder.find_iter(&window) {
+                    let position = carry_start + at;
+                    if position >= next_allowed && position < offset {
                         found.push(position);
                         next_allowed = position + needle.len();
                     }
-                    index += needle.len();
-                } else {
-                    index += 1;
                 }
             }
-            let keep = (needle.len() - 1).min(window.len());
-            carry = window[window.len() - keep..].to_vec();
-            carry_start = window_start + window.len() - keep;
+            for at in finder.find_iter(bytes) {
+                let position = offset + at;
+                if position >= next_allowed {
+                    found.push(position);
+                    next_allowed = position + needle.len();
+                }
+            }
+            let keep = (needle.len() - 1).min(carry.len() + bytes.len());
+            if keep > 0 {
+                let mut tail = Vec::with_capacity(keep);
+                if bytes.len() >= keep {
+                    tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+                } else {
+                    tail.extend_from_slice(&carry[carry.len() - (keep - bytes.len())..]);
+                    tail.extend_from_slice(bytes);
+                }
+                carry_start = offset + bytes.len() - keep;
+                carry = tail;
+            }
             offset += piece.length;
         }
         found
+    }
+
+    /// Zero-based numbers of lines containing `needle`, ascending,
+    /// each line once: the log-filter index. Occurrences come from
+    /// [`PieceTable::find_all`]; mapping them to lines counts
+    /// newlines incrementally between consecutive matches, so the
+    /// whole filter is one pass over the document.
+    pub fn matching_lines(&mut self, needle: &str) -> Vec<usize> {
+        let positions = self.find_all(needle);
+        let mut lines = Vec::new();
+        let mut cursor = 0_usize;
+        let mut line = 0_usize;
+        for position in positions {
+            line += self.count_newlines(cursor, position);
+            cursor = position;
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
+        }
+        lines
     }
 }
 
@@ -798,6 +1027,51 @@ mod tests {
         assert_eq!(table.line_count(), 1);
         assert!(table.undo());
         assert_eq!(table.text().unwrap(), "hello world");
+    }
+
+    #[test]
+    fn sparse_index_survives_edits_and_appends() {
+        let mut text = String::new();
+        for line in 0..20_000 {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "line {line} ERROR");
+        }
+        let mut table = PieceTable::from_text(&text);
+        assert_eq!(table.line_count(), 20_001);
+        /* Sparse: far fewer checkpoints than lines. */
+        assert!(table.line_index_checkpoints() < 20);
+        assert_eq!(table.line_text(19_999).unwrap().unwrap(), "line 19999 ERROR");
+        /* Edit near the start: index shifts, no rescan needed. */
+        table.insert(0, "header\n").unwrap();
+        assert_eq!(table.line_count(), 20_002);
+        assert_eq!(table.line_text(1).unwrap().unwrap(), "line 0 ERROR");
+        assert_eq!(table.line_text(20_000).unwrap().unwrap(), "line 19999 ERROR");
+        table.delete(0..7).unwrap();
+        assert_eq!(table.line_count(), 20_001);
+        /* Tail appends extend the index incrementally. */
+        for index in 0..5_000 {
+            table.append_external(&format!("tail {index}\n"));
+        }
+        assert_eq!(table.line_count(), 25_001);
+        assert_eq!(table.line_text(24_999).unwrap().unwrap(), "tail 4999");
+        assert!(!table.can_undo() || table.undo_depth() == 2);
+        /* Window fetch and filter agree with the index. */
+        assert_eq!(
+            table.lines_text(19_998, 3).unwrap(),
+            vec!["line 19998 ERROR", "line 19999 ERROR", "tail 0"]
+        );
+        let errors = table.matching_lines("ERROR");
+        assert_eq!(errors.len(), 20_000);
+        assert_eq!(errors[19_999], 19_999);
+        assert_eq!(table.matching_lines("tail 4999"), vec![24_999]);
+        assert_eq!(table.line_at_offset(0), 0);
+    }
+
+    #[test]
+    fn find_spans_piece_boundaries() {
+        let mut table = PieceTable::from_text("xxnee");
+        table.insert(5, "dle yy needle").unwrap();
+        assert_eq!(table.find_all("needle"), vec![2, 12]);
     }
 
     #[test]
