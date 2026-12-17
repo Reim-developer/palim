@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Palim</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<header>
+  <strong>Palim</strong>
+  <input id="path" type="text" placeholder="/path/to/file.txt" spellcheck="false" />
+  <button id="open">Open</button>
+  <button id="save" disabled>Save</button>
+  <button id="undo" disabled>Undo</button>
+  <button id="redo" disabled>Redo</button>
+  <input id="query" type="text" placeholder="Find" spellcheck="false" />
+  <span id="find-result"></span>
+</header>
+<main id="editor" tabindex="0" aria-label="Editor surface">
+  <div id="lines"></div>
+</main>
+<footer id="status">Open a file to begin. Edits are journaled before they apply; unsaved work survives a crash.</footer>
+<script src="main.js"></script>
+</body>
+</html>

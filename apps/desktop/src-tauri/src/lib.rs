@@ -1,0 +1,205 @@
+#![deny(clippy::pedantic, clippy::all, clippy::nursery, clippy::perf)]
+//! Palim desktop shell: Tauri commands over `palim-core`.
+//!
+//! The frontend renders a virtualized window of lines and sends edits
+//! as (line, column) operations; the document, journal, and undo
+//! history live here in Rust, so the GUI never holds the whole file.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use palim_core::Document;
+use serde::Serialize;
+use tauri::State;
+
+/// Editor state shared by commands.
+#[derive(Default)]
+pub struct EditorState {
+    document: Mutex<Option<Document>>,
+}
+
+/// Document statistics returned to the frontend.
+#[derive(Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Serialized DTO, not state machine.
+pub struct Stats {
+    path: String,
+    bytes: usize,
+    lines: usize,
+    dirty: bool,
+    recovered_transactions: usize,
+    torn_tail: bool,
+    can_undo: bool,
+    can_redo: bool,
+}
+
+fn stats(document: &mut Document) -> Stats {
+    Stats {
+        path: document.path().display().to_string(),
+        bytes: document.len(),
+        lines: document.table().line_count(),
+        dirty: document.is_dirty(),
+        recovered_transactions: document.recovery().transactions,
+        torn_tail: document.recovery().torn_tail,
+        can_undo: document.table().can_undo(),
+        can_redo: document.table().can_redo(),
+    }
+}
+
+fn with_document<T>(
+    state: &State<'_, EditorState>,
+    action: impl FnOnce(&mut Document) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = state
+        .document
+        .lock()
+        .map_err(|_| "editor state lock poisoned".to_owned())?;
+    let document = guard.as_mut().ok_or("no document open")?;
+    let result = action(document);
+    drop(guard);
+    result
+}
+
+/// Byte offset of (line, character column), clamped to the line.
+fn offset_of(document: &mut Document, line: usize, column: usize) -> Result<usize, String> {
+    let range = document
+        .table()
+        .line_range(line)
+        .ok_or_else(|| format!("line {line} is outside the document"))?;
+    let text = document
+        .table()
+        .text_range(range.clone())
+        .map_err(|error| error.to_string())?;
+    let within = text
+        .char_indices()
+        .nth(column)
+        .map_or(text.len(), |(index, _)| index);
+    Ok(range.start + within)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn open_document(state: State<'_, EditorState>, path: &str) -> Result<Stats, String> {
+    let mut document = Document::open(Path::new(path)).map_err(|error| error.to_string())?;
+    let result = stats(&mut document);
+    let mut guard = state
+        .document
+        .lock()
+        .map_err(|_| "editor state lock poisoned".to_owned())?;
+    *guard = Some(document);
+    drop(guard);
+    Ok(result)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn get_lines(
+    state: State<'_, EditorState>,
+    start: usize,
+    count: usize,
+) -> Result<Vec<String>, String> {
+    with_document(&state, |document| {
+        let total = document.table().line_count();
+        let mut lines = Vec::new();
+        for line in start..(start + count).min(total) {
+            lines.push(
+                document
+                    .table()
+                    .line_text(line)
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(lines)
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn insert_text(
+    state: State<'_, EditorState>,
+    line: usize,
+    column: usize,
+    text: &str,
+) -> Result<Stats, String> {
+    with_document(&state, |document| {
+        let offset = offset_of(document, line, column)?;
+        document
+            .insert(offset, text)
+            .map_err(|error| error.to_string())?;
+        Ok(stats(document))
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn delete_range(
+    state: State<'_, EditorState>,
+    start_line: usize,
+    start_column: usize,
+    end_line: usize,
+    end_column: usize,
+) -> Result<Stats, String> {
+    with_document(&state, |document| {
+        let start = offset_of(document, start_line, start_column)?;
+        let end = offset_of(document, end_line, end_column)?;
+        document
+            .delete(start..end)
+            .map_err(|error| error.to_string())?;
+        Ok(stats(document))
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn undo(state: State<'_, EditorState>) -> Result<Stats, String> {
+    with_document(&state, |document| {
+        document.undo().map_err(|error| error.to_string())?;
+        Ok(stats(document))
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn redo(state: State<'_, EditorState>) -> Result<Stats, String> {
+    with_document(&state, |document| {
+        document.redo().map_err(|error| error.to_string())?;
+        Ok(stats(document))
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn save(state: State<'_, EditorState>) -> Result<Stats, String> {
+    with_document(&state, |document| {
+        document.save().map_err(|error| error.to_string())?;
+        Ok(stats(document))
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn find(state: State<'_, EditorState>, query: &str) -> Result<Vec<usize>, String> {
+    with_document(&state, |document| Ok(document.table().find_all(query)))
+}
+
+/// Runs the Palim desktop application.
+///
+/// # Panics
+///
+/// Panics if the Tauri runtime fails to start.
+pub fn run() {
+    tauri::Builder::default()
+        .manage(EditorState::default())
+        .invoke_handler(tauri::generate_handler![
+            open_document,
+            get_lines,
+            insert_text,
+            delete_range,
+            undo,
+            redo,
+            save,
+            find
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run Palim");
+}
