@@ -30,7 +30,7 @@ import type {
   Stats,
   TailPollResult,
 } from "./types";
-import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { inspectImageBase64 } from "./image-info";
 
@@ -61,8 +61,16 @@ function normalizeListing(dto: DirectoryListingDto): DirectoryListing {
   };
 }
 
+/** True only when the Tauri IPC bridge is present. The
+ * `isTauri` flag @tauri-apps/api checks can be set by a host
+ * page without the bridge, and selecting this backend then
+ * fails on the first invoke. */
 export function hasTauri(): boolean {
-  return typeof window !== "undefined" && isTauri();
+  if (typeof window === "undefined") return false;
+  const internals = (
+    window as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+  ).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === "function";
 }
 
 /** Native file drag-and-drop from the OS, with real paths.
