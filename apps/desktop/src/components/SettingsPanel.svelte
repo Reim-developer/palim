@@ -89,12 +89,10 @@
     return source === "legacy" ? "Legacy" : source[0]?.toUpperCase() + source.slice(1);
   }
 
-  /* Short form for the panel; the full path is the tooltip. The
-   * scope selector already says which document this is. */
+  /* The real path the backend resolved for this scope; before
+   * the first load there is none to show. */
   const displayPath = $derived(
-    settings.selectedScope === "user"
-      ? "~/.palim/settings.json"
-      : ".palim/settings.json",
+    settings.loaded ? settings.selected.path : "loading settings",
   );
   /* The editor diagnostics bar already lists these when the
    * selected document is open; listing them here too would say

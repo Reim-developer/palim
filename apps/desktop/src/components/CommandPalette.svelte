@@ -154,14 +154,14 @@
       {
         kind: "command",
         label: "Open User Settings (JSON)",
-        hint: "~/.palim/settings.json",
+        hint: settings.stateFor("user").path,
         refocusEditor: true,
         run: () => settings.openSettings("user"),
       },
       {
         kind: "command",
         label: "Open Workspace Settings (JSON)",
-        hint: ".palim/settings.json",
+        hint: settings.stateFor("workspace").path,
         refocusEditor: true,
         run: () => settings.openSettings("workspace"),
       },

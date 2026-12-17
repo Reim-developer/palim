@@ -120,10 +120,10 @@ function legacyLayer(): ParsedSettings {
 export class SettingsStore {
   selectedScope = $state<SettingsScope>("user");
   user = $state<SettingsScopeState>(
-    scopeState("user", "~/.palim/settings.json", "", false),
+    scopeState("user", "", "", false),
   );
   workspace = $state<SettingsScopeState>(
-    scopeState("workspace", ".palim/settings.json", "", false),
+    scopeState("workspace", "", "", false),
   );
   loaded = $state(false);
   error = $state("");
