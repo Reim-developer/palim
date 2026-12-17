@@ -50,13 +50,16 @@ one transaction: length, CRC-32 of the payload, encoded edits.
 
 ## `Document`
 
-A file-backed document: memory-mapped content, piece table, and
-journal at `<path>.palim-journal`.
+A document: memory-mapped content, piece table, and journal at
+`<path>.palim-journal`. An untitled document has no path and no
+journal until its first `save_as`; its edits are not durable
+before then.
 
 | Operation | Specification |
 | --- | --- |
 | `Document::open(path)` | Detect the encoding, map plain UTF-8 (transcode other encodings), and replay the journal, restoring unsaved state and undo history |
 | `Document::open_with_encoding(path, encoding)` | Open interpreting the bytes as `encoding`, ignoring detection |
+| `Document::untitled()` | Empty document with no path and no journal |
 | `encoding()`, `detection()`, `had_decode_errors()` | Save encoding, how it was decided (byte order mark, valid UTF-8, heuristic, user), and whether decoding replaced invalid sequences |
 | `set_encoding(encoding)` | Convert on the next save; text is unchanged, unmappable characters fail the save |
 | `reopen_with_encoding(encoding)` | Re-read the file under `encoding`, discarding unsaved edits and the journal |
@@ -64,8 +67,10 @@ journal at `<path>.palim-journal`.
 | `replace_all(needle, replacement)` | Replace every occurrence as one journaled transaction; returns the count |
 | `insert`, `delete`, `apply_transaction` | Journal first, then apply; a journal failure leaves the document unchanged |
 | `undo()`, `redo()` | Journal the effective inverse or forward edits, then apply |
-| `save()` | Atomic save: temporary file, flush, rename, directory flush, journal checkpoint |
-| `recovery()`, `is_dirty()`, `path()`, `len()`, `is_empty()`, `table()` | State accessors |
+| `save()` | Atomic save: temporary file, flush, rename, directory flush, journal checkpoint. `NoPath` while untitled |
+| `save_as(path)` | Atomic save under `path` and bind to it; journaling moves to the new path, old and stale target journals are checkpointed |
+| `discard_journal()` | Checkpoint the journal without saving, so reopening does not recover unsaved edits |
+| `recovery()`, `is_dirty()`, `path()`, `is_untitled()`, `len()`, `is_empty()`, `table()` | State accessors; `path()` is `None` while untitled |
 
 ## Encoding
 
@@ -83,7 +88,8 @@ All fallible operations return `palim_core::Result<T>` with
 `palim_core::Error`: I/O failures, invalid positions or ranges,
 positions splitting a UTF-8 character, invalid UTF-8 materialization,
 edits exceeding the journal record format, and characters the target
-encoding cannot represent (`Unmappable`).
+encoding cannot represent (`Unmappable`), and saving or reopening
+an untitled document (`NoPath`).
 
 ## Settings files
 

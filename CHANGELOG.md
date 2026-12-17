@@ -16,3 +16,6 @@
 - JSONC settings in user (`~/.palim/settings.json`) and workspace
   (`.palim/settings.json`) scopes, with schema diagnostics and a
   synchronized Settings panel.
+- Multiple documents: real tabs over per-document Rust state,
+  untitled documents, native open and save-as dialogs, and a
+  Save / Don't Save / Cancel prompt when closing a dirty tab.

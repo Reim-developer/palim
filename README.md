@@ -16,6 +16,7 @@ checkpoints the journal.
 | Undo | Transactional; a group of edits is one undo step, and undo/redo are themselves journaled |
 | Journal | Append-only records, one per transaction, CRC-32 checked, `sync_data` before acknowledgement; a torn tail is ignored on recovery |
 | Save | Temporary file in the same directory, flush, atomic rename, directory flush, journal checkpoint |
+| Documents | Multiple open documents with independent journals and undo histories, addressed by id; untitled documents start journaling at their first save-as; closing a dirty tab asks Save / Don't Save / Cancel |
 | Rendering | Virtualized line window; the webview never holds the whole document |
 | Settings | JSONC documents (comments, trailing commas): user `~/.palim/settings.json`, workspace `<workspace>/.palim/settings.json` overriding user; schema diagnostics underline typos with suggestions |
 | Encoding | Detected on open (byte order mark, valid UTF-8, or a stated heuristic); UTF-8/16/32, Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR. Non-UTF-8 files transcode to UTF-8 in memory and encode back on save; unmappable characters fail the save instead of being substituted |
