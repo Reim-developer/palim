@@ -83,3 +83,7 @@
   decoded by the webview from bytes the Rust backend reads;
   the empty Files panel states "No folder opened" instead of
   repeating the Open Directory command as a button.
+- Image information panel: header inspection parsed from the
+  file bytes (magic-byte format, dimensions, bit depth, color
+  model, ICC profile, EXIF, embedded text and XMP, and the
+  chunk/segment/box structure) beside the image view.

@@ -29,8 +29,10 @@ unsaved state.
   and `npm install -g @vtsls/language-server`, or let Palim
   find them in the project's `node_modules/.bin`.
 - Raster images (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) open
-  as read-only views with fit and actual-size zoom. SVG stays
-  editable text.
+  as read-only views with fit and actual-size zoom, plus a
+  deep header panel: format from magic bytes, dimensions, bit
+  depth, color model, ICC profile, EXIF, embedded text, and
+  the chunk or segment structure. SVG stays editable text.
 - Encoding detection and conversion: UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR, plus
   LF/CRLF conversion.
