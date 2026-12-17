@@ -894,13 +894,108 @@ fn ensure_settings(
         .map_err(|error| error.to_string())
 }
 
+/// Trims `WebKitGTK` features the editor never exercises.
+///
+/// Wry enables `WebGL`, `WebAudio`, and the page cache by default and
+/// `WebKit` defaults to the web-browser cache model; Palim renders
+/// one local document, so all of that is resident memory with no
+/// user. Hardware acceleration stays on demand unless
+/// `PALIM_HW_ACCEL=never` (or `always`) overrides it, and
+/// `PALIM_MEM_LIMIT_MB` caps the web/network process memory
+/// pressure limit when set.
+#[cfg(target_os = "linux")]
+fn trim_webview(app: &tauri::App) {
+    use tauri::Manager as _;
+    use webkit2gtk::{
+        CacheModel, HardwareAccelerationPolicy, MemoryPressureSettings, SettingsExt as _,
+        WebContextExt as _, WebViewExt as _, WebsiteDataManager,
+    };
+
+    if std::env::var("PALIM_TRIM").as_deref() == Ok("off") {
+        return;
+    }
+
+    if let Ok(limit) = std::env::var("PALIM_MEM_LIMIT_MB") {
+        if let Ok(limit) = limit.parse::<u32>() {
+            let mut pressure = MemoryPressureSettings::new();
+            pressure.set_memory_limit(limit);
+            pressure.set_poll_interval(5.0);
+            WebsiteDataManager::set_memory_pressure_settings(&mut pressure);
+        }
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let mode = std::env::var("PALIM_TRIM").unwrap_or_default();
+    let _ = window.with_webview(move |platform| {
+        let view = platform.inner();
+        if mode != "settings" {
+            if let Some(context) = view.context() {
+                context.set_cache_model(CacheModel::DocumentViewer);
+            }
+        }
+        if mode == "cache" {
+            return;
+        }
+        let Some(settings) = view.settings() else {
+            return;
+        };
+        settings.set_enable_webgl(false);
+        settings.set_enable_webaudio(false);
+        settings.set_enable_media(false);
+        settings.set_enable_media_stream(false);
+        settings.set_enable_mediasource(false);
+        settings.set_enable_encrypted_media(false);
+        settings.set_enable_media_capabilities(false);
+        settings.set_enable_webrtc(false);
+        settings.set_enable_mock_capture_devices(false);
+        settings.set_enable_page_cache(false);
+        settings.set_enable_offline_web_application_cache(false);
+        settings.set_enable_html5_database(false);
+        settings.set_enable_dns_prefetching(false);
+        settings.set_enable_fullscreen(false);
+        settings.set_enable_back_forward_navigation_gestures(false);
+        settings.set_enable_spatial_navigation(false);
+        settings.set_enable_site_specific_quirks(false);
+        settings.set_enable_hyperlink_auditing(false);
+        settings.set_javascript_can_open_windows_automatically(false);
+        match std::env::var("PALIM_HW_ACCEL").as_deref() {
+            Ok("never") => {
+                settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+            }
+            Ok("always") => {
+                settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trim_webview(_app: &tauri::App) {}
+
 /// Runs the Palim desktop application.
 ///
 /// # Panics
 ///
 /// Panics if the Tauri runtime fails to start.
 pub fn run() {
+    // The frontend is editor chrome; heavy work runs in Rust and
+    // WASM. JavaScriptCore's optimizing JIT tiers (DFG/FTL) cost
+    // resident memory for no editor-visible gain, so default them
+    // off on Linux unless the user already set them. Must happen
+    // before the web process spawns to be inherited.
+    #[cfg(target_os = "linux")]
+    for key in ["JSC_useDFGJIT", "JSC_useFTLJIT"] {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, "false");
+        }
+    }
     tauri::Builder::default()
+        .setup(|app| {
+            trim_webview(app);
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .manage(EditorState::default())
         .invoke_handler(tauri::generate_handler![

@@ -18,3 +18,8 @@ palim-core = { path = "../../../crates/palim-core" }
 serde = { version = "1", features = ["derive"] }
 tauri = "2"
 tauri-plugin-dialog = "2"
+
+# Same webkit2gtk Tauri itself links on Linux; used only to trim
+# WebView settings the editor never exercises (see trim_webview).
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_40"] }
