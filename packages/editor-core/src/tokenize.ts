@@ -1,3 +1,9 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* Syntax tinting for display only; the document is plain text.
  * One pass over a line: comments, strings, numbers, keywords,
  * punctuation. Anything unrecognized renders unstyled. */

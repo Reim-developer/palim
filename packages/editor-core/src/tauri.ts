@@ -1,3 +1,9 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* Tauri backend: every call crosses to the Rust core, which owns
  * the document. Uses the injected global bridge directly, so this
  * package needs no @tauri-apps/api dependency. Command names and

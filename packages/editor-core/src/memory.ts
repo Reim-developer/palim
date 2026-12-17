@@ -1,3 +1,9 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* In-memory backend for the browser preview. Same interface and
  * stats shape as the Tauri commands; editing, undo, find, and
  * tabs behave identically, only durability differs, and the

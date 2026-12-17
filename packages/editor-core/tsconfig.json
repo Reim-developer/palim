@@ -16,9 +16,6 @@
         "target": "ES2022",
         "verbatimModuleSyntax": true
     },
-    "exclude": [
-        "src/**/*.test.ts"
-    ],
     "include": [
         "src"
     ]

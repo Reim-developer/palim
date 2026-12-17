@@ -1,3 +1,9 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* Editor core: the backend contract, both backends, and the
  * display tokenizer, extracted from the vanilla frontend so the
  * Svelte app consumes them as a package. */

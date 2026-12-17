@@ -1,3 +1,9 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* Customizable key bindings for Palim.
  *
  * A binding maps a command to a key chord or a short sequence:

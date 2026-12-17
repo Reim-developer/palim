@@ -1,3 +1,9 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* The backend contract shared by the Tauri core and the in-memory
  * preview. The document never lives in the webview under Tauri:
  * the Rust core owns the piece table, journal, and undo history,
