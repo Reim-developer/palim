@@ -87,3 +87,27 @@
   file bytes (magic-byte format, dimensions, bit depth, color
   model, ICC profile, EXIF, embedded text and XMP, and the
   chunk/segment/box structure) beside the image view.
+- Files explorer operations in the VS Code manner: right-click
+  menus on files, folders, the workspace root, and empty space
+  (New File/Folder, Open, Cut/Copy/Paste, Copy Path and Copy
+  Relative Path, Rename, Delete, Reveal in File Manager,
+  Refresh, Collapse All), multi-select with Ctrl/Cmd and Shift,
+  keyboard navigation with F2/Delete/Ctrl+C/X/V, inline
+  create and rename, drag and drop to move (Alt/Option copies),
+  drag a file onto the editor to open it, drop files or folders
+  from the operating system to open them or copy them into a
+  tree folder, and tab drag reorder with a tab context menu
+  (Close, Close Others, Close Saved, Copy Path, Reveal).
+  Rename and move carry open documents, unsaved edits, and
+  their journals to the new path; delete moves entries to the
+  system trash on the desktop and asks first when unsaved
+  edits would be lost.
+- Generic capabilities use established libraries instead of
+  local reimplementations: JSONC parsing and comment-preserving
+  settings edits use Microsoft's jsonc-parser (the parser VS
+  Code uses), typo suggestions use fastest-levenshtein, legacy
+  encoding uses @kayahr/text-encoding and windows-1258, CRC-32
+  uses crc-32 and crc32fast, command-palette ranking uses fzf,
+  the Tauri bridge and native drag-and-drop use the official
+  @tauri-apps/api, and the desktop shell uses base64, url,
+  fs-err, fs_extra, trash, and tauri-plugin-opener.

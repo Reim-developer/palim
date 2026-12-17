@@ -4,11 +4,14 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
+  import ContextMenu from "@/components/ContextMenu.svelte";
+  import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
   import { imageMimeForName } from "@palim/editor-core";
   import type { DirectoryEntry } from "@palim/editor-core";
   import { focusEditor } from "@/lib/dom";
+  import { collectDroppedFiles, PALIM_PATHS_TYPE } from "@/lib/drop";
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
 
@@ -67,6 +70,447 @@
       (doc) => doc.path === path && doc.dirty && doc.id !== editor.stats?.id,
     );
   }
+
+  /* ---- Files interactions: selection, context menu, inline
+   * create/rename, drag and drop, keyboard. VS Code core
+   * explorer behavior, against the backend file operations. */
+
+  let menu = $state<{ x: number; y: number; items: ContextMenuItem[] } | null>(
+    null,
+  );
+  let inlineEdit = $state<{
+    mode: "create-file" | "create-folder" | "rename";
+    parent: string;
+    path: string;
+    depth: number;
+    value: string;
+  } | null>(null);
+  let dropTarget = $state<string | null>(null);
+  let selectionAnchor = $state<string | null>(null);
+
+  const visibleEntries = $derived.by((): DirectoryEntry[] => {
+    const entries: DirectoryEntry[] = [];
+    if (editor.workspacePath) {
+      entries.push({
+        name: editor.workspaceName,
+        path: editor.workspacePath,
+        isDirectory: true,
+        isSymlink: false,
+      });
+    }
+    for (const row of treeRows) if (row.entry) entries.push(row.entry);
+    return entries;
+  });
+
+  const parentOf = (path: string): string =>
+    path.slice(0, Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")));
+
+  function selectOnly(path: string): void {
+    editor.selectedPaths = [path];
+    selectionAnchor = path;
+  }
+
+  function onRowClick(event: MouseEvent, entry: DirectoryEntry): void {
+    if (event.ctrlKey || event.metaKey) {
+      editor.selectedPaths = editor.selectedPaths.includes(entry.path)
+        ? editor.selectedPaths.filter((path) => path !== entry.path)
+        : [...editor.selectedPaths, entry.path];
+      selectionAnchor = entry.path;
+      return;
+    }
+    if (event.shiftKey && selectionAnchor) {
+      const paths = visibleEntries.map((known) => known.path);
+      const from = paths.indexOf(selectionAnchor);
+      const to = paths.indexOf(entry.path);
+      if (from !== -1 && to !== -1) {
+        editor.selectedPaths = paths.slice(
+          Math.min(from, to),
+          Math.max(from, to) + 1,
+        );
+        return;
+      }
+    }
+    selectOnly(entry.path);
+    void editor.openEntry(entry).then(focusEditor);
+  }
+
+  function startCreate(parent: string, isDirectory: boolean, depth: number): void {
+    inlineEdit = {
+      mode: isDirectory ? "create-folder" : "create-file",
+      parent,
+      path: "",
+      depth,
+      value: "",
+    };
+  }
+
+  function startRename(entry: DirectoryEntry, depth: number): void {
+    inlineEdit = {
+      mode: "rename",
+      parent: parentOf(entry.path),
+      path: entry.path,
+      depth,
+      value: entry.name,
+    };
+  }
+
+  function commitInline(): void {
+    const edit = inlineEdit;
+    inlineEdit = null;
+    if (!edit || !edit.value.trim()) return;
+    if (edit.mode === "rename") {
+      if (edit.value.trim() !== edit.path.split(/[\\/]/).pop()) {
+        void editor.renameEntry(edit.path, edit.value.trim());
+      }
+    } else {
+      void editor
+        .createEntry(edit.parent, edit.value.trim(), edit.mode === "create-folder")
+        .then(focusEditor);
+    }
+  }
+
+  function entryMenu(
+    event: MouseEvent,
+    entry: DirectoryEntry,
+    depth: number,
+  ): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!editor.selectedPaths.includes(entry.path)) selectOnly(entry.path);
+    const selected = editor.selectedPaths;
+    const multi = selected.length > 1;
+    const isRoot = entry.path === editor.workspacePath;
+    const createParent = entry.isDirectory ? entry.path : parentOf(entry.path);
+    const createDepth = entry.isDirectory ? depth + 1 : depth;
+    const items: ContextMenuItem[] = [];
+    if (!entry.isDirectory && !multi) {
+      items.push({
+        label: "Open",
+        icon: "open",
+        action: () => void editor.openPath(entry.path).then(focusEditor),
+      });
+      items.push({ label: "", separator: true });
+    }
+    items.push(
+      {
+        label: "New File",
+        icon: "new-file",
+        action: () => startCreate(createParent, false, createDepth),
+      },
+      {
+        label: "New Folder",
+        icon: "new-folder",
+        action: () => startCreate(createParent, true, createDepth),
+      },
+      { label: "", separator: true },
+      {
+        label: multi ? `Cut ${selected.length} items` : "Cut",
+        icon: "cut",
+        hint: "Ctrl+X",
+        disabled: isRoot,
+        action: () => editor.setFileClipboard(selected, true),
+      },
+      {
+        label: multi ? `Copy ${selected.length} items` : "Copy",
+        icon: "copy",
+        hint: "Ctrl+C",
+        disabled: isRoot,
+        action: () => editor.setFileClipboard(selected, false),
+      },
+      {
+        label: "Paste",
+        icon: "paste",
+        hint: "Ctrl+V",
+        disabled: !editor.fileClipboard,
+        action: () => void editor.pasteInto(createParent),
+      },
+      { label: "", separator: true },
+      {
+        label: "Copy Path",
+        icon: "copy",
+        disabled: multi,
+        action: () => void editor.copyPath(entry.path, false),
+      },
+      {
+        label: "Copy Relative Path",
+        icon: "copy",
+        disabled: multi || isRoot,
+        action: () => void editor.copyPath(entry.path, true),
+      },
+      { label: "", separator: true },
+    );
+    if (!isRoot) {
+      items.push(
+        {
+          label: "Rename",
+          icon: "rename",
+          hint: "F2",
+          disabled: multi,
+          action: () => startRename(entry, depth),
+        },
+        {
+          label: multi ? `Delete ${selected.length} items` : "Delete",
+          icon: "trash",
+          hint: "Del",
+          danger: true,
+          action: () => void editor.requestDelete(selected),
+        },
+        { label: "", separator: true },
+      );
+    } else {
+      items.push(
+        {
+          label: "Refresh",
+          icon: "refresh",
+          action: () => void editor.refreshTree(),
+        },
+        {
+          label: "Collapse All",
+          icon: "collapse",
+          action: () => editor.collapseAll(),
+        },
+        { label: "", separator: true },
+      );
+    }
+    items.push({
+      label: "Reveal in File Manager",
+      icon: "reveal",
+      disabled: multi,
+      action: () => void editor.revealEntry(entry.path),
+    });
+    menu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function emptyMenu(event: MouseEvent): void {
+    event.preventDefault();
+    const root = editor.workspacePath;
+    const items: ContextMenuItem[] = root
+      ? [
+          {
+            label: "New File",
+            icon: "new-file",
+            action: () => startCreate(root, false, 1),
+          },
+          {
+            label: "New Folder",
+            icon: "new-folder",
+            action: () => startCreate(root, true, 1),
+          },
+          {
+            label: "Paste",
+            icon: "paste",
+            hint: "Ctrl+V",
+            disabled: !editor.fileClipboard,
+            action: () => void editor.pasteInto(root),
+          },
+          { label: "", separator: true },
+          {
+            label: "Refresh",
+            icon: "refresh",
+            action: () => void editor.refreshTree(),
+          },
+          {
+            label: "Collapse All",
+            icon: "collapse",
+            action: () => editor.collapseAll(),
+          },
+        ]
+      : [
+          {
+            label: "Open Directory",
+            icon: "open",
+            action: () => void editor.openDirectory(),
+          },
+        ];
+    menu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function openDocumentMenu(
+    event: MouseEvent,
+    doc: { id: number; path: string | null },
+  ): void {
+    event.preventDefault();
+    event.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        label: "Open",
+        icon: "open",
+        action: () => void editor.activateTab(doc.id).then(focusEditor),
+      },
+    ];
+    if (doc.path) {
+      items.push(
+        {
+          label: "Copy Path",
+          icon: "copy",
+          action: () => void editor.copyPath(doc.path ?? "", false),
+        },
+        {
+          label: "Reveal in File Manager",
+          icon: "reveal",
+          action: () => void editor.revealEntry(doc.path ?? ""),
+        },
+      );
+    }
+    items.push(
+      { label: "", separator: true },
+      {
+        label: "Close",
+        icon: "close",
+        action: () => void editor.closeDocument(doc.id),
+      },
+    );
+    menu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function onDragStart(event: DragEvent, entry: DirectoryEntry): void {
+    if (!editor.selectedPaths.includes(entry.path)) selectOnly(entry.path);
+    const paths = editor.selectedPaths.filter(
+      (path) => path !== editor.workspacePath,
+    );
+    event.dataTransfer?.setData(PALIM_PATHS_TYPE, JSON.stringify(paths));
+    event.dataTransfer?.setData("text/plain", paths.join("\n"));
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "copyMove";
+  }
+
+  function dragPaths(event: DragEvent): string[] {
+    try {
+      return JSON.parse(
+        event.dataTransfer?.getData(PALIM_PATHS_TYPE) ?? "[]",
+      ) as string[];
+    } catch {
+      return [];
+    }
+  }
+
+  function onDragOver(event: DragEvent, directory: string): void {
+    const types = event.dataTransfer?.types ?? [];
+    if (!types.includes(PALIM_PATHS_TYPE) && !types.includes("Files")) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = event.altKey ? "copy" : "move";
+    }
+    dropTarget = directory;
+  }
+
+  function onDrop(event: DragEvent, directory: string): void {
+    event.preventDefault();
+    event.stopPropagation();
+    dropTarget = null;
+    const paths = dragPaths(event);
+    if (paths.length > 0) {
+      const movable = paths.filter((path) => parentOf(path) !== directory || event.altKey);
+      if (movable.length > 0) {
+        void editor.transferEntries(movable, directory, event.altKey);
+      }
+      return;
+    }
+    if (event.dataTransfer && event.dataTransfer.files.length > 0) {
+      void collectDroppedFiles(event.dataTransfer).then((files) =>
+        editor.importDroppedFiles(directory, files),
+      );
+    }
+  }
+
+  function onTreeKeyDown(event: KeyboardEvent): void {
+    if (inlineEdit) return;
+    /* Tree keys are not editor keys: Ctrl+C/X/V here operate
+     * on files, never on the document text. */
+    const modKey = event.ctrlKey || event.metaKey;
+    if (
+      (modKey && ["a", "c", "x", "v"].includes(event.key.toLowerCase())) ||
+      ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Enter", "F2", "Delete"].includes(event.key)
+    ) {
+      event.stopPropagation();
+    }
+    const entries = visibleEntries;
+    const current = editor.selectedPaths[editor.selectedPaths.length - 1];
+    const index = entries.findIndex((entry) => entry.path === current);
+    const entry = index >= 0 ? entries[index] : undefined;
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      editor.selectedPaths = entries
+        .map((known) => known.path)
+        .filter((path) => path !== editor.workspacePath);
+    } else if (mod && event.key.toLowerCase() === "c" && editor.selectedPaths.length > 0) {
+      event.preventDefault();
+      editor.setFileClipboard(editor.selectedPaths, false);
+    } else if (mod && event.key.toLowerCase() === "x" && editor.selectedPaths.length > 0) {
+      event.preventDefault();
+      editor.setFileClipboard(editor.selectedPaths, true);
+    } else if (mod && event.key.toLowerCase() === "v" && editor.workspacePath) {
+      event.preventDefault();
+      const target = entry?.isDirectory
+        ? entry.path
+        : entry
+          ? parentOf(entry.path)
+          : editor.workspacePath;
+      void editor.pasteInto(target);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next =
+        entries[
+          Math.min(
+            entries.length - 1,
+            Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)),
+          )
+        ];
+      if (next) {
+        if (event.shiftKey && selectionAnchor) {
+          const paths = entries.map((known) => known.path);
+          const from = paths.indexOf(selectionAnchor);
+          const to = paths.indexOf(next.path);
+          editor.selectedPaths = paths.slice(
+            Math.min(from, to),
+            Math.max(from, to) + 1,
+          );
+        } else {
+          selectOnly(next.path);
+        }
+        document
+          .querySelector(`[data-tree-path="${CSS.escape(next.path)}"]`)
+          ?.scrollIntoView({ block: "nearest" });
+      }
+    } else if (event.key === "ArrowRight" && entry?.isDirectory) {
+      event.preventDefault();
+      if (!editor.expandedDirectories.includes(entry.path)) {
+        void editor.toggleDirectory(entry.path);
+      }
+    } else if (event.key === "ArrowLeft" && entry) {
+      event.preventDefault();
+      if (
+        entry.isDirectory &&
+        editor.expandedDirectories.includes(entry.path) &&
+        entry.path !== editor.workspacePath
+      ) {
+        void editor.toggleDirectory(entry.path);
+      } else {
+        const parent = parentOf(entry.path);
+        if (entries.some((known) => known.path === parent)) selectOnly(parent);
+      }
+    } else if (event.key === "Enter" && entry) {
+      event.preventDefault();
+      void editor.openEntry(entry).then(focusEditor);
+    } else if (event.key === "F2" && entry && entry.path !== editor.workspacePath) {
+      event.preventDefault();
+      startRename(entry, 1);
+    } else if (
+      (event.key === "Delete" || (event.metaKey && event.key === "Backspace")) &&
+      editor.selectedPaths.length > 0
+    ) {
+      event.preventDefault();
+      void editor.requestDelete(
+        editor.selectedPaths.filter((path) => path !== editor.workspacePath),
+      );
+    }
+  }
+
+  function focusInline(node: HTMLInputElement): void {
+    node.focus();
+    const dot = node.value.lastIndexOf(".");
+    node.setSelectionRange(0, dot > 0 ? dot : node.value.length);
+  }
 </script>
 
 <!-- Left card: Files, Layers, or Settings. Bodies stay
@@ -79,14 +523,40 @@
   <div class="panel-head">
     <span>{PANEL_TITLES[editor.panel]}</span>
     {#if editor.panel === "files" && editor.workspacePath}
-      <button
-        class="icon-btn small"
-        title="Refresh tree"
-        aria-label="Refresh tree"
-        onclick={() => void editor.refreshTree()}
-      >
-        <Icon name="refresh" />
-      </button>
+      <div class="panel-actions">
+        <button
+          class="icon-btn small"
+          title="New File"
+          aria-label="New File"
+          onclick={() => startCreate(editor.workspacePath ?? "", false, 1)}
+        >
+          <Icon name="new-file" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="New Folder"
+          aria-label="New Folder"
+          onclick={() => startCreate(editor.workspacePath ?? "", true, 1)}
+        >
+          <Icon name="new-folder" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="Refresh tree"
+          aria-label="Refresh tree"
+          onclick={() => void editor.refreshTree()}
+        >
+          <Icon name="refresh" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="Collapse All"
+          aria-label="Collapse All"
+          onclick={() => editor.collapseAll()}
+        >
+          <Icon name="collapse" />
+        </button>
+      </div>
     {/if}
     <button
       class="icon-btn small"
@@ -98,7 +568,19 @@
     </button>
   </div>
 
-  <section class="panel-body" hidden={editor.panel !== "files"}>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <section
+    class="panel-body"
+    hidden={editor.panel !== "files"}
+    oncontextmenu={emptyMenu}
+    ondragover={(event) => {
+      if (editor.workspacePath) onDragOver(event, editor.workspacePath);
+    }}
+    ondrop={(event) => {
+      if (editor.workspacePath) onDrop(event, editor.workspacePath);
+    }}
+    ondragleave={() => (dropTarget = null)}
+  >
     {#if openDocuments.length > 0}
       <div class="tree open-documents">
         {#each openDocuments as doc (doc.id)}
@@ -108,6 +590,7 @@
             class:selected={editor.stats?.id === doc.id}
             title={doc.path ?? doc.name}
             onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
+            oncontextmenu={(event) => openDocumentMenu(event, doc)}
           >
             <span class="twisty"></span>
             <Icon
@@ -121,23 +604,72 @@
       </div>
     {/if}
     {#if editor.workspacePath}
-      <div class="tree">
+      {@const root = editor.workspacePath}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="tree"
+        role="tree"
+        tabindex="0"
+        aria-label="Files"
+        onkeydown={onTreeKeyDown}
+      >
         <button
           type="button"
           class="tree-row"
-          title={editor.workspacePath}
-          onclick={() =>
-            void editor.toggleDirectory(editor.workspacePath ?? "")}
+          class:selected={editor.selectedPaths.includes(root)}
+          class:drop-target={dropTarget === root}
+          data-tree-path={root}
+          data-tree-dir="true"
+          title={root}
+          onclick={(event) =>
+            onRowClick(event, {
+              name: editor.workspaceName,
+              path: root,
+              isDirectory: true,
+              isSymlink: false,
+            })}
+          oncontextmenu={(event) =>
+            entryMenu(
+              event,
+              {
+                name: editor.workspaceName,
+                path: root,
+                isDirectory: true,
+                isSymlink: false,
+              },
+              0,
+            )}
+          ondragover={(event) => onDragOver(event, root)}
+          ondrop={(event) => onDrop(event, root)}
         >
           <span class="twisty">
-            {editor.expandedDirectories.includes(editor.workspacePath)
-              ? "▾"
-              : "▸"}
+            {editor.expandedDirectories.includes(root) ? "▾" : "▸"}
           </span>
           <Icon name="folder" class="node-icon dir" />
           <span>{editor.workspaceName}</span>
         </button>
-        {#if editor.expandedDirectories.includes(editor.workspacePath) && (editor.directoryEntries[editor.workspacePath]?.length ?? 0) === 0}
+        {#if inlineEdit && inlineEdit.parent === root && inlineEdit.mode !== "rename"}
+          <div class="tree-row" style:padding-left="21px">
+            <span class="twisty"></span>
+            <Icon
+              name={inlineEdit.mode === "create-folder" ? "folder" : "file"}
+              class="node-icon {inlineEdit.mode === 'create-folder' ? 'dir' : 'file'}"
+            />
+            <input
+              class="tree-input"
+              aria-label={inlineEdit.mode === "create-folder" ? "New folder name" : "New file name"}
+              bind:value={inlineEdit.value}
+              use:focusInline
+              onkeydown={(event) => {
+                if (event.key === "Enter") commitInline();
+                else if (event.key === "Escape") inlineEdit = null;
+                event.stopPropagation();
+              }}
+              onblur={commitInline}
+            />
+          </div>
+        {/if}
+        {#if editor.expandedDirectories.includes(root) && (editor.directoryEntries[root]?.length ?? 0) === 0 && !inlineEdit}
           <div class="tree-row tree-note" style:padding-left="21px">
             <span>Empty folder</span>
           </div>
@@ -145,32 +677,97 @@
         {#each treeRows as row (row.entry?.path ?? row.note + row.depth)}
           {#if row.entry}
             {@const entry = row.entry}
-            <button
-              type="button"
-              class="tree-row"
-              class:selected={editor.stats?.path === entry.path}
-              style:padding-left="{7 + row.depth * 14}px"
-              title={entry.isSymlink ? `${entry.path} (symlink)` : entry.path}
-              onclick={() => void editor.openEntry(entry).then(focusEditor)}
-            >
-              <span class="twisty">
-                {entry.isDirectory
-                  ? editor.expandedDirectories.includes(entry.path)
-                    ? "▾"
-                    : "▸"
-                  : ""}
-              </span>
-              <Icon
-                name={entry.isDirectory
-                  ? "folder"
-                  : imageMimeForName(entry.name)
-                    ? "image"
-                    : "file"}
-                class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
-              />
-              <span>{entry.name}</span>
-              {#if dirtyAt(entry.path)}<span class="dirty-dot" title="Unsaved"></span>{/if}
-            </button>
+            {#if inlineEdit?.mode === "rename" && inlineEdit.path === entry.path}
+              <div
+                class="tree-row"
+                style:padding-left="{7 + row.depth * 14}px"
+              >
+                <span class="twisty"></span>
+                <Icon
+                  name={entry.isDirectory ? "folder" : "file"}
+                  class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
+                />
+                <input
+                  class="tree-input"
+                  aria-label="Rename"
+                  bind:value={inlineEdit.value}
+                  use:focusInline
+                  onkeydown={(event) => {
+                    if (event.key === "Enter") commitInline();
+                    else if (event.key === "Escape") inlineEdit = null;
+                    event.stopPropagation();
+                  }}
+                  onblur={commitInline}
+                />
+              </div>
+            {:else}
+              <button
+                type="button"
+                class="tree-row"
+                class:selected={editor.selectedPaths.includes(entry.path) ||
+                  (editor.selectedPaths.length === 0 &&
+                    editor.stats?.path === entry.path)}
+                class:cut={editor.fileClipboard?.cut &&
+                  editor.fileClipboard.paths.includes(entry.path)}
+                class:drop-target={dropTarget === entry.path}
+                data-tree-path={entry.path}
+                data-tree-dir={entry.isDirectory ? "true" : "false"}
+                draggable="true"
+                style:padding-left="{7 + row.depth * 14}px"
+                title={entry.isSymlink ? `${entry.path} (symlink)` : entry.path}
+                onclick={(event) => onRowClick(event, entry)}
+                oncontextmenu={(event) => entryMenu(event, entry, row.depth)}
+                ondragstart={(event) => onDragStart(event, entry)}
+                ondragover={(event) => {
+                  if (entry.isDirectory) onDragOver(event, entry.path);
+                }}
+                ondrop={(event) => {
+                  if (entry.isDirectory) onDrop(event, entry.path);
+                }}
+              >
+                <span class="twisty">
+                  {entry.isDirectory
+                    ? editor.expandedDirectories.includes(entry.path)
+                      ? "▾"
+                      : "▸"
+                    : ""}
+                </span>
+                <Icon
+                  name={entry.isDirectory
+                    ? "folder"
+                    : imageMimeForName(entry.name)
+                      ? "image"
+                      : "file"}
+                  class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
+                />
+                <span>{entry.name}</span>
+                {#if dirtyAt(entry.path)}<span class="dirty-dot" title="Unsaved"></span>{/if}
+              </button>
+            {/if}
+            {#if inlineEdit && inlineEdit.mode !== "rename" && inlineEdit.parent === entry.path}
+              <div
+                class="tree-row"
+                style:padding-left="{7 + (row.depth + 1) * 14}px"
+              >
+                <span class="twisty"></span>
+                <Icon
+                  name={inlineEdit.mode === "create-folder" ? "folder" : "file"}
+                  class="node-icon {inlineEdit.mode === 'create-folder' ? 'dir' : 'file'}"
+                />
+                <input
+                  class="tree-input"
+                  aria-label={inlineEdit.mode === "create-folder" ? "New folder name" : "New file name"}
+                  bind:value={inlineEdit.value}
+                  use:focusInline
+                  onkeydown={(event) => {
+                    if (event.key === "Enter") commitInline();
+                    else if (event.key === "Escape") inlineEdit = null;
+                    event.stopPropagation();
+                  }}
+                  onblur={commitInline}
+                />
+              </div>
+            {/if}
           {:else}
             <div
               class="tree-row tree-note"
@@ -223,3 +820,12 @@
     <SettingsPanel />
   </section>
 </aside>
+
+{#if menu}
+  <ContextMenu
+    x={menu.x}
+    y={menu.y}
+    items={menu.items}
+    onclose={() => (menu = null)}
+  />
+{/if}

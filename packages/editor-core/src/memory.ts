@@ -181,10 +181,12 @@ export function createMemoryBackend(
    * nothing. No directory is open until the user picks one. */
   let workspaceRoot: string | null = null;
   const virtualFiles = new Map<string, File>();
+  /* Folders with no files yet still exist in the tree. */
+  const virtualDirectories = new Set<string>();
   const listDirectory = (path: string): DirectoryListing => {
     const prefix = path.endsWith("/") ? path : `${path}/`;
     const entries = new Map<string, DirectoryEntry>();
-    for (const known of virtualFiles.keys()) {
+    for (const known of [...virtualFiles.keys(), ...virtualDirectories]) {
       if (!known.startsWith(prefix)) continue;
       const rest = known.slice(prefix.length);
       if (!rest) continue;
@@ -195,7 +197,7 @@ export function createMemoryBackend(
         entries.set(entryPath, {
           name,
           path: entryPath,
-          isDirectory: slash !== -1,
+          isDirectory: slash !== -1 || virtualDirectories.has(entryPath),
           isSymlink: false,
         });
       }
@@ -404,6 +406,7 @@ export function createMemoryBackend(
   const registerVirtualFile = (doc: MemoryDocument): void => {
     if (!doc.path || settingsScopeOf(doc.path)) return;
     if (typeof File === "undefined") return;
+    ensureDirectories(parentOf(doc.path));
     virtualFiles.set(
       doc.path,
       new File([doc.savedBytes.buffer as ArrayBuffer], doc.name),
@@ -418,6 +421,78 @@ export function createMemoryBackend(
     if (scope) {
       settingsText[scope] = doc.lines.join("\n");
       storeSettings(scope, settingsText[scope]);
+    }
+  };
+
+
+  /* ---- Virtual-tree file operations (Files panel) ---- */
+
+  const parentOf = (path: string): string =>
+    path.slice(0, path.lastIndexOf("/"));
+  const nameOf = (path: string): string =>
+    path.split("/").filter(Boolean).pop() ?? path;
+  const isUnder = (path: string, root: string): boolean =>
+    path === root || path.startsWith(`${root}/`);
+  const entryExists = (path: string): boolean =>
+    virtualFiles.has(path) ||
+    virtualDirectories.has(path) ||
+    docs.some((doc) => doc.path === path);
+  const isDirectoryPath = (path: string): boolean =>
+    virtualDirectories.has(path) ||
+    [...virtualFiles.keys()].some((known) => known.startsWith(`${path}/`));
+  const ensureDirectories = (path: string): void => {
+    let current = "";
+    for (const part of path.split("/").filter(Boolean)) {
+      current = current ? `${current}/${part}` : part;
+      virtualDirectories.add(current);
+    }
+  };
+  const validateName = (name: string, allowSegments: boolean): string[] => {
+    const segments = name.split(/[\\/]/).filter(Boolean);
+    if (
+      segments.length === 0 ||
+      segments.some((segment) => segment === "." || segment === "..") ||
+      (!allowSegments && segments.length !== 1)
+    ) {
+      throw new Error(`"${name}" is not a valid file name`);
+    }
+    return segments;
+  };
+  /* Rewrites every path under `from` to `to`: virtual files,
+   * folders, open documents, and the workspace root. */
+  const rewritePaths = (from: string, to: string): void => {
+    for (const [path, file] of [...virtualFiles]) {
+      if (isUnder(path, from)) {
+        virtualFiles.delete(path);
+        virtualFiles.set(to + path.slice(from.length), file);
+      }
+    }
+    for (const path of [...virtualDirectories]) {
+      if (isUnder(path, from)) {
+        virtualDirectories.delete(path);
+        virtualDirectories.add(to + path.slice(from.length));
+      }
+    }
+    for (const doc of docs) {
+      if (doc.path && isUnder(doc.path, from)) {
+        doc.path = to + doc.path.slice(from.length);
+        doc.name = nameOf(doc.path);
+      }
+    }
+    if (workspaceRoot && isUnder(workspaceRoot, from)) {
+      workspaceRoot = to + workspaceRoot.slice(from.length);
+    }
+  };
+  const uniqueCopyPath = (path: string): string => {
+    if (!entryExists(path)) return path;
+    const parent = parentOf(path);
+    const name = nameOf(path);
+    const dot = name.lastIndexOf(".");
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const extension = dot > 0 ? name.slice(dot) : "";
+    for (let n = 1; ; n += 1) {
+      const candidate = `${parent}/${stem} copy${n > 1 ? ` ${n}` : ""}${extension}`;
+      if (!entryExists(candidate)) return candidate;
     }
   };
 
@@ -831,8 +906,11 @@ export function createMemoryBackend(
             return;
           }
           virtualFiles.clear();
+          virtualDirectories.clear();
           for (const file of files) {
-            virtualFiles.set(file.webkitRelativePath || file.name, file);
+            const path = file.webkitRelativePath || file.name;
+            virtualFiles.set(path, file);
+            ensureDirectories(parentOf(path));
           }
           workspaceRoot =
             (first.webkitRelativePath || first.name).split("/")[0] ??
@@ -846,6 +924,7 @@ export function createMemoryBackend(
     async listDirectory(path: string): Promise<DirectoryListing> {
       const known =
         path === workspaceRoot ||
+        virtualDirectories.has(path) ||
         [...virtualFiles.keys()].some((known) =>
           known.startsWith(`${path}/`),
         );
@@ -853,6 +932,131 @@ export function createMemoryBackend(
         throw new Error(`${path} is not available in the web preview`);
       }
       return listDirectory(path);
+    },
+    async createEntry(
+      parent: string,
+      name: string,
+      isDirectory: boolean,
+    ): Promise<string> {
+      const segments = validateName(name, true);
+      const path = `${parent}/${segments.join("/")}`;
+      if (entryExists(path)) throw new Error(`${path} already exists`);
+      ensureDirectories(parentOf(path));
+      if (isDirectory) {
+        virtualDirectories.add(path);
+      } else if (typeof File !== "undefined") {
+        virtualFiles.set(path, new File([], nameOf(path)));
+      } else {
+        virtualFiles.set(path, { name: nameOf(path) } as File);
+      }
+      return path;
+    },
+    async renameEntry(path: string, newName: string): Promise<string> {
+      const [segment] = validateName(newName, false);
+      const target = `${parentOf(path)}/${segment}`;
+      if (target === path) return path;
+      if (entryExists(target)) throw new Error(`${target} already exists`);
+      if (!entryExists(path) && !isDirectoryPath(path)) {
+        throw new Error(`${path} does not exist`);
+      }
+      rewritePaths(path, target);
+      return target;
+    },
+    async transferEntry(
+      path: string,
+      destinationDirectory: string,
+      copy: boolean,
+    ): Promise<string> {
+      if (isUnder(destinationDirectory, path) && isDirectoryPath(path)) {
+        throw new Error("a folder cannot be moved into itself");
+      }
+      let target = `${destinationDirectory}/${nameOf(path)}`;
+      if (target === path && !copy) return path;
+      if (entryExists(target)) {
+        if (!copy) throw new Error(`${target} already exists`);
+        target = uniqueCopyPath(target);
+      }
+      ensureDirectories(destinationDirectory);
+      if (!copy) {
+        rewritePaths(path, target);
+        return target;
+      }
+      for (const [known, file] of [...virtualFiles]) {
+        if (isUnder(known, path)) {
+          virtualFiles.set(target + known.slice(path.length), file);
+        }
+      }
+      for (const known of [...virtualDirectories]) {
+        if (isUnder(known, path)) {
+          virtualDirectories.add(target + known.slice(path.length));
+        }
+      }
+      if (isDirectoryPath(path)) virtualDirectories.add(target);
+      if (!virtualFiles.has(target) && !isDirectoryPath(path)) {
+        /* Source exists only as an open document (seeded). */
+        const doc = docs.find((entry) => entry.path === path);
+        if (doc && typeof File !== "undefined") {
+          virtualFiles.set(
+            target,
+            new File([doc.lines.join("\n")], nameOf(target)),
+          );
+        }
+      }
+      return target;
+    },
+    async deleteEntries(paths: string[]): Promise<void> {
+      for (const path of paths) {
+        for (const known of [...virtualFiles.keys()]) {
+          if (isUnder(known, path)) virtualFiles.delete(known);
+        }
+        for (const known of [...virtualDirectories]) {
+          if (isUnder(known, path)) virtualDirectories.delete(known);
+        }
+        for (let index = docs.length - 1; index >= 0; index -= 1) {
+          const doc = docs[index];
+          if (doc?.path && isUnder(doc.path, path)) docs.splice(index, 1);
+        }
+        if (workspaceRoot && isUnder(workspaceRoot, path)) {
+          workspaceRoot = null;
+        }
+      }
+    },
+    async revealEntry(): Promise<void> {
+      throw new Error("revealing in the file manager needs the desktop app");
+    },
+    async reorderDocuments(ids: number[]): Promise<DocumentSummary[]> {
+      const byIdMap = new Map(docs.map((doc) => [doc.id, doc]));
+      const ordered = ids
+        .map((id) => byIdMap.get(id))
+        .filter((doc): doc is MemoryDocument => doc !== undefined);
+      for (const doc of docs) {
+        if (!ordered.includes(doc)) ordered.push(doc);
+      }
+      docs.splice(0, docs.length, ...ordered);
+      return this.listDocuments();
+    },
+    async importFiles(
+      directory: string | null,
+      files: { path: string; file: File }[],
+    ): Promise<Stats[]> {
+      const opened: Stats[] = [];
+      for (const { path, file } of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (directory) {
+          const target = uniqueCopyPath(`${directory}/${path}`);
+          ensureDirectories(parentOf(target));
+          virtualFiles.set(target, file);
+        } else {
+          let target = `preview/${path}`;
+          for (let n = 2; entryExists(target); n += 1) {
+            target = `preview/${n}/${path}`;
+          }
+          ensureDirectories(parentOf(target));
+          virtualFiles.set(target, file);
+          opened.push(stats(addBytesDocument(nameOf(target), target, bytes)));
+        }
+      }
+      return opened;
     },
     async loadSettings(): Promise<SettingsFiles> {
       return {

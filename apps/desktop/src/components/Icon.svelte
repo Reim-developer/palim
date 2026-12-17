@@ -21,7 +21,16 @@
     | "folder"
     | "plus"
     | "open"
-    | "refresh";
+    | "refresh"
+    | "new-file"
+    | "new-folder"
+    | "collapse"
+    | "cut"
+    | "copy"
+    | "paste"
+    | "trash"
+    | "reveal"
+    | "rename";
 
   let { name, class: className = "" }: { name: IconName; class?: string } =
     $props();
@@ -71,6 +80,27 @@
       <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.5" />
       <circle cx="5.2" cy="6" r="1.1" />
       <path d="m2.5 12.5 3.5-3.5 2.5 2.5 2-2 3 3" />
+    {:else if name === "new-file"}
+      <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3M8 7v5M5.5 9.5h5" />
+    {:else if name === "new-folder"}
+      <path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z M8 7.5v4M6 9.5h4" />
+    {:else if name === "collapse"}
+      <path d="m3 6 5-3.5L13 6M3 11l5-3.5 5 3.5" />
+    {:else if name === "cut"}
+      <circle cx="4" cy="4" r="2" /><circle cx="4" cy="12" r="2" />
+      <path d="m5.7 5.3 7.8 7.2M5.7 10.7l7.8-7.2" />
+    {:else if name === "copy"}
+      <rect x="5" y="5" width="8.5" height="9" rx="1" />
+      <path d="M11 5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1V11a1 1 0 0 0 1 1H5" />
+    {:else if name === "paste"}
+      <rect x="3.5" y="3" width="9" height="11" rx="1" />
+      <path d="M6 3a2 2 0 0 1 4 0M6 8h4M6 11h4" />
+    {:else if name === "trash"}
+      <path d="M2.5 4h11M6.5 4V2.5h3V4M4 4l.7 9.5h6.6L12 4M6.5 6.5v5M9.5 6.5v5" />
+    {:else if name === "reveal"}
+      <path d="M1.5 13.5v-9a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1v1.5M3.5 13.5 5 8h9.5l-1.5 5.5Z M8 11V9M6.5 10 8 8.5 9.5 10" />
+    {:else if name === "rename"}
+      <path d="m10.5 2.5 3 3L6 13H3v-3Z M9 4l3 3" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}

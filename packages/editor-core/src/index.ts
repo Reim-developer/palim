@@ -41,7 +41,7 @@ export type {
 } from "./types";
 export { createMemoryBackend } from "./memory";
 export type { MemoryBackend, MemoryDocument } from "./memory";
-export { createTauriBackend, hasTauri } from "./tauri";
+export { createTauriBackend, hasTauri, onNativeFileDrop } from "./tauri";
 export type { TauriBackend } from "./tauri";
 export type { DetectedEncoding, Detection } from "./encoding";
 export {

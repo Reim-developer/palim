@@ -5,11 +5,10 @@
  */
 
 /* Tauri backend: every call crosses to the Rust core, which owns
- * every open document. Uses the injected global bridge directly,
- * so this package needs no @tauri-apps/api dependency. Command
- * names and argument shapes match the Rust side exactly. The tab
- * summaries are cached here and updated from every result, so the
- * UI reads one list whichever backend is live. */
+ * every open document, through the official @tauri-apps/api.
+ * Command names and argument shapes match the Rust side exactly.
+ * The tab summaries are cached here and updated from every
+ * result, so the UI reads one list whichever backend is live. */
 
 import type {
   Backend,
@@ -31,13 +30,9 @@ import type {
   Stats,
   TailPollResult,
 } from "./types";
+import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { inspectImageBase64 } from "./image-info";
-
-interface TauriBridge {
-  core: {
-    invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
-  };
-}
 
 /** Directory listing as the Rust commands return it. */
 interface DirectoryListingDto {
@@ -66,15 +61,31 @@ function normalizeListing(dto: DirectoryListingDto): DirectoryListing {
   };
 }
 
-function bridge(): TauriBridge | undefined {
-  if (typeof window === "undefined") return undefined;
-  const candidate = (window as unknown as { __TAURI__?: TauriBridge })
-    .__TAURI__;
-  return candidate && candidate.core ? candidate : undefined;
+export function hasTauri(): boolean {
+  return typeof window !== "undefined" && isTauri();
 }
 
-export function hasTauri(): boolean {
-  return bridge() !== undefined;
+/** Native file drag-and-drop from the OS, with real paths.
+ * HTML5 drop events cannot see paths on the desktop; Tauri's
+ * webview event is the supported route. Returns an unlisten
+ * function. Positions are physical pixels. */
+export function onNativeFileDrop(
+  handler: (event: {
+    type: "enter" | "over" | "drop" | "leave";
+    paths: string[];
+    x: number;
+    y: number;
+  }) => void,
+): Promise<() => void> {
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    handler({
+      type: payload.type,
+      paths: payload.type === "enter" || payload.type === "drop" ? payload.paths : [],
+      x: payload.type === "leave" ? 0 : payload.position.x,
+      y: payload.type === "leave" ? 0 : payload.position.y,
+    });
+  });
 }
 
 export interface TauriBackend extends Backend {
@@ -85,15 +96,7 @@ export function createTauriBackend(): TauriBackend {
   const invoke = <T>(
     command: string,
     args?: Record<string, unknown>,
-  ): Promise<T> => {
-    const tauri = bridge();
-    if (tauri === undefined) {
-      return Promise.reject(
-        new Error(`Tauri bridge unavailable for command "${command}"`),
-      );
-    }
-    return tauri.core.invoke<T>(command, args);
-  };
+  ): Promise<T> => tauriInvoke<T>(command, args);
 
   const docs: DocumentSummary[] = [];
   const upsert = (stats: Stats): Stats => {
@@ -229,6 +232,42 @@ export function createTauriBackend(): TauriBackend {
       return normalizeListing(
         await invoke<DirectoryListingDto>("list_directory", { path }),
       );
+    },
+    createEntry: (parent: string, name: string, isDirectory: boolean) =>
+      invoke<string>("create_entry", { parent, name, isDirectory }),
+    async renameEntry(path: string, newName: string): Promise<string> {
+      const target = await invoke<string>("rename_entry", { path, newName });
+      await backend.listDocuments();
+      return target;
+    },
+    async transferEntry(
+      path: string,
+      destinationDirectory: string,
+      copy: boolean,
+    ): Promise<string> {
+      const target = await invoke<string>("transfer_entry", {
+        path,
+        destinationDirectory,
+        copy,
+      });
+      await backend.listDocuments();
+      return target;
+    },
+    async deleteEntries(paths: string[]): Promise<void> {
+      await invoke<void>("delete_entries", { paths });
+      await backend.listDocuments();
+    },
+    revealEntry: (path: string) => invoke<void>("reveal_entry", { path }),
+    async reorderDocuments(ids: number[]): Promise<DocumentSummary[]> {
+      const listed = await invoke<DocumentSummary[]>("reorder_documents", {
+        ids,
+      });
+      docs.splice(0, docs.length, ...listed);
+      return docs;
+    },
+    async importFiles(): Promise<Stats[]> {
+      /* Desktop drops carry paths, handled by the editor. */
+      return [];
     },
     loadSettings: (workspaceHint?: string) =>
       invoke<SettingsFiles>("load_settings", {

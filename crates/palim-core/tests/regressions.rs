@@ -12,3 +12,5 @@ mod torn_tail_future_recovery;
 
 #[path = "regressions/004_JournalBaseConflict.rs"]
 mod journal_base_conflict;
+#[path = "regressions/005_RenameKeepsJournal.rs"]
+mod rename_keeps_journal;

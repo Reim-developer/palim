@@ -632,6 +632,306 @@ export class EditorStore {
       : this.openPath(entry.path);
   }
 
+
+  /* ------------------------------------------------------------ */
+  /* Files panel operations                                        */
+  /* ------------------------------------------------------------ */
+
+  /** Tree selection (paths), VS Code style multi-select. */
+  selectedPaths = $state<string[]>([]);
+  /** Cut/copy clipboard for tree entries. */
+  fileClipboard = $state<{ paths: string[]; cut: boolean } | null>(null);
+  /** Delete awaiting confirmation because open documents under
+   * it have unsaved edits. */
+  pendingDelete = $state<{ paths: string[]; dirtyNames: string[] } | null>(
+    null,
+  );
+
+  collapseAll(): void {
+    this.expandedDirectories = this.workspacePath
+      ? [this.workspacePath]
+      : [];
+  }
+
+  #syncDocs(): void {
+    this.docs = this.#docsFromBackend();
+  }
+
+  /** Rewrites tree state after a rename/move: workspace root,
+   * expanded folders, cached listings, selection, clipboard. */
+  #rewriteTreePaths(from: string, to: string): void {
+    const rewrite = (path: string): string =>
+      path === from || path.startsWith(`${from}/`) || path.startsWith(`${from}\\`)
+        ? to + path.slice(from.length)
+        : path;
+    if (this.workspacePath) {
+      this.workspacePath = rewrite(this.workspacePath);
+      this.workspaceName =
+        this.workspacePath.split(/[\\/]/).filter(Boolean).pop() ??
+        this.workspacePath;
+    }
+    this.expandedDirectories = this.expandedDirectories.map(rewrite);
+    const entries: Record<string, DirectoryEntry[]> = {};
+    for (const [path, listing] of Object.entries(this.directoryEntries)) {
+      entries[rewrite(path)] = listing.map((entry) => ({
+        ...entry,
+        path: rewrite(entry.path),
+      }));
+    }
+    this.directoryEntries = entries;
+    this.truncatedDirectories = this.truncatedDirectories.map(rewrite);
+    this.selectedPaths = this.selectedPaths.map(rewrite);
+    if (this.fileClipboard) {
+      this.fileClipboard = {
+        ...this.fileClipboard,
+        paths: this.fileClipboard.paths.map(rewrite),
+      };
+    }
+  }
+
+  async #refreshExpanded(): Promise<void> {
+    /* The root listing refreshes even while collapsed, so
+     * expanding it never shows a stale tree. */
+    const paths = new Set(this.expandedDirectories);
+    if (this.workspacePath) paths.add(this.workspacePath);
+    for (const path of paths) {
+      await this.#refreshListing(path).catch(() => undefined);
+    }
+  }
+
+  async #afterPathChange(from: string, to: string): Promise<void> {
+    this.#rewriteTreePaths(from, to);
+    this.#syncDocs();
+    if (
+      this.stats?.path &&
+      (this.stats.path === from ||
+        this.stats.path.startsWith(`${from}/`) ||
+        this.stats.path.startsWith(`${from}\\`))
+    ) {
+      await this.#applyStats(await this.#backend.activate(this.stats.id));
+    }
+    await this.#refreshExpanded();
+  }
+
+  createEntry(
+    parent: string,
+    name: string,
+    isDirectory: boolean,
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      const path = await this.#backend.createEntry(parent, name, isDirectory);
+      if (!this.expandedDirectories.includes(parent)) {
+        this.expandedDirectories = [...this.expandedDirectories, parent];
+      }
+      await this.#refreshExpanded();
+      this.selectedPaths = [path];
+      if (!isDirectory) {
+        await this.#switchTo(await this.#backend.open(path));
+      }
+    });
+  }
+
+  renameEntry(path: string, newName: string): Promise<void> {
+    return this.#enqueue(async () => {
+      const target = await this.#backend.renameEntry(path, newName);
+      await this.#afterPathChange(path, target);
+      this.selectedPaths = [target];
+    });
+  }
+
+  transferEntries(
+    paths: string[],
+    destinationDirectory: string,
+    copy: boolean,
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const path of paths) {
+        const target = await this.#backend.transferEntry(
+          path,
+          destinationDirectory,
+          copy,
+        );
+        if (!copy) await this.#afterPathChange(path, target);
+      }
+      if (!copy) this.fileClipboard = null;
+      await this.#refreshExpanded();
+    });
+  }
+
+  setFileClipboard(paths: string[], cut: boolean): void {
+    this.fileClipboard = paths.length > 0 ? { paths: [...paths], cut } : null;
+  }
+
+  pasteInto(destinationDirectory: string): Promise<void> {
+    const clipboard = this.fileClipboard;
+    if (!clipboard) return Promise.resolve();
+    return this.transferEntries(
+      clipboard.paths,
+      destinationDirectory,
+      !clipboard.cut,
+    );
+  }
+
+  /** Delete asks first when unsaved edits live under the target;
+   * the desktop moves entries to the system trash. */
+  requestDelete(paths: string[]): Promise<void> {
+    const dirtyNames = this.docs
+      .filter(
+        (doc) =>
+          doc.dirty &&
+          doc.path &&
+          paths.some(
+            (path) => doc.path === path || doc.path?.startsWith(`${path}/`),
+          ),
+      )
+      .map((doc) => doc.name);
+    if (dirtyNames.length > 0) {
+      this.pendingDelete = { paths, dirtyNames };
+      return Promise.resolve();
+    }
+    return this.#deleteNow(paths);
+  }
+
+  confirmDelete(): Promise<void> {
+    const pending = this.pendingDelete;
+    this.pendingDelete = null;
+    return pending ? this.#deleteNow(pending.paths) : Promise.resolve();
+  }
+
+  cancelDelete(): void {
+    this.pendingDelete = null;
+  }
+
+  #deleteNow(paths: string[]): Promise<void> {
+    return this.#enqueue(async () => {
+      const activeId = this.stats?.id;
+      const activeIndex = this.docs.findIndex((doc) => doc.id === activeId);
+      await this.#backend.deleteEntries(paths);
+      this.#syncDocs();
+      this.selectedPaths = this.selectedPaths.filter(
+        (path) => !paths.some((target) => path.startsWith(target)),
+      );
+      if (
+        this.workspacePath &&
+        paths.some(
+          (path) =>
+            this.workspacePath === path ||
+            this.workspacePath?.startsWith(`${path}/`),
+        )
+      ) {
+        this.workspacePath = null;
+        this.workspaceName = "";
+        this.directoryEntries = {};
+        this.expandedDirectories = [];
+      }
+      if (activeId !== undefined && !this.docs.some((doc) => doc.id === activeId)) {
+        const neighbor =
+          this.docs[
+            Math.min(Math.max(activeIndex, 0), this.docs.length - 1)
+          ];
+        if (neighbor) {
+          this.stats = null;
+          await this.#switchTo(await this.#backend.activate(neighbor.id));
+        } else {
+          this.#clearDocument();
+        }
+      }
+      await this.#refreshExpanded();
+    });
+  }
+
+  revealEntry(path: string): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#backend.revealEntry(path);
+    });
+  }
+
+  copyPath(path: string, relative: boolean): Promise<void> {
+    const text =
+      relative && this.workspacePath && path.startsWith(this.workspacePath)
+        ? path.slice(this.workspacePath.length).replace(/^[\\/]/, "")
+        : path;
+    return navigator.clipboard
+      .writeText(text)
+      .then(() => this.notify(relative ? "Relative path copied" : "Path copied"))
+      .catch((error: unknown) => {
+        this.#setMessage(String(error), true);
+      });
+  }
+
+  reorderTabs(ids: number[]): Promise<void> {
+    return this.#enqueue(async () => {
+      this.docs = (await this.#backend.reorderDocuments(ids)).map((doc) => ({
+        ...doc,
+      }));
+    });
+  }
+
+  closeOthers(id: number): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const doc of [...this.docs]) {
+        if (doc.id !== id && !doc.dirty) await this.#closeNow(doc.id, false);
+      }
+      const dirty = this.docs.filter((doc) => doc.id !== id && doc.dirty);
+      if (dirty.length > 0) {
+        this.notify(
+          `${dirty.length} unsaved tab${dirty.length === 1 ? "" : "s"} kept open`,
+        );
+      }
+    });
+  }
+
+  closeSaved(): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const doc of [...this.docs]) {
+        if (!doc.dirty) await this.#closeNow(doc.id, false);
+      }
+    });
+  }
+
+  /** OS-dropped paths on the desktop: folders become the
+   * workspace, files open. */
+  openDroppedPaths(paths: string[]): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const path of paths) {
+        const listing = await this.#backend
+          .listDirectory(path)
+          .catch(() => null);
+        if (listing) {
+          this.#adoptWorkspace(listing);
+          this.panel = "files";
+          this.leftOpen = true;
+          for (const listener of this.#workspaceListeners) {
+            listener(listing.path);
+          }
+        } else {
+          await this.#switchTo(await this.#backend.open(path));
+        }
+      }
+      await this.#refresh();
+    });
+  }
+
+  /** OS-dropped paths onto a tree folder: copied in, VS Code
+   * style, never moved out of their origin. */
+  copyDroppedPaths(paths: string[], destinationDirectory: string): Promise<void> {
+    return this.transferEntries(paths, destinationDirectory, true);
+  }
+
+  /** Browser-dropped files in the preview. */
+  importDroppedFiles(
+    directory: string | null,
+    files: { path: string; file: File }[],
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      const opened = await this.#backend.importFiles(directory, files);
+      this.#syncDocs();
+      const last = opened[opened.length - 1];
+      if (last) await this.#switchTo(last);
+      await this.#refreshExpanded();
+    });
+  }
+
   activateTab(id: number): Promise<void> {
     return this.#enqueue(async () => {
       if (this.stats && this.stats.id === id) return;

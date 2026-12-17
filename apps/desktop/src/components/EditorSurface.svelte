@@ -5,6 +5,8 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import { isSettingsPath } from "@palim/settings";
+  import ContextMenu from "@/components/ContextMenu.svelte";
+  import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
   import ImageViewer from "@/components/ImageViewer.svelte";
   import {
@@ -64,6 +66,85 @@
         if (token === highlightToken) syntaxSpans = lines.map(() => []);
       });
   });
+
+
+  /* Tab drag reorder and tab context menu. */
+  let tabMenu = $state<{ x: number; y: number; items: ContextMenuItem[] } | null>(
+    null,
+  );
+  let tabDrop = $state<{ id: number; after: boolean } | null>(null);
+
+  function onTabContextMenu(
+    event: MouseEvent,
+    doc: { id: number; path: string | null },
+  ): void {
+    event.preventDefault();
+    const items: ContextMenuItem[] = [
+      {
+        label: "Close",
+        icon: "close",
+        hint: keyBindings.hintFor("closeTab"),
+        action: () => void editor.closeDocument(doc.id),
+      },
+      {
+        label: "Close Others",
+        icon: "close",
+        disabled: editor.docs.length < 2,
+        action: () => void editor.closeOthers(doc.id),
+      },
+      {
+        label: "Close Saved",
+        icon: "close",
+        action: () => void editor.closeSaved(),
+      },
+    ];
+    if (doc.path) {
+      items.push(
+        { label: "", separator: true },
+        {
+          label: "Copy Path",
+          icon: "copy",
+          action: () => void editor.copyPath(doc.path ?? "", false),
+        },
+        {
+          label: "Copy Relative Path",
+          icon: "copy",
+          action: () => void editor.copyPath(doc.path ?? "", true),
+        },
+        {
+          label: "Reveal in File Manager",
+          icon: "reveal",
+          action: () => void editor.revealEntry(doc.path ?? ""),
+        },
+      );
+    }
+    tabMenu = { x: event.clientX, y: event.clientY, items };
+  }
+
+  function onTabDragStart(event: DragEvent, id: number): void {
+    event.dataTransfer?.setData("application/x-palim-tab", String(id));
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  }
+
+  function onTabDragOver(event: DragEvent, id: number): void {
+    if (!event.dataTransfer?.types.includes("application/x-palim-tab")) return;
+    event.preventDefault();
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    tabDrop = { id, after: event.clientX > rect.left + rect.width / 2 };
+  }
+
+  function onTabDrop(event: DragEvent, id: number): void {
+    event.preventDefault();
+    event.stopPropagation();
+    const dragged = Number(event.dataTransfer?.getData("application/x-palim-tab"));
+    const after = tabDrop?.after ?? false;
+    tabDrop = null;
+    if (!dragged || dragged === id) return;
+    const ids = editor.docs.map((doc) => doc.id).filter((known) => known !== dragged);
+    const at = ids.indexOf(id) + (after ? 1 : 0);
+    ids.splice(at, 0, dragged);
+    void editor.reorderTabs(ids);
+  }
 
   const breadcrumbs = $derived.by((): string[] => {
     const path = editor.stats?.path;
@@ -374,12 +455,20 @@
           <div
             class="tab"
             class:active
+            class:drop-before={tabDrop?.id === doc.id && !tabDrop.after}
+            class:drop-after={tabDrop?.id === doc.id && tabDrop.after}
+            draggable="true"
             role="tab"
             aria-selected={active}
             title={doc.path ?? doc.name}
             tabindex="-1"
             onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
             onkeydown={() => {}}
+            oncontextmenu={(event) => onTabContextMenu(event, doc)}
+            ondragstart={(event) => onTabDragStart(event, doc.id)}
+            ondragover={(event) => onTabDragOver(event, doc.id)}
+            ondragleave={() => (tabDrop = null)}
+            ondrop={(event) => onTabDrop(event, doc.id)}
           >
             <Icon name={doc.kind === "image" ? "image" : "file"} class="tab-icon" />
             <span>{doc.name}</span>
@@ -813,3 +902,12 @@
       </div>
     {/if}
 </section>
+
+{#if tabMenu}
+  <ContextMenu
+    x={tabMenu.x}
+    y={tabMenu.y}
+    items={tabMenu.items}
+    onclose={() => (tabMenu = null)}
+  />
+{/if}

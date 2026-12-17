@@ -329,3 +329,83 @@ describe("memory backend images", () => {
     expect(listed[0]?.kind).toBe("image");
   });
 });
+
+describe("memory backend file operations", () => {
+  it("creates nested files and empty folders in the virtual tree", async () => {
+    const backend = createMemoryBackend(seed("hello"));
+    const file = await backend.createEntry("palim", "src/main.ts", false);
+    expect(file).toBe("palim/src/main.ts");
+    const folder = await backend.createEntry("palim", "empty", true);
+    expect(folder).toBe("palim/empty");
+    const listing = await backend.listDirectory("palim");
+    expect(listing.entries.map((entry) => entry.name)).toContain("empty");
+    expect(listing.entries.map((entry) => entry.name)).toContain("src");
+    await expect(
+      backend.createEntry("palim", "src/main.ts", false),
+    ).rejects.toThrow("already exists");
+    await expect(
+      backend.createEntry("palim", "../escape.txt", false),
+    ).rejects.toThrow("not a valid file name");
+  });
+
+  it("renames and moves open dirty documents with their path", async () => {
+    const backend = createMemoryBackend(seed("hello"));
+    const stats = await backend.open("palim/note.md");
+    await backend.insert(stats.id, 0, 5, " world");
+    const renamed = await backend.renameEntry("palim/note.md", "renamed.md");
+    expect(renamed).toBe("palim/renamed.md");
+    const after = await backend.activate(stats.id);
+    expect(after.path).toBe("palim/renamed.md");
+    expect(after.dirty).toBe(true);
+    await backend.createEntry("palim", "docs", true);
+    const moved = await backend.transferEntry(renamed, "palim/docs", false);
+    expect(moved).toBe("palim/docs/renamed.md");
+    expect((await backend.activate(stats.id)).path).toBe(moved);
+    await expect(
+      backend.renameEntry(moved, "a/b.md"),
+    ).rejects.toThrow("not a valid file name");
+  });
+
+  it("copies with a uniquified name and refuses move conflicts", async () => {
+    const backend = createMemoryBackend(seed("hello"));
+    const copy = await backend.transferEntry("palim/note.md", "palim", true);
+    expect(copy).toBe("palim/note copy.md");
+    const copy2 = await backend.transferEntry("palim/note.md", "palim", true);
+    expect(copy2).toBe("palim/note copy 2.md");
+    await expect(
+      backend.transferEntry(copy, "palim", false),
+    ).resolves.toBe(copy);
+    await backend.createEntry("palim", "other", true);
+    await backend.createEntry("palim/other", "note.md", false);
+    await expect(
+      backend.transferEntry("palim/note.md", "palim/other", false),
+    ).rejects.toThrow("already exists");
+  });
+
+  it("deletes entries and closes documents under them", async () => {
+    const backend = createMemoryBackend(seed("hello"));
+    await backend.open("palim/note.md");
+    await backend.deleteEntries(["palim/note.md"]);
+    expect(await backend.listDocuments()).toEqual([]);
+    await expect(backend.revealEntry("palim")).rejects.toThrow(
+      "desktop app",
+    );
+  });
+
+  it("reorders documents and imports dropped files", async () => {
+    const backend = createMemoryBackend(seed("hello"));
+    const first = await backend.open("palim/note.md");
+    const second = await backend.newDocument();
+    const listed = await backend.reorderDocuments([second.id, first.id]);
+    expect(listed.map((doc) => doc.id)).toEqual([second.id, first.id]);
+    const opened = await backend.importFiles(null, [
+      { path: "dropped.txt", file: new File(["hi"], "dropped.txt") },
+    ]);
+    expect(opened[0]?.name).toBe("dropped.txt");
+    await backend.importFiles("palim", [
+      { path: "inner.txt", file: new File(["x"], "inner.txt") },
+    ]);
+    const listing = await backend.listDirectory("palim");
+    expect(listing.entries.map((entry) => entry.name)).toContain("inner.txt");
+  });
+});

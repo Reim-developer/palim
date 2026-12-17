@@ -172,3 +172,42 @@
     </div>
   </div>
 {/if}
+
+{#if editor.pendingDelete}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="palette dialog-backdrop"
+    onmousedown={(event) => {
+      if (event.target === event.currentTarget) editor.cancelDelete();
+    }}
+  >
+    <div class="dialog-card" role="alertdialog" aria-label="Delete">
+      <p class="dialog-text">
+        Delete {editor.pendingDelete.paths.length === 1
+          ? "this item"
+          : `${editor.pendingDelete.paths.length} items`}?
+      </p>
+      <p class="dialog-note">
+        Unsaved edits in {editor.pendingDelete.dirtyNames.join(", ")}
+        will be lost. On the desktop the item moves to the system
+        trash.
+      </p>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="text-btn dialog-primary"
+          onclick={() => void editor.confirmDelete().then(focusEditor)}
+        >
+          Delete
+        </button>
+        <button
+          type="button"
+          class="text-btn dialog-quiet"
+          onclick={() => editor.cancelDelete()}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}

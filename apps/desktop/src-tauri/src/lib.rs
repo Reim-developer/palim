@@ -18,6 +18,7 @@ use palim_core::{Document, LineEnding, SettingsFile, SettingsScope, TailPoll, Te
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 /// A raster image opened read-only. The file is never decoded
 /// as text and never journaled; its bytes are read on demand
@@ -492,35 +493,12 @@ fn get_image_data(state: State<'_, EditorState>, id: u64) -> Result<ImageDataDto
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(ImageDataDto {
         mime: mime.to_owned(),
-        data_url: format!("data:{mime};base64,{}", base64_encode(&bytes)),
+        data_url: format!(
+            "data:{mime};base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+        ),
         bytes: bytes.len(),
     })
-}
-
-/// Standard base64 with padding, for image data URLs. Written
-/// here rather than pulled in as a dependency for one caller.
-fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let first = u32::from(chunk[0]);
-        let second = u32::from(*chunk.get(1).unwrap_or(&0));
-        let third = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (first << 16) | (second << 8) | third;
-        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(triple >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[triple as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[tauri::command]
@@ -1060,6 +1038,313 @@ async fn pick_open_directory(app: AppHandle) -> Result<Option<String>, String> {
         .map(|path| path.display().to_string()))
 }
 
+/* ---- Files panel operations ----
+ * Create, rename, move, copy, trash, reveal, and tab reorder.
+ * Recursive copy/move goes through fs_extra, filesystem errors
+ * through fs_err, deletion through the trash crate (never a
+ * permanent delete), and reveal through tauri-plugin-opener.
+ * Open documents under a moved path follow it, journal included,
+ * so unsaved edits stay recoverable under the new name. */
+
+fn validate_entry_name(name: &str, allow_segments: bool) -> Result<Vec<String>, String> {
+    let segments: Vec<String> = name
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| segment == "." || segment == "..")
+        || (!allow_segments && segments.len() != 1)
+    {
+        return Err(format!("\"{name}\" is not a valid file name"));
+    }
+    Ok(segments)
+}
+
+fn journal_beside(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".palim-journal");
+    path.with_file_name(name)
+}
+
+fn unique_copy_target(target: &Path) -> PathBuf {
+    if !target.exists() {
+        return target.to_path_buf();
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name.as_ref(), ""),
+    };
+    for n in 1.. {
+        let suffix = if n == 1 {
+            " copy".to_owned()
+        } else {
+            format!(" copy {n}")
+        };
+        let candidate = parent.join(format!("{stem}{suffix}{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn remove_journals_under(root: &Path) {
+    let Ok(entries) = fs_err::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            remove_journals_under(&path);
+        } else if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".palim-journal"))
+        {
+            let _ = fs_err::remove_file(&path);
+        }
+    }
+}
+
+fn copy_entry(source: &Path, target: &Path) -> Result<(), String> {
+    if source.is_dir() {
+        fs_err::create_dir_all(target).map_err(|error| error.to_string())?;
+        let options = fs_extra::dir::CopyOptions::new().content_only(true);
+        fs_extra::dir::copy(source, target, &options).map_err(|error| error.to_string())?;
+        /* Journals are recovery state, not content: a copy
+         * starts clean. */
+        remove_journals_under(target);
+    } else {
+        fs_err::copy(source, target).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn move_entry(source: &Path, target: &Path) -> Result<(), String> {
+    if fs_err::rename(source, target).is_ok() {
+        return Ok(());
+    }
+    /* Cross-device or locked: copy, then remove. */
+    copy_entry(source, target)?;
+    fs_extra::remove_items(&[source]).map_err(|error| error.to_string())
+}
+
+/// Rebinds every open document under `source` to its path under
+/// `target`, closing the old LSP documents and opening the new.
+fn rebind_open_documents(
+    state: &State<'_, EditorState>,
+    source: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    let mut snapshots = Vec::new();
+    {
+        let mut documents = lock(state)?;
+        for open in documents.by_id.values_mut() {
+            let Some(old) = open.path().map(Path::to_path_buf) else {
+                continue;
+            };
+            let Ok(rest) = old.strip_prefix(source) else {
+                continue;
+            };
+            let new = target.join(rest);
+            state.lsp.closed(&old);
+            if let Some(image) = &mut open.image {
+                image.path.clone_from(&new);
+            } else {
+                open.document
+                    .rebind_path(&new)
+                    .map_err(|error| error.to_string())?;
+                if let Ok(text) = open.document.table().text() {
+                    snapshots.push(lsp::Snapshot { path: new, text });
+                }
+            }
+        }
+    }
+    for snapshot in &snapshots {
+        let _ = state.lsp.sync(snapshot);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn create_entry(parent: String, name: String, is_directory: bool) -> Result<String, String> {
+    let segments = validate_entry_name(&name, true)?;
+    let mut target = PathBuf::from(&parent);
+    for segment in &segments {
+        target.push(segment);
+    }
+    if target.exists() {
+        return Err(format!("{} already exists", target.display()));
+    }
+    if let Some(dir) = target.parent() {
+        fs_err::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    if is_directory {
+        fs_err::create_dir_all(&target).map_err(|error| error.to_string())?;
+    } else {
+        fs_err::File::create_new(&target).map_err(|error| error.to_string())?;
+    }
+    Ok(target.display().to_string())
+}
+
+fn transfer(
+    state: &State<'_, EditorState>,
+    source: &Path,
+    target: &Path,
+    copy: bool,
+) -> Result<String, String> {
+    if !source.exists() {
+        return Err(format!("{} does not exist", source.display()));
+    }
+    if source.is_dir() && target.starts_with(source) {
+        return Err("a folder cannot be moved into itself".to_owned());
+    }
+    if target == source && !copy {
+        return Ok(target.display().to_string());
+    }
+    let target = if target.exists() {
+        if !copy {
+            return Err(format!("{} already exists", target.display()));
+        }
+        unique_copy_target(target)
+    } else {
+        target.to_path_buf()
+    };
+    if copy {
+        copy_entry(source, &target)?;
+    } else {
+        let was_file = source.is_file();
+        move_entry(source, &target)?;
+        if was_file {
+            /* The journal beside the file moves with it; a stale
+             * journal at the target belongs to another document. */
+            let old_journal = journal_beside(source);
+            let new_journal = journal_beside(&target);
+            if old_journal.exists() {
+                let _ = fs_err::remove_file(&new_journal);
+                let _ = fs_err::rename(&old_journal, &new_journal);
+            }
+        }
+        rebind_open_documents(state, source, &target)?;
+    }
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn rename_entry(
+    state: State<'_, EditorState>,
+    path: String,
+    new_name: String,
+) -> Result<String, String> {
+    let segments = validate_entry_name(&new_name, false)?;
+    let source = PathBuf::from(&path);
+    let target = source
+        .parent()
+        .ok_or("path has no parent directory")?
+        .join(&segments[0]);
+    transfer(&state, &source, &target, false)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn transfer_entry(
+    state: State<'_, EditorState>,
+    path: String,
+    destination_directory: String,
+    copy: bool,
+) -> Result<String, String> {
+    let source = PathBuf::from(&path);
+    let name = source.file_name().ok_or("path has no file name")?;
+    let target = PathBuf::from(&destination_directory).join(name);
+    transfer(&state, &source, &target, copy)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn delete_entries(state: State<'_, EditorState>, paths: Vec<String>) -> Result<(), String> {
+    let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let mut closed_paths = Vec::new();
+    {
+        let mut documents = lock(&state)?;
+        let doomed: Vec<u64> = documents
+            .order
+            .iter()
+            .copied()
+            .filter(|id| {
+                documents
+                    .by_id
+                    .get(id)
+                    .and_then(|open| open.path())
+                    .is_some_and(|path| targets.iter().any(|target| path.starts_with(target)))
+            })
+            .collect();
+        for id in doomed {
+            if let Some(open) = documents.by_id.get_mut(&id) {
+                if let Some(path) = open.path().map(Path::to_path_buf) {
+                    closed_paths.push(path);
+                }
+                if open.image.is_none() {
+                    let _ = open.document.discard_journal();
+                }
+            }
+            documents.by_id.remove(&id);
+            documents.order.retain(|open_id| *open_id != id);
+        }
+    }
+    for path in &closed_paths {
+        state.lsp.closed(path);
+    }
+    let mut trash_paths: Vec<PathBuf> = targets
+        .iter()
+        .filter(|path| path.exists())
+        .cloned()
+        .collect();
+    for target in &targets {
+        let journal = journal_beside(target);
+        if journal.exists() {
+            trash_paths.push(journal);
+        }
+    }
+    if !trash_paths.is_empty() {
+        trash::delete_all(&trash_paths).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn reveal_entry(path: String, app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn reorder_documents(
+    state: State<'_, EditorState>,
+    ids: Vec<u64>,
+) -> Result<Vec<DocumentSummary>, String> {
+    let result = {
+        let mut documents = lock(&state)?;
+        documents.order.sort_by_key(|id| {
+            ids.iter()
+                .position(|known| known == id)
+                .unwrap_or(usize::MAX)
+        });
+        let summaries = summaries(&documents);
+        drop(documents);
+        summaries
+    };
+    Ok(result)
+}
+
 /// One settings document for the frontend.
 #[derive(Serialize)]
 pub struct SettingsFileDto {
@@ -1469,6 +1754,7 @@ pub fn run() {
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(EditorState::default())
         .invoke_handler(tauri::generate_handler![
             open_document,
@@ -1496,6 +1782,12 @@ pub fn run() {
             pick_save_file,
             pick_open_directory,
             list_directory,
+            create_entry,
+            rename_entry,
+            transfer_entry,
+            delete_entries,
+            reveal_entry,
+            reorder_documents,
             load_settings,
             write_settings,
             ensure_settings,
@@ -1592,11 +1884,6 @@ mod tests {
         );
         assert_eq!(image_mime_for_path(Path::new("logo.svg")), None);
         assert_eq!(image_mime_for_path(Path::new("notes.md")), None);
-        assert_eq!(base64_encode(&[0x89, 0x50, 0x4e, 0x47]), "iVBORw==");
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
 
         let mut documents = Documents::default();
         let id = documents.insert_image(ImageDocument {

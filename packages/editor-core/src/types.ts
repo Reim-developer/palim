@@ -294,6 +294,40 @@ export interface Backend {
   pickOpenDirectory(): Promise<DirectoryListing | null>;
   /** List one directory level for tree expansion. */
   listDirectory(path: string): Promise<DirectoryListing>;
+  /** Create a file or folder under a directory. The name may
+   * contain path segments, creating intermediate folders, as
+   * in VS Code. Returns the created path; refuses to overwrite. */
+  createEntry(
+    parent: string,
+    name: string,
+    isDirectory: boolean,
+  ): Promise<string>;
+  /** Rename one entry in place. Open documents under it follow. */
+  renameEntry(path: string, newName: string): Promise<string>;
+  /** Move or copy one entry into a directory. A copy whose
+   * name is taken is uniquified ("name copy"); a move onto an
+   * existing name is refused. Open documents follow a move. */
+  transferEntry(
+    path: string,
+    destinationDirectory: string,
+    copy: boolean,
+  ): Promise<string>;
+  /** Delete entries: the desktop moves them to the system
+   * trash, the preview removes them from its virtual tree.
+   * Open documents under them are closed. */
+  deleteEntries(paths: string[]): Promise<void>;
+  /** Reveal an entry in the system file manager. The preview
+   * has no file manager and reports that honestly. */
+  revealEntry(path: string): Promise<void>;
+  /** Reorder open documents (tab drag) to the given id order. */
+  reorderDocuments(ids: number[]): Promise<DocumentSummary[]>;
+  /** Import browser-dropped files. With a directory, they land
+   * in that tree folder; without one, they open as documents.
+   * Desktop drops arrive as paths instead and never call this. */
+  importFiles(
+    directory: string | null,
+    files: { path: string; file: File }[],
+  ): Promise<Stats[]>;
   /** Both settings documents. The hint is an open document path,
    * used to find the workspace root; nothing is created. */
   loadSettings(workspaceHint?: string): Promise<SettingsFiles>;

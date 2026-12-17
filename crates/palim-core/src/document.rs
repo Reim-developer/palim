@@ -553,6 +553,26 @@ impl Document {
         Ok(())
     }
 
+    /// Rebinds the document to `path` after the file itself was
+    /// renamed or moved by the file manager operation. The
+    /// journal file is expected to have moved with it (the
+    /// caller moves `<old>.palim-journal` alongside), so unsaved
+    /// edits stay recoverable under the new name; when no journal
+    /// arrived, a fresh one starts from the current base.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the new journal cannot be opened.
+    pub fn rebind_path(&mut self, path: &Path) -> Result<()> {
+        let base = fingerprint(&self.table, self.encoding);
+        let journal = Journal::open(&Self::journal_path_for(path), &base)?;
+        self.journal = Some(journal);
+        self.path = Some(path.to_path_buf());
+        self.exists_on_disk = path.exists();
+        self.note_disk_state();
+        Ok(())
+    }
+
     fn note_disk_state(&mut self) {
         if let Some(path) = &self.path {
             if let Ok(metadata) = fs::metadata(path) {
@@ -936,13 +956,19 @@ mod tests {
         let path = temp_document("tail");
         fs::write(&path, "one\ntwo\n").unwrap();
         let mut document = Document::open(&path).unwrap();
-        assert_eq!(document.poll_external_append().unwrap(), TailPoll::Unchanged);
+        assert_eq!(
+            document.poll_external_append().unwrap(),
+            TailPoll::Unchanged
+        );
         let mut append = OpenOptions::new().append(true).open(&path).unwrap();
         append.write_all(b"three\nfour").unwrap();
         drop(append);
         assert_eq!(
             document.poll_external_append().unwrap(),
-            TailPoll::Appended { bytes: 10, lines: 1 }
+            TailPoll::Appended {
+                bytes: 10,
+                lines: 1
+            }
         );
         assert_eq!(document.table().text().unwrap(), "one\ntwo\nthree\nfour");
         assert!(!document.is_dirty());
@@ -950,7 +976,10 @@ mod tests {
         let mut append = OpenOptions::new().append(true).open(&path).unwrap();
         append.write_all(&[0xc3]).unwrap();
         drop(append);
-        assert_eq!(document.poll_external_append().unwrap(), TailPoll::Unchanged);
+        assert_eq!(
+            document.poll_external_append().unwrap(),
+            TailPoll::Unchanged
+        );
         let mut append = OpenOptions::new().append(true).open(&path).unwrap();
         append.write_all(&[0xa9, b'\n']).unwrap();
         drop(append);
