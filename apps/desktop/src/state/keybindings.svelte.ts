@@ -45,8 +45,23 @@ export class KeyBindingsStore {
   }
 
   hintFor(command: CommandId): string {
-    const keys = this.keysFor(command);
-    return keys ? formatKeys(keys) : "";
+    const binding = this.bindingFor(command);
+    if (!binding?.keys) return "";
+    const keys = formatKeys(binding.keys);
+    /* Normal-scope keys type text in Insert mode; say so. */
+    return binding.scope === "normal" ? `${keys} (Normal)` : keys;
+  }
+
+  /** Labels of bindings this command conflicts with. */
+  conflictsWith(command: CommandId): string[] {
+    const labels = new Map(this.bindings.map((b) => [b.command, b.label]));
+    return findConflicts(this.bindings)
+      .filter((conflict) => conflict.commands.includes(command))
+      .flatMap((conflict) =>
+        conflict.commands
+          .filter((other) => other !== command)
+          .map((other) => labels.get(other) ?? other),
+      );
   }
 
   /** Which layer a binding came from: default, user, workspace. */

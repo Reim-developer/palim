@@ -109,10 +109,10 @@ function dispatch(command: CommandId): void {
       editor.togglePanel("settings");
       break;
     case "panelFiles":
-      editor.showPanel("files");
+      editor.togglePanel("files");
       break;
     case "panelLayers":
-      editor.showPanel("layers");
+      editor.togglePanel("layers");
       break;
     case "panelOutline":
       editor.toggleOutline();

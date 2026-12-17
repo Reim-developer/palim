@@ -144,7 +144,7 @@ export class EditorStore {
       try {
         await operation();
       } catch (error) {
-        this.message = String(error);
+        this.#setMessage(String(error), true);
       }
     };
     this.#queue = this.#queue.then(run, run);
@@ -268,8 +268,36 @@ export class EditorStore {
   /* Chrome state                                                  */
   /* ------------------------------------------------------------ */
 
-  notify(message: string): void {
+  #messageTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /* Transient status messages expire instead of reading as
+   * current state forever; errors stay until the next action. */
+  #setMessage(message: string, sticky = false): void {
     this.message = message;
+    if (this.#messageTimer) clearTimeout(this.#messageTimer);
+    this.#messageTimer = null;
+    if (message && !sticky) {
+      this.#messageTimer = setTimeout(() => {
+        this.#messageTimer = null;
+        this.#setMessage("");
+      }, 8000);
+    }
+  }
+
+  notify(message: string): void {
+    this.#setMessage(message);
+  }
+
+  /** Refreshes outline entries for the active document. */
+  refreshOutline(): Promise<void> {
+    return this.#enqueue(async () => {
+      if (this.stats) await this.#refreshOutline(this.stats);
+    });
+  }
+
+  /** Clears find results whose query no longer matches. */
+  clearFindResults(): void {
+    this.#invalidateFind();
   }
 
   setViewportLines(count: number): void {
@@ -344,7 +372,7 @@ export class EditorStore {
       this.cursor = { ...saved.cursor };
       this.topLine = saved.topLine;
     }
-    this.message = "";
+    this.#setMessage("");
     await this.#applyStats(raw, { outline: true });
   }
 
@@ -405,14 +433,28 @@ export class EditorStore {
       }
       this.expandedDirectories = [...this.expandedDirectories, path];
       if (!this.directoryEntries[path]) {
-        const listing = await this.#backend.listDirectory(path);
-        this.directoryEntries = {
-          ...this.directoryEntries,
-          [path]: listing.entries,
-        };
-        if (listing.truncated) {
-          this.truncatedDirectories = [...this.truncatedDirectories, path];
-        }
+        await this.#refreshListing(path);
+      }
+    });
+  }
+
+  async #refreshListing(path: string): Promise<void> {
+    const listing = await this.#backend.listDirectory(path);
+    this.directoryEntries = {
+      ...this.directoryEntries,
+      [path]: listing.entries,
+    };
+    this.truncatedDirectories = listing.truncated
+      ? [...new Set([...this.truncatedDirectories, path])]
+      : this.truncatedDirectories.filter((entry) => entry !== path);
+  }
+
+  /** Re-lists every expanded directory, so external changes
+   * appear without reopening the workspace. */
+  refreshTree(): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const path of this.expandedDirectories) {
+        await this.#refreshListing(path);
       }
     });
   }
@@ -506,7 +548,7 @@ export class EditorStore {
         return;
       }
       const stats = await this.#backend.save(this.stats.id);
-      this.message = "";
+      this.#setMessage("");
       await this.#applyStats(stats);
     });
   }
@@ -546,9 +588,9 @@ export class EditorStore {
 
   confirmSaveAs(name: string): Promise<void> {
     const prompt = this.saveAsPrompt;
-    this.saveAsPrompt = null;
     const trimmed = name.trim();
     if (!prompt || !trimmed) return Promise.resolve();
+    this.saveAsPrompt = null;
     return this.#enqueue(async () => {
       await this.#finishSaveAs(prompt.id, trimmed, prompt.closeAfter);
       await this.#download(prompt.id);
@@ -567,7 +609,7 @@ export class EditorStore {
     const stats = await this.#backend.saveAs(id, path);
     this.docs = this.#docsFromBackend();
     if (this.stats && this.stats.id === id) {
-      this.message = "";
+      this.#setMessage("");
       await this.#applyStats(stats, { outline: true });
     }
     /* A save-as into the workspace tree appears without
@@ -575,11 +617,7 @@ export class EditorStore {
     const separator = path.includes("\\") ? "\\" : "/";
     const parent = path.slice(0, path.lastIndexOf(separator));
     if (parent && this.directoryEntries[parent]) {
-      const listing = await this.#backend.listDirectory(parent);
-      this.directoryEntries = {
-        ...this.directoryEntries,
-        [parent]: listing.entries,
-      };
+      await this.#refreshListing(parent);
     }
     if (closeAfter) await this.#closeNow(id, false);
   }
@@ -615,6 +653,7 @@ export class EditorStore {
    * need not be the active tab. */
   replaceWholeText(text: string, id?: number): Promise<void> {
     return this.#enqueue(async () => {
+      this.#invalidateFind();
       const targetId = id ?? this.stats?.id;
       if (targetId === undefined) return;
       const current = await this.#backend.activate(targetId);
@@ -880,6 +919,7 @@ export class EditorStore {
 
   cutSelection(): Promise<void> {
     return this.#enqueue(async () => {
+      this.#invalidateFind();
       const text = await this.#selectedText();
       if (text && navigator.clipboard) {
         await navigator.clipboard.writeText(text);
@@ -948,7 +988,9 @@ export class EditorStore {
         this.matches = [];
         this.matchQuery = query;
         this.findResults = [];
-        this.findSummary = "Type and press Enter.";
+        this.findSummary = this.stats
+          ? "Type and press Enter."
+          : "No document open.";
         return;
       }
       const matches = await this.#backend.find(this.stats.id, query);
@@ -984,10 +1026,11 @@ export class EditorStore {
       if (!this.stats || !query) return;
       const result = await this.#backend.replaceAll(this.stats.id, query, replacement);
       await this.#applyStats(result.stats);
-      this.message =
+      this.#setMessage(
         result.replaced === 0
           ? "No matches to replace"
-          : `Replaced ${result.replaced} occurrence${result.replaced === 1 ? "" : "s"} (one undo step)`;
+          : `Replaced ${result.replaced} occurrence${result.replaced === 1 ? "" : "s"} (one undo step)`,
+      );
       /* Refresh matches behind this operation. */
       void this.runFind(query);
     });
@@ -998,6 +1041,7 @@ export class EditorStore {
     mode: "convert" | "reopen",
   ): Promise<void> {
     return this.#enqueue(async () => {
+      this.#invalidateFind();
       this.encodingMenu = null;
       if (mode === "reopen" && this.stats?.dirty) {
         const proceed = window.confirm(
