@@ -162,7 +162,7 @@ describe("findConflicts", () => {
       { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
       { command: "leader", label: "Leader", keys: "escape", scope: "normal" },
       { command: "panelFiles", label: "Files panel", keys: "space", scope: "normal" },
-      { command: "panelFind", label: "Find panel", keys: "space f", scope: "normal" },
+      { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
     ];
     expect(findConflicts(bindings)).toEqual([]);
   });

@@ -5,7 +5,6 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import Icon from "@/components/Icon.svelte";
-  import { focusFindQuery } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
@@ -26,14 +25,6 @@
     onclick={() => toggle("files")}
   >
     <Icon name="files" /><span>Files</span>
-  </button>
-  <button
-    class="rail-btn"
-    class:active={editor.leftOpen && editor.panel === "find"}
-    title="Find ({keyBindings.hintFor('find')})"
-    onclick={() => toggle("find", focusFindQuery)}
-  >
-    <Icon name="search" /><span>Find</span>
   </button>
   <button
     class="rail-btn"

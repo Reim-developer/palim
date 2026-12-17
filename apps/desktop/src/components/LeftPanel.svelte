@@ -7,8 +7,7 @@
   import Icon from "@/components/Icon.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
   import type { DirectoryEntry } from "@palim/editor-core";
-  import { FIND_QUERY_ID, FIND_REPLACEMENT_ID, focusEditor } from "@/lib/dom";
-  import { charLength } from "@/lib/format";
+  import { focusEditor } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
 
@@ -16,13 +15,9 @@
 
   const PANEL_TITLES: Record<PanelId, string> = {
     files: "Files",
-    find: "Find",
     layers: "Layers",
     settings: "Settings",
   };
-
-  let query = $state("");
-  let replacement = $state("");
 
   /* Visible tree rows, flattened from the lazily listed
    * directories. A truncated level says so in place. */
@@ -63,7 +58,7 @@
   }
 </script>
 
-<!-- Left card: Files, Find, Layers, or Settings. Bodies stay
+<!-- Left card: Files, Layers, or Settings. Bodies stay
      mounted while hidden so input values survive panel switches. -->
 <aside
   class="card side-panel left-panel"
@@ -156,72 +151,6 @@
         </button>
       </div>
     {/if}
-  </section>
-
-  <section class="panel-body" hidden={editor.panel !== "find"}>
-    <div class="search-row">
-      <input
-        id={FIND_QUERY_ID}
-        class="field-input"
-        type="text"
-        placeholder="Find in file"
-        spellcheck="false"
-        aria-label="Find in file"
-        bind:value={query}
-        oninput={() => {
-          if (query !== editor.matchQuery) editor.clearFindResults();
-        }}
-        onkeydown={(event) => {
-          if (event.key === "Enter") void editor.runFind(query);
-          if (event.key === "Escape") focusEditor();
-        }}
-      />
-    </div>
-    <div class="search-row replace-row">
-      <input
-        id={FIND_REPLACEMENT_ID}
-        class="field-input"
-        type="text"
-        placeholder="Replace with"
-        spellcheck="false"
-        aria-label="Replace with"
-        bind:value={replacement}
-        onkeydown={(event) => {
-          if (event.key === "Enter") void editor.replaceAll(query, replacement);
-          if (event.key === "Escape") focusEditor();
-        }}
-      />
-      <button
-        class="text-btn"
-        disabled={!editor.stats || !query}
-        onclick={() => void editor.replaceAll(query, replacement)}
-      >
-        Replace all
-      </button>
-    </div>
-    {#if editor.findSummary}
-      <div class="panel-note">{editor.findSummary}</div>
-    {/if}
-    <div class="result-list">
-      {#each editor.findResults as result (result.line + "-" + result.column)}
-        {@const chars = Array.from(result.text)}
-        {@const queryLength = charLength(editor.matchQuery)}
-        <button
-          type="button"
-          class="result-row"
-          title={result.text}
-          onclick={() =>
-            void editor.goTo(result.line, result.column).then(focusEditor)}
-        >
-          <span class="where">{result.line + 1}:{result.column + 1}</span>
-          <span class="preview">
-            {chars.slice(0, result.column).join("")}<mark
-              >{chars.slice(result.column, result.column + queryLength).join("")}</mark
-            >{chars.slice(result.column + queryLength).join("")}
-          </span>
-        </button>
-      {/each}
-    </div>
   </section>
 
   <section class="panel-body" hidden={editor.panel !== "layers"}>

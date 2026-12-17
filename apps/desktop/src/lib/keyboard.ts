@@ -97,9 +97,16 @@ function dispatch(command: CommandId): void {
       void editor.paste();
       break;
     case "find":
-    case "panelFind":
-      editor.showPanel("find");
-      focusFindQuery();
+      void editor.openFind().then(focusFindQuery);
+      break;
+    case "replace":
+      void editor.openFind({ replace: true }).then(focusFindQuery);
+      break;
+    case "findNext":
+      void editor.findStep(1);
+      break;
+    case "findPrevious":
+      void editor.findStep(-1);
       break;
     case "focusMode":
       editor.toggleFocusMode();
@@ -349,7 +356,9 @@ export function attachKeyboard(): () => void {
         );
         return;
       case "Escape":
-        if (editor.mode === "normal") {
+        if (editor.findOpen) {
+          handled(() => editor.closeFind());
+        } else if (editor.mode === "normal") {
           handled(() => editor.clearSelection());
         }
         return;

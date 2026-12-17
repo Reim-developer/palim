@@ -28,3 +28,10 @@
   settings paths are the resolved ones, the web preview starts
   empty and decodes picked files with their real encoding and line
   ending, and no panel presents stale or invented information.
+- In-editor find bar (Ctrl+F) with live matches, next/previous,
+  replace, and a right-click text menu with search-selection;
+  the Find side panel is removed.
+- Outline from tree-sitter WASM grammars and upstream tags
+  queries for Python, JavaScript, and TypeScript/TSX, replacing
+  the Markdown/Rust regex scan. Other file types report that no
+  grammar ships yet; LSP document symbols come later.

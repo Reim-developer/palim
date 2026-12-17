@@ -32,7 +32,7 @@ import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
  * only ever holds the visible window of lines (`lines` at
  * `topLine`). */
 
-export type PanelId = "files" | "find" | "layers" | "settings";
+export type PanelId = "files" | "layers" | "settings";
 export type Mode = "insert" | "normal";
 export type EncodingMenuFocus = "encoding" | "eol";
 
@@ -68,6 +68,15 @@ export class EditorStore {
   matchQuery = $state("");
   findSummary = $state("");
   findResults = $state<FindResult[]>([]);
+  /** In-editor find bar (Ctrl+F), not a side panel. */
+  findOpen = $state(false);
+  findReplaceOpen = $state(false);
+  findQuery = $state("");
+  findReplacement = $state("");
+  /** Index into matches, or -1 before the first jump. */
+  currentMatch = $state(-1);
+  /** False when no tree-sitter grammar ships for the file type. */
+  outlineSupported = $state(true);
   panel = $state<PanelId>("files");
   leftOpen = $state(true);
   rightOpen = $state(false);
@@ -78,8 +87,6 @@ export class EditorStore {
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
   outline = $state<OutlineEntry[]>([]);
-  /** False when no tree-sitter grammar ships for the file type. */
-  outlineSupported = $state(true);
   /** Schema/syntax diagnostics for the active settings document. */
   diagnostics = $state<Diagnostic[]>([]);
   mode = $state<Mode>("insert");
@@ -235,15 +242,28 @@ export class EditorStore {
     this.matchQuery = "";
     this.findSummary = "";
     this.findResults = [];
+    this.currentMatch = -1;
     this.diagnostics = [];
   }
 
   /* Edits move match positions; stale highlights would point at
    * the wrong text, so find results clear on mutation. */
+  #findTimer: ReturnType<typeof setTimeout> | null = null;
+
   #invalidateFind(): void {
     this.matches = [];
     this.findResults = [];
     this.findSummary = "";
+    this.currentMatch = -1;
+    /* The find bar stays live across edits: re-run shortly
+     * after typing pauses instead of showing stale matches. */
+    if (this.findOpen && this.findQuery) {
+      if (this.#findTimer) clearTimeout(this.#findTimer);
+      this.#findTimer = setTimeout(() => {
+        this.#findTimer = null;
+        void this.runFind(this.findQuery);
+      }, 250);
+    }
   }
 
   /* Boot: no document is open until the user opens one (welcome
@@ -986,40 +1006,106 @@ export class EditorStore {
   /* Find, replace, encoding                                       */
   /* ------------------------------------------------------------ */
 
-  runFind(query: string): Promise<void> {
+  /** Opens the in-editor find bar. A single-line selection
+   * becomes the query; an explicit query wins over both. */
+  openFind(options: { replace?: boolean; query?: string } = {}): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats || !query) {
-        this.matches = [];
-        this.matchQuery = query;
-        this.findResults = [];
-        this.findSummary = this.stats
-          ? "Type and press Enter."
-          : "No document open.";
+      if (!this.stats) return;
+      this.findOpen = true;
+      if (options.replace) this.findReplaceOpen = true;
+      let query = options.query;
+      if (query === undefined) {
+        const selected = await this.#selectedText();
+        if (selected && !selected.includes("\n")) query = selected;
+      }
+      if (query !== undefined) this.findQuery = query;
+      if (this.findQuery) await this.#runFindLocked(this.findQuery, true);
+    });
+  }
+
+  closeFind(): void {
+    this.findOpen = false;
+    this.findReplaceOpen = false;
+    this.matches = [];
+    this.matchQuery = "";
+    this.findResults = [];
+    this.findSummary = "";
+    this.currentMatch = -1;
+  }
+
+  async #runFindLocked(query: string, jump: boolean): Promise<void> {
+    this.findQuery = query;
+    if (!this.stats || !query) {
+      this.matches = [];
+      this.matchQuery = query;
+      this.findResults = [];
+      this.currentMatch = -1;
+      this.findSummary = "";
+      return;
+    }
+    const { matches, total } = await this.#backend.find(this.stats.id, query);
+    const previews = new Map<number, string>();
+    const results: FindResult[] = [];
+    for (const match of matches.slice(0, FIND_RESULT_LIMIT)) {
+      if (!previews.has(match.line)) {
+        const lines = await this.#backend.getLines(this.stats.id, match.line, 1);
+        previews.set(match.line, lines[0] ?? "");
+      }
+      results.push({
+        line: match.line,
+        column: match.column,
+        text: previews.get(match.line) ?? "",
+      });
+    }
+    this.matches = matches;
+    this.matchQuery = query;
+    this.findResults = results;
+    const shown =
+      results.length < total ? `, showing first ${results.length}` : "";
+    this.findSummary = `${total} match${total === 1 ? "" : "es"}${shown}`;
+    if (matches.length === 0) {
+      this.currentMatch = -1;
+      return;
+    }
+    const at = matches.findIndex(
+      (match) =>
+        match.line > this.cursor.line ||
+        (match.line === this.cursor.line &&
+          match.column >= this.cursor.column),
+    );
+    this.currentMatch = at === -1 ? 0 : at;
+    if (jump) await this.#goToMatchLocked(this.currentMatch);
+  }
+
+  runFind(query: string, jump = false): Promise<void> {
+    return this.#enqueue(() => this.#runFindLocked(query, jump));
+  }
+
+  async #goToMatchLocked(index: number): Promise<void> {
+    const match = this.matches[index];
+    if (!match) return;
+    this.currentMatch = index;
+    this.anchor = { line: match.line, column: match.column };
+    this.cursor = {
+      line: match.line,
+      column: match.column + charLength(this.matchQuery),
+    };
+    this.selecting = false;
+    await this.#refresh("recenter");
+  }
+
+  findStep(direction: 1 | -1): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      if (!this.findOpen || this.matches.length === 0) {
+        this.findOpen = true;
+        if (this.findQuery) await this.#runFindLocked(this.findQuery, true);
         return;
       }
-      const { matches, total } = await this.#backend.find(
-        this.stats.id,
-        query,
-      );
-      const previews = new Map<number, string>();
-      const results: FindResult[] = [];
-      for (const match of matches.slice(0, FIND_RESULT_LIMIT)) {
-        if (!previews.has(match.line)) {
-          const lines = await this.#backend.getLines(this.stats.id, match.line, 1);
-          previews.set(match.line, lines[0] ?? "");
-        }
-        results.push({
-          line: match.line,
-          column: match.column,
-          text: previews.get(match.line) ?? "",
-        });
-      }
-      this.matches = matches;
-      this.matchQuery = query;
-      this.findResults = results;
-      const shown =
-        results.length < total ? `, showing first ${results.length}` : "";
-      this.findSummary = `${total} match${total === 1 ? "" : "es"}${shown}`;
+      const next =
+        (this.currentMatch + direction + this.matches.length) %
+        this.matches.length;
+      await this.#goToMatchLocked(next);
     });
   }
 
@@ -1033,8 +1119,7 @@ export class EditorStore {
           ? "No matches to replace"
           : `Replaced ${result.replaced} occurrence${result.replaced === 1 ? "" : "s"} (one undo step)`,
       );
-      /* Refresh matches behind this operation. */
-      void this.runFind(query);
+      await this.#runFindLocked(query, false);
     });
   }
 

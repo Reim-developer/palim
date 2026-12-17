@@ -6,7 +6,7 @@
    */
   import { isSettingsPath } from "@palim/settings";
   import Icon from "@/components/Icon.svelte";
-  import { EDITOR_ID, focusEditor } from "@/lib/dom";
+  import { EDITOR_ID, FIND_QUERY_ID, FIND_REPLACEMENT_ID, focusEditor, focusFindQuery } from "@/lib/dom";
   import { charLength, clamp } from "@/lib/format";
   import type { Pos } from "@/lib/format";
   import { buildLineSegments } from "@/lib/segments";
@@ -84,6 +84,7 @@
   }
 
   function onMouseDown(event: MouseEvent): void {
+    if (event.button !== 0) return;
     const pos = positionFromEvent(event);
     if (!pos) return;
     dragging = true;
@@ -95,6 +96,63 @@
     if (!dragging) return;
     const pos = positionFromEvent(event);
     if (pos) void editor.mouseDrag(pos);
+  }
+
+  /* Right-click menu in the text: clipboard, select all, and
+   * search for the selection without leaving the editor. */
+  let contextMenu = $state<{ x: number; y: number } | null>(null);
+  let findTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function onContextMenu(event: MouseEvent): void {
+    if (!editor.stats) return;
+    event.preventDefault();
+    const pos = positionFromEvent(event);
+    const sel = editor.selection;
+    const inside =
+      pos && sel &&
+      (pos.line > sel.start.line ||
+        (pos.line === sel.start.line && pos.column >= sel.start.column)) &&
+      (pos.line < sel.end.line ||
+        (pos.line === sel.end.line && pos.column <= sel.end.column));
+    if (pos && !inside) void editor.mouseDown(pos, false);
+    contextMenu = {
+      x: clamp(event.clientX, 8, window.innerWidth - 248),
+      y: clamp(event.clientY, 8, window.innerHeight - 300),
+    };
+  }
+
+  function closeContextMenu(refocus = true): void {
+    contextMenu = null;
+    if (refocus) focusEditor();
+  }
+
+  function runContext(action: () => void | Promise<void>): void {
+    contextMenu = null;
+    void Promise.resolve(action()).then(focusEditor);
+  }
+
+  function searchSelection(): void {
+    contextMenu = null;
+    void editor.openFind().then(focusFindQuery);
+  }
+
+  function onFindInput(): void {
+    if (findTimer) clearTimeout(findTimer);
+    findTimer = setTimeout(() => {
+      findTimer = null;
+      void editor.runFind(editor.findQuery, true);
+    }, 150);
+  }
+
+  function onFindKey(event: KeyboardEvent): void {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void editor.findStep(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      editor.closeFind();
+      focusEditor();
+    }
   }
 
   function scrollbarJump(event: MouseEvent): void {
@@ -169,11 +227,27 @@
         }
       }
     };
+    const onWindowMouseDown = (event: MouseEvent): void => {
+      if (
+        contextMenu &&
+        !(event.target instanceof HTMLElement &&
+          event.target.closest(".context-menu"))
+      ) {
+        contextMenu = null;
+      }
+    };
+    const onWindowKey = (event: KeyboardEvent): void => {
+      if (contextMenu && event.key === "Escape") closeContextMenu();
+    };
+    window.addEventListener("mousedown", onWindowMouseDown);
+    window.addEventListener("keydown", onWindowKey);
     window.addEventListener("mouseup", onMouseUp);
     window.addEventListener("mousemove", onWindowMouseMove);
     return () => {
       observer.disconnect();
       el.removeEventListener("wheel", onWheel);
+      window.removeEventListener("mousedown", onWindowMouseDown);
+      window.removeEventListener("keydown", onWindowKey);
       window.removeEventListener("mouseup", onMouseUp);
       window.removeEventListener("mousemove", onWindowMouseMove);
     };
@@ -307,6 +381,7 @@
         aria-multiline="true"
         onmousedown={onMouseDown}
         onmousemove={onMouseMove}
+        oncontextmenu={onContextMenu}
       >
         <div class="lines">
           {#each editor.lines as text, index}
@@ -421,4 +496,102 @@
       </div>
     </div>
   </div>
+    {#if editor.findOpen && editor.stats}
+      <div class="find-bar" role="search" aria-label="Find in file">
+        <div class="find-row">
+          <button
+            class="icon-btn small"
+            title={editor.findReplaceOpen ? "Hide replace" : "Show replace"}
+            aria-label="Toggle replace"
+            onclick={() => (editor.findReplaceOpen = !editor.findReplaceOpen)}
+          >{editor.findReplaceOpen ? "▾" : "▸"}</button>
+          <input
+            id={FIND_QUERY_ID}
+            class="field-input find-input"
+            type="text"
+            placeholder="Find"
+            spellcheck="false"
+            aria-label="Find"
+            bind:value={editor.findQuery}
+            oninput={onFindInput}
+            onkeydown={onFindKey}
+          />
+          <span class="find-count" aria-live="polite">
+            {editor.findQuery
+              ? editor.matches.length === 0
+                ? "No results"
+                : `${editor.currentMatch + 1} of ${editor.matches.length}`
+              : ""}
+          </span>
+          <button class="icon-btn small" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled={editor.matches.length === 0} onclick={() => void editor.findStep(-1)}>↑</button>
+          <button class="icon-btn small" title="Next match (Enter)" aria-label="Next match" disabled={editor.matches.length === 0} onclick={() => void editor.findStep(1)}>↓</button>
+          <button class="icon-btn small" title="Close (Esc)" aria-label="Close find" onclick={() => { editor.closeFind(); focusEditor(); }}>
+            <Icon name="close" />
+          </button>
+        </div>
+        {#if editor.findReplaceOpen}
+          <div class="find-row">
+            <span class="find-spacer"></span>
+            <input
+              id={FIND_REPLACEMENT_ID}
+              class="field-input find-input"
+              type="text"
+              placeholder="Replace"
+              spellcheck="false"
+              aria-label="Replace"
+              bind:value={editor.findReplacement}
+              onkeydown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void editor.replaceAll(editor.findQuery, editor.findReplacement);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  editor.closeFind();
+                  focusEditor();
+                }
+              }}
+            />
+            <button
+              class="text-btn find-replace-all"
+              disabled={!editor.findQuery || editor.matches.length === 0}
+              onclick={() => void editor.replaceAll(editor.findQuery, editor.findReplacement)}
+            >Replace all</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    {#if contextMenu && editor.stats}
+      <div
+        class="context-menu"
+        role="menu"
+        style:left="{contextMenu.x}px"
+        style:top="{contextMenu.y}px"
+      >
+        <button class="menu-item" role="menuitem" disabled={!editor.selection} onclick={() => runContext(() => editor.cutSelection())}>
+          <span class="menu-label">Cut</span><span class="menu-hint">{keyBindings.hintFor("cut")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" disabled={!editor.selection} onclick={() => runContext(() => editor.copySelection())}>
+          <span class="menu-label">Copy</span><span class="menu-hint">{keyBindings.hintFor("copy")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.paste())}>
+          <span class="menu-label">Paste</span><span class="menu-hint">{keyBindings.hintFor("paste")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.selectAll())}>
+          <span class="menu-label">Select All</span><span class="menu-hint">{keyBindings.hintFor("selectAll")}</span>
+        </button>
+        <div class="menu-separator"></div>
+        {#if editor.selection}
+          <button class="menu-item" role="menuitem" onclick={searchSelection}>
+            <span class="menu-label">Search selection</span><span class="menu-hint">{keyBindings.hintFor("find")}</span>
+          </button>
+        {/if}
+        <button class="menu-item" role="menuitem" onclick={() => { contextMenu = null; void editor.openFind().then(focusFindQuery); }}>
+          <span class="menu-label">Find…</span><span class="menu-hint">{keyBindings.hintFor("find")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => { contextMenu = null; void editor.openFind({ replace: true }).then(focusFindQuery); }}>
+          <span class="menu-label">Replace…</span><span class="menu-hint">{keyBindings.hintFor("replace")}</span>
+        </button>
+      </div>
+    {/if}
 </section>

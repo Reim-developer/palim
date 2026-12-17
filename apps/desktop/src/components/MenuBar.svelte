@@ -4,7 +4,7 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { focusEditor, focusFindQuery, focusReplacement } from "@/lib/dom";
+  import { focusEditor, focusFindQuery } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
@@ -154,19 +154,19 @@
             hint: hint("find"),
             disabled: !hasDocument,
             refocusEditor: false,
-            run: () => {
-              editor.showPanel("find");
+            run: async () => {
+              await editor.openFind();
               focusFindQuery();
             },
           },
           {
             label: "Replace…",
-            hint: "",
+            hint: hint("replace"),
             disabled: !hasDocument,
             refocusEditor: false,
-            run: () => {
-              editor.showPanel("find");
-              focusReplacement();
+            run: async () => {
+              await editor.openFind({ replace: true });
+              focusFindQuery();
             },
           },
         ],
@@ -181,16 +181,6 @@
             checked: editor.leftOpen && editor.panel === "files",
             refocusEditor: true,
             run: () => editor.togglePanel("files"),
-          },
-          {
-            label: "Find",
-            hint: hint("panelFind"),
-            checked: editor.leftOpen && editor.panel === "find",
-            refocusEditor: false,
-            run: () => {
-              editor.togglePanel("find");
-              if (editor.leftOpen) focusFindQuery();
-            },
           },
           {
             label: "Layers",

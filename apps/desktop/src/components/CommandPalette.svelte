@@ -4,7 +4,7 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { focusEditor, focusFindQuery, focusReplacement } from "@/lib/dom";
+  import { focusEditor, focusFindQuery } from "@/lib/dom";
   import { fuzzyScore } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
@@ -92,19 +92,19 @@
         label: "Find in file",
         hint: hint("find"),
         refocusEditor: false,
-        run: () => {
-          editor.showPanel("find");
+        run: async () => {
+          await editor.openFind();
           focusFindQuery();
         },
       },
       {
         kind: "command",
         label: "Replace…",
-        hint: "Find panel",
+        hint: hint("replace"),
         refocusEditor: false,
-        run: () => {
-          editor.showPanel("find");
-          focusReplacement();
+        run: async () => {
+          await editor.openFind({ replace: true });
+          focusFindQuery();
         },
       },
       {
@@ -240,7 +240,7 @@
     }
     for (const entry of editor.outline) {
       items.push({
-        kind: "heading",
+        kind: "symbol",
         label: entry.label,
         hint: `line ${entry.line + 1}`,
         refocusEditor: true,

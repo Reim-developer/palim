@@ -38,10 +38,12 @@ export type CommandId =
   | "copy"
   | "paste"
   | "find"
+  | "replace"
+  | "findNext"
+  | "findPrevious"
   | "focusMode"
   | "settings"
   | "panelFiles"
-  | "panelFind"
   | "panelLayers"
   | "panelOutline"
   | "normalMode"
@@ -101,10 +103,12 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "copy",
   "paste",
   "find",
+  "replace",
+  "findNext",
+  "findPrevious",
   "focusMode",
   "settings",
   "panelFiles",
-  "panelFind",
   "panelLayers",
   "panelOutline",
   "normalMode",
@@ -143,11 +147,13 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "copy", label: "Copy", keys: "ctrl+c", scope: "global" },
   { command: "paste", label: "Paste", keys: "ctrl+v", scope: "global" },
   { command: "find", label: "Find", keys: "ctrl+f", scope: "global" },
+  { command: "replace", label: "Replace", keys: "ctrl+h", scope: "global" },
+  { command: "findNext", label: "Find next", keys: "ctrl+g", scope: "global" },
+  { command: "findPrevious", label: "Find previous", keys: "ctrl+shift+g", scope: "global" },
   { command: "focusMode", label: "Focus mode", keys: "ctrl+shift+f", scope: "global" },
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
-  { command: "panelFind", label: "Find panel", keys: "space f", scope: "normal" },
   { command: "panelLayers", label: "Layers panel", keys: "space l", scope: "normal" },
   { command: "panelOutline", label: "Outline panel", keys: "space o", scope: "normal" },
   { command: "leader", label: "Leader", keys: "space", scope: "normal" },

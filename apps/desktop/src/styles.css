@@ -212,19 +212,27 @@ kbd {
 .stratum.low { background: var(--teal); margin-right: 28px; }
 .stratum.empty { background: var(--sheet-raised); color: var(--ink-faint); }
 
-/* find */
-.search-row { padding: 4px 2px 8px; }
-.replace-row { display: flex; gap: 6px; align-items: center; }
-.result-list { display: flex; flex-direction: column; }
-.result-row {
-  display: flex; gap: 8px; align-items: baseline; padding: 5px 7px;
-  border-radius: 7px; cursor: pointer; font-family: var(--mono);
-  font-size: 12px; white-space: nowrap; overflow: hidden; text-align: left;
+/* in-editor find bar and text context menu */
+.find-bar {
+  position: absolute; top: 74px; right: 22px; z-index: 30;
+  width: min(430px, calc(100% - 32px)); padding: 7px;
+  background: var(--sheet-raised); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: 0 18px 48px rgba(0, 0, 0, .5);
+  display: flex; flex-direction: column; gap: 6px;
 }
-.result-row:hover { background: var(--sheet-hover); }
-.result-row .where { color: var(--accent); flex: none; }
-.result-row .preview { color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; }
-.result-row .preview mark { background: var(--match); color: var(--ink); border-radius: 2px; }
+.find-row { display: flex; align-items: center; gap: 5px; }
+.find-input { height: 28px; }
+.find-count {
+  min-width: 64px; text-align: center; flex: none;
+  color: var(--ink-faint); font-size: 11.5px; white-space: nowrap;
+}
+.find-spacer { width: 26px; flex: none; }
+.find-replace-all { height: 28px; }
+.context-menu {
+  position: fixed; z-index: 46; min-width: 232px; padding: 6px;
+  background: var(--sheet-raised); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: 0 18px 48px rgba(0, 0, 0, .5);
+}
 
 /* outline */
 .outline-row {
