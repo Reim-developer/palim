@@ -7,17 +7,20 @@
   import { editor } from "@/state/editor.svelte";
 
   /* Read-only raster view: fit by default, click toggles
-   * actual size, buttons step zoom. Dimensions come from the
-   * decoded image itself, size from the file bytes; each is
-   * stated once, in the bar under the image. */
+   * actual size, buttons step zoom. Deep header information
+   * (format, dimensions, ICC, EXIF, structure) lives in the
+   * info panel, parsed from the file bytes by editor-core;
+   * the bar carries controls only, no caption text. */
 
   let natural = $state<{ width: number; height: number } | null>(null);
   let decodeFailed = $state(false);
   /** Null fits the sheet; a number scales the natural size. */
   let scale = $state<number | null>(null);
   let shownFor = $state("");
+  let infoOpen = $state(true);
 
   const dataUrl = $derived(editor.imageData?.dataUrl ?? "");
+  const info = $derived(editor.imageData?.info ?? null);
 
   $effect(() => {
     if (dataUrl !== shownFor) {
@@ -27,12 +30,6 @@
       scale = null;
     }
   });
-
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-    return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-  }
 
   function stepZoom(factor: number): void {
     const current = scale ?? 1;
@@ -48,31 +45,54 @@
       {editor.stats?.name} could not be decoded as an image.
     </p>
   {:else if editor.imageData}
-    <div class="image-scroll" class:fit={scale === null}>
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <img
-        class="image-sheet"
-        class:fit={scale === null}
-        src={dataUrl}
-        alt={editor.stats?.name ?? "Image"}
-        style:width={scale !== null && natural
-          ? `${Math.round(natural.width * scale)}px`
-          : undefined}
-        onclick={() => (scale = scale === null ? 1 : null)}
-        onload={(event) => {
-          const img = event.currentTarget as HTMLImageElement;
-          natural = { width: img.naturalWidth, height: img.naturalHeight };
-        }}
-        onerror={() => (decodeFailed = true)}
-      />
+    <div class="image-main">
+      <div class="image-scroll" class:fit={scale === null}>
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <img
+          class="image-sheet"
+          class:fit={scale === null}
+          src={dataUrl}
+          alt={editor.stats?.name ?? "Image"}
+          style:width={scale !== null && natural
+            ? `${Math.round(natural.width * scale)}px`
+            : undefined}
+          onclick={() => (scale = scale === null ? 1 : null)}
+          onload={(event) => {
+            const img = event.currentTarget as HTMLImageElement;
+            natural = { width: img.naturalWidth, height: img.naturalHeight };
+          }}
+          onerror={() => (decodeFailed = true)}
+        />
+      </div>
+      {#if infoOpen && info}
+        <aside class="image-info" aria-label="Image information">
+          {#each info.sections as section (section.title)}
+            <section class="image-info-section">
+              <h3>{section.title}</h3>
+              <dl>
+                {#each section.rows as row (row.label + row.value)}
+                  <div class="image-info-row">
+                    <dt>{row.label}</dt>
+                    <dd>{row.value}</dd>
+                  </div>
+                {/each}
+              </dl>
+            </section>
+          {/each}
+        </aside>
+      {/if}
     </div>
     <div class="image-bar">
-      <span class="image-meta">
-        {#if natural}{natural.width} × {natural.height} ·{" "}{/if}{formatBytes(
-          editor.imageData.bytes,
-        )}
-      </span>
+      <button
+        class="image-zoom-label"
+        class:active={infoOpen}
+        title="Toggle image information"
+        aria-pressed={infoOpen}
+        onclick={() => (infoOpen = !infoOpen)}
+      >
+        Info
+      </button>
       <span class="image-zoom">
         <button
           class="icon-btn small"

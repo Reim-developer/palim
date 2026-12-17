@@ -447,12 +447,14 @@
       </div>
     </div>
 
-    <div class="breadcrumbs" title={editor.stats?.path ?? undefined}>
-      {#each breadcrumbs as part, index (index)}
-        {#if index > 0}<span class="sep">›</span>{/if}
-        <span class="crumb">{part}</span>
-      {/each}
-    </div>
+    {#if !editor.isImage}
+      <div class="breadcrumbs" title={editor.stats?.path ?? undefined}>
+        {#each breadcrumbs as part, index (index)}
+          {#if index > 0}<span class="sep">›</span>{/if}
+          <span class="crumb">{part}</span>
+        {/each}
+      </div>
+    {/if}
 
     {#if editor.diagnostics.length > 0}
       <div class="diagnostics-bar" role="list" aria-label="Problems">
