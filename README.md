@@ -61,9 +61,13 @@ pnpm typecheck
 pnpm test
 ```
 
-Enter a file path and choose Open. Editing keys follow the usual
-conventions: Ctrl+S saves, Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y
-redoes.
+The File menu opens files (Ctrl+O) and directories
+(Ctrl+Shift+O); an opened directory becomes the workspace, its
+tree fills the Files panel, and its `.palim/settings.json` is the
+workspace settings scope. Edit and View menus carry the remaining
+commands with their current bindings; Ctrl+K opens the command
+palette. Editing keys follow the usual conventions: Ctrl+S
+saves, Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y redoes.
 
 Settings are JSONC documents (JSON with comments and trailing
 commas), in two scopes:
@@ -73,10 +77,12 @@ commas), in two scopes:
 | User | `~/.palim/settings.json` (`PALIM_HOME` replaces `~/.palim`) | Overrides defaults |
 | Workspace | `<workspace>/.palim/settings.json` | Overrides user |
 
-The workspace root is the nearest ancestor of the open document
-that already has a `.palim/settings.json`; when none exists, the
-document's directory is proposed and the file is created only
-when workspace settings are first written or opened. Both scopes
+The workspace root is the directory opened through the File
+menu. Before one is opened, it is the nearest ancestor of the
+open document that already has a `.palim/settings.json`; when
+none exists, the document's directory is proposed and the file
+is created only when workspace settings are first written or
+opened. Both scopes
 share one shape:
 
 ```jsonc

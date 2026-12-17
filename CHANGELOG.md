@@ -19,3 +19,8 @@
 - Multiple documents: real tabs over per-document Rust state,
   untitled documents, native open and save-as dialogs, and a
   Save / Don't Save / Cancel prompt when closing a dirty tab.
+- Menu bar (File, Edit, View) and workspace directories: Open
+  Directory lists a real file tree with lazy expansion, binds
+  workspace settings to that directory, and replaces the
+  open-by-path field. Clipboard and select-all are customizable
+  bindings.
