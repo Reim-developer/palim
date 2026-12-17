@@ -1,5 +1,6 @@
 //! Example: generate a deterministic log file and measure opening,
-//! line windows, search, filtering, and tail appends.
+//! line windows, search, filtering, tail appends, and resident
+//! memory (VmRSS/VmHWM on Linux).
 //!
 //! Run with:
 //! `cargo run --release -p palim-core --example huge_log -- 256`
@@ -89,5 +90,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let poll = document.poll_external_append()?;
     println!("tail poll {poll:?}: {:?}", started.elapsed());
     println!("lines after tail: {}", document.table().line_count());
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if line.starts_with("VmRSS") || line.starts_with("VmHWM") {
+                println!("{line}");
+            }
+        }
+    }
     Ok(())
 }

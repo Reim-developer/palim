@@ -24,7 +24,7 @@ struct OpenDocument {
     /// Cached line filter: query plus matching line numbers.
     /// Kept in Rust so a broad filter over millions of lines
     /// never crosses IPC as one array; rows fetch by window.
-    filter: Option<(String, Vec<usize>)>,
+    filter: Option<(String, Vec<u32>)>,
 }
 
 impl OpenDocument {
@@ -548,7 +548,7 @@ fn get_filtered_lines(
             .iter()
             .skip(start_row)
             .take(count)
-            .copied()
+            .map(|line| *line as usize)
             .collect();
         let mut rows = Vec::with_capacity(wanted.len());
         for line in wanted {
@@ -577,7 +577,7 @@ fn row_of_line(
     with_document(&state, id, |open| {
         Ok(match &open.filter {
             None => Some(line),
-            Some((_, lines)) => lines.binary_search(&line).ok(),
+            Some((_, lines)) => u32::try_from(line).ok().and_then(|line| lines.binary_search(&line).ok()),
         })
     })
 }
@@ -611,7 +611,7 @@ fn poll_tail(state: State<'_, EditorState>, id: u64) -> Result<TailPollDto, Stri
                      * completed by the append; recheck from it.
                      * Drop a stale entry for it first. */
                     let from = old_lines.saturating_sub(1);
-                    while matched.last().is_some_and(|line| *line >= from) {
+                    while matched.last().is_some_and(|line| *line as usize >= from) {
                         matched.pop();
                     }
                     let total = open.document.table().line_count();
@@ -622,7 +622,7 @@ fn poll_tail(state: State<'_, EditorState>, id: u64) -> Result<TailPollDto, Stri
                         .map_err(|error| error.to_string())?;
                     for (index, text) in texts.iter().enumerate() {
                         if text.contains(query.as_str()) {
-                            matched.push(from + index);
+                            matched.push(u32::try_from(from + index).unwrap_or(u32::MAX));
                         }
                     }
                 }

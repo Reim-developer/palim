@@ -1,8 +1,9 @@
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap, UncheckedAdvice};
 
 use crate::error::{Error, Result};
 
@@ -51,12 +52,6 @@ impl Edit {
     }
 }
 
-fn is_boundary(bytes: &[u8], position: usize) -> bool {
-    position == 0
-        || position == bytes.len()
-        || bytes.get(position).is_some_and(|byte| byte & 0xc0 != 0x80)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Source {
     Original,
@@ -95,6 +90,17 @@ impl Original {
     }
 }
 
+/// Mapped originals at least this large release their resident
+/// pages after a full-document scan. Faulting a 256 MiB log in
+/// to count its lines must not leave 256 MiB resident; pages
+/// re-fault from the file on demand for the visible window.
+const RELEASE_PAGES_BYTES: usize = 16 * 1024 * 1024;
+
+/// Full-document scans run in chunks this large, releasing
+/// each chunk's mapped pages before moving on, so peak RSS
+/// during a scan is bounded by the chunk, not the file.
+const SCAN_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
 /// A piece-table text buffer.
 ///
 /// The original content is held once (memory-mapped when it comes from a
@@ -103,7 +109,9 @@ impl Original {
 /// Edits therefore cost O(pieces), independent of document size, and the
 /// original bytes remain available for undo.
 pub struct PieceTable {
-    original: Original,
+    /* Shared so validation can simulate a transaction on a
+     * clone without copying the document. */
+    original: Arc<Original>,
     add: Vec<u8>,
     pieces: Vec<Piece>,
     length: usize,
@@ -111,6 +119,39 @@ pub struct PieceTable {
     redo_stack: Vec<Vec<Edit>>,
     open_transaction: Option<Vec<Edit>>,
     line_index: Option<LineIndex>,
+}
+
+
+/// Newlines in `from..to` over a piece list, without borrowing
+/// the table, so streaming match callbacks can count lines.
+fn count_newlines_in(
+    pieces: &[Piece],
+    original: &Original,
+    add: &[u8],
+    from: usize,
+    to: usize,
+) -> usize {
+    let mut count = 0_usize;
+    let mut offset = 0_usize;
+    for piece in pieces {
+        let piece_end = offset + piece.length;
+        if piece_end > from && offset < to {
+            let slice = match piece.source {
+                Source::Original => original.as_slice(),
+                Source::Add => add,
+            };
+            let start = from.saturating_sub(offset);
+            let end = (to - offset).min(piece.length);
+            count +=
+                memchr::memchr_iter(b'\n', &slice[piece.start + start..piece.start + end])
+                    .count();
+        }
+        offset = piece_end;
+        if offset >= to {
+            break;
+        }
+    }
+    count
 }
 
 impl PieceTable {
@@ -134,7 +175,7 @@ impl PieceTable {
             }]
         };
         Self {
-            original: Original::Owned(bytes),
+            original: Arc::new(Original::Owned(bytes)),
             add: Vec::new(),
             pieces,
             length,
@@ -165,9 +206,12 @@ impl PieceTable {
         // SAFETY: the mapping is read-only and the file is not truncated
         // by this process; external truncation is documented above.
         let map = unsafe { Mmap::map(&file)? };
+        /* The editor reads windows, not the whole file: stop the
+         * kernel readahead from faulting a huge log into RAM. */
+        let _ = map.advise(Advice::Random);
         let length = map.len();
         Ok(Self {
-            original: Original::Mapped(map),
+            original: Arc::new(Original::Mapped(map)),
             add: Vec::new(),
             pieces: vec![Piece {
                 source: Source::Original,
@@ -198,6 +242,27 @@ impl PieceTable {
     #[must_use]
     pub fn piece_count(&self) -> usize {
         self.pieces.len()
+    }
+
+    /// Drops resident pages for `start..start + length` of a
+    /// large mapped original; a no-op for owned buffers, small
+    /// files, and platforms without madvise.
+    fn release_mapped_range(&self, start: usize, length: usize) {
+        #[cfg(unix)]
+        if let Original::Mapped(map) = &*self.original {
+            if map.len() >= RELEASE_PAGES_BYTES && start < map.len() {
+                let length = length.min(map.len() - start);
+                // SAFETY: the mapping is file-backed and read-only,
+                // so dropped pages re-fault with the file content;
+                // the anonymous-mapping zeroing hazard that makes
+                // DontNeed unchecked does not apply.
+                let _ = unsafe {
+                    map.unchecked_advise_range(UncheckedAdvice::DontNeed, start, length)
+                };
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (start, length);
     }
 
     fn source_slice(&self, source: Source) -> &[u8] {
@@ -326,70 +391,40 @@ impl PieceTable {
     /// against different content cannot corrupt the document.
     #[must_use]
     pub fn validate_transaction(&self, edits: &[Edit]) -> bool {
-        /* Single edits validate in place; multi-edit transactions
-         * simulate against a scratch copy, since positions shift
-         * as edits apply sequentially. */
-        if let [edit] = edits {
-            return match edit {
-                Edit::Insert { position, .. } => {
-                    *position <= self.length
-                        && (*position == self.length
-                            || self
-                                .bytes_range(*position..*position + 1)
-                                .is_ok_and(|byte| is_boundary(&byte, 0)))
-                }
-                Edit::Delete { position, text } => {
-                    let end = position.saturating_add(text.len());
-                    end <= self.length
-                        && self
-                            .bytes_range(*position..end)
-                            .is_ok_and(|bytes| bytes == text.as_bytes())
-                }
-            };
-        }
-        let mut length = self.length;
-        let mut scratch: Option<Vec<u8>> = None;
-        let materialize = |scratch: &mut Option<Vec<u8>>| -> bool {
-            if scratch.is_none() {
-                match self.bytes_range(0..self.length) {
-                    Ok(bytes) => *scratch = Some(bytes),
-                    Err(_) => return false,
-                }
-            }
-            true
+        /* Simulate on a clone that shares the original buffer:
+         * positions shift as edits apply sequentially, and a
+         * scratch copy of a huge document would double its RAM
+         * during journal recovery. The clone copies only the
+         * piece list and the add buffer. */
+        let mut scratch = Self {
+            original: Arc::clone(&self.original),
+            add: self.add.clone(),
+            pieces: self.pieces.clone(),
+            length: self.length,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            open_transaction: None,
+            line_index: None,
         };
         for edit in edits {
             match edit {
-                Edit::Insert { position, text } => {
-                    if *position > length {
+                Edit::Insert { position, .. } => {
+                    if scratch.check_boundary(*position).is_err() {
                         return false;
                     }
-                    if !materialize(&mut scratch) {
-                        return false;
-                    }
-                    let Some(bytes) = scratch.as_mut() else { return false };
-                    if !is_boundary(bytes, *position) {
-                        return false;
-                    }
-                    bytes.splice(*position..*position, text.bytes());
-                    length += text.len();
                 }
                 Edit::Delete { position, text } => {
                     let end = position.saturating_add(text.len());
-                    if end > length {
+                    if end > scratch.length
+                        || scratch
+                            .bytes_range(*position..end)
+                            .map_or(true, |bytes| bytes != text.as_bytes())
+                    {
                         return false;
                     }
-                    if !materialize(&mut scratch) {
-                        return false;
-                    }
-                    let Some(bytes) = scratch.as_mut() else { return false };
-                    if bytes[*position..end] != *text.as_bytes() {
-                        return false;
-                    }
-                    bytes.drain(*position..end);
-                    length -= text.len();
                 }
             }
+            scratch.apply(edit);
         }
         true
     }
@@ -695,16 +730,28 @@ impl PieceTable {
         let mut lines = 1_usize;
         let mut offset = 0_usize;
         let mut last_checkpoint = 0_usize;
-        for piece in &self.pieces {
-            let slice = self.source_slice(piece.source);
-            let bytes = &slice[piece.start..piece.start + piece.length];
-            for at in memchr::memchr_iter(b'\n', bytes) {
-                lines += 1;
-                let start = offset + at + 1;
-                if start - last_checkpoint >= CHECKPOINT_BYTES {
-                    checkpoints.push((lines - 1, start));
-                    last_checkpoint = start;
+        for index in 0..self.pieces.len() {
+            let piece = self.pieces[index];
+            let mut done = 0_usize;
+            while done < piece.length {
+                let take = SCAN_CHUNK_BYTES.min(piece.length - done);
+                {
+                    let slice = self.source_slice(piece.source);
+                    let bytes =
+                        &slice[piece.start + done..piece.start + done + take];
+                    for at in memchr::memchr_iter(b'\n', bytes) {
+                        lines += 1;
+                        let start = offset + done + at + 1;
+                        if start - last_checkpoint >= CHECKPOINT_BYTES {
+                            checkpoints.push((lines - 1, start));
+                            last_checkpoint = start;
+                        }
+                    }
                 }
+                if piece.source == Source::Original {
+                    self.release_mapped_range(piece.start + done, take);
+                }
+                done += take;
             }
             offset += piece.length;
         }
@@ -756,26 +803,7 @@ impl PieceTable {
 
     /// Newlines in the byte range `from..to`.
     fn count_newlines(&self, from: usize, to: usize) -> usize {
-        let mut count = 0_usize;
-        let mut offset = 0_usize;
-        for piece in &self.pieces {
-            let piece_end = offset + piece.length;
-            if piece_end > from && offset < to {
-                let slice = self.source_slice(piece.source);
-                let start = from.saturating_sub(offset);
-                let end = (to - offset).min(piece.length);
-                count += memchr::memchr_iter(
-                    b'\n',
-                    &slice[piece.start + start..piece.start + end],
-                )
-                .count();
-            }
-            offset = piece_end;
-            if offset >= to {
-                break;
-            }
-        }
-        count
+        count_newlines_in(&self.pieces, &self.original, &self.add, from, to)
     }
 
     /// Zero-based line containing byte `offset`.
@@ -861,74 +889,102 @@ impl PieceTable {
     /// log does not allocate a copy of the file.
     #[must_use]
     pub fn find_all(&self, needle: &str) -> Vec<usize> {
+        let mut found = Vec::new();
+        self.for_each_match(needle, |position| found.push(position));
+        found
+    }
+
+    /// Streams every non-overlapping occurrence of `needle` to
+    /// `visit` without collecting positions: a broad filter
+    /// over millions of matches holds only its line index.
+    fn for_each_match(&self, needle: &str, mut visit: impl FnMut(usize)) {
         if needle.is_empty() || needle.len() > self.length {
-            return Vec::new();
+            return;
         }
         let finder = memchr::memmem::Finder::new(needle.as_bytes());
-        let mut found = Vec::new();
         let mut carry: Vec<u8> = Vec::new();
         let mut carry_start = 0_usize;
         let mut offset = 0_usize;
         let mut next_allowed = 0_usize;
+        /* Segments are pieces split into scan chunks, so mapped
+         * pages release chunk by chunk and peak RSS stays
+         * bounded on a huge log. The carry logic treats every
+         * segment boundary the same. */
         for piece in &self.pieces {
-            let slice = self.source_slice(piece.source);
-            let bytes = &slice[piece.start..piece.start + piece.length];
-            if !carry.is_empty() {
-                /* Matches spanning the boundary start in the carry
-                 * and end inside this piece's head. */
-                let head = (needle.len() - 1).min(bytes.len());
-                let mut window = Vec::with_capacity(carry.len() + head);
-                window.extend_from_slice(&carry);
-                window.extend_from_slice(&bytes[..head]);
-                for at in finder.find_iter(&window) {
-                    let position = carry_start + at;
-                    if position >= next_allowed && position < offset {
-                        found.push(position);
-                        next_allowed = position + needle.len();
+            let mut done = 0_usize;
+            while done < piece.length {
+                let take = SCAN_CHUNK_BYTES.min(piece.length - done);
+                {
+                    let slice = self.source_slice(piece.source);
+                    let bytes =
+                        &slice[piece.start + done..piece.start + done + take];
+                    if !carry.is_empty() {
+                        /* Matches spanning the boundary start in
+                         * the carry and end inside this head. */
+                        let head = (needle.len() - 1).min(bytes.len());
+                        let mut window =
+                            Vec::with_capacity(carry.len() + head);
+                        window.extend_from_slice(&carry);
+                        window.extend_from_slice(&bytes[..head]);
+                        for at in finder.find_iter(&window) {
+                            let position = carry_start + at;
+                            if position >= next_allowed && position < offset {
+                                visit(position);
+                                next_allowed = position + needle.len();
+                            }
+                        }
+                    }
+                    for at in finder.find_iter(bytes) {
+                        let position = offset + at;
+                        if position >= next_allowed {
+                            visit(position);
+                            next_allowed = position + needle.len();
+                        }
+                    }
+                    let keep = (needle.len() - 1).min(carry.len() + bytes.len());
+                    if keep > 0 {
+                        let mut tail = Vec::with_capacity(keep);
+                        if bytes.len() >= keep {
+                            tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+                        } else {
+                            tail.extend_from_slice(
+                                &carry[carry.len() - (keep - bytes.len())..],
+                            );
+                            tail.extend_from_slice(bytes);
+                        }
+                        carry_start = offset + bytes.len() - keep;
+                        carry = tail;
                     }
                 }
-            }
-            for at in finder.find_iter(bytes) {
-                let position = offset + at;
-                if position >= next_allowed {
-                    found.push(position);
-                    next_allowed = position + needle.len();
+                if piece.source == Source::Original {
+                    self.release_mapped_range(piece.start + done, take);
                 }
+                offset += take;
+                done += take;
             }
-            let keep = (needle.len() - 1).min(carry.len() + bytes.len());
-            if keep > 0 {
-                let mut tail = Vec::with_capacity(keep);
-                if bytes.len() >= keep {
-                    tail.extend_from_slice(&bytes[bytes.len() - keep..]);
-                } else {
-                    tail.extend_from_slice(&carry[carry.len() - (keep - bytes.len())..]);
-                    tail.extend_from_slice(bytes);
-                }
-                carry_start = offset + bytes.len() - keep;
-                carry = tail;
-            }
-            offset += piece.length;
         }
-        found
     }
 
     /// Zero-based numbers of lines containing `needle`, ascending,
-    /// each line once: the log-filter index. Occurrences come from
-    /// [`PieceTable::find_all`]; mapping them to lines counts
-    /// newlines incrementally between consecutive matches, so the
-    /// whole filter is one pass over the document.
-    pub fn matching_lines(&mut self, needle: &str) -> Vec<usize> {
-        let positions = self.find_all(needle);
-        let mut lines = Vec::new();
+    /// each line once: the log-filter index. Matches stream in
+    /// and newlines count incrementally between consecutive
+    /// matches, so the whole filter is one pass holding only
+    /// the index itself, at four bytes per matching line.
+    pub fn matching_lines(&mut self, needle: &str) -> Vec<u32> {
+        let mut lines: Vec<u32> = Vec::new();
         let mut cursor = 0_usize;
         let mut line = 0_usize;
-        for position in positions {
-            line += self.count_newlines(cursor, position);
+        let pieces = &self.pieces;
+        let original = &self.original;
+        let add = &self.add;
+        self.for_each_match(needle, |position| {
+            line += count_newlines_in(pieces, original, add, cursor, position);
             cursor = position;
-            if lines.last() != Some(&line) {
-                lines.push(line);
+            let line32 = u32::try_from(line).unwrap_or(u32::MAX);
+            if lines.last() != Some(&line32) {
+                lines.push(line32);
             }
-        }
+        });
         lines
     }
 }
@@ -1072,6 +1128,38 @@ mod tests {
         let mut table = PieceTable::from_text("xxnee");
         table.insert(5, "dle yy needle").unwrap();
         assert_eq!(table.find_all("needle"), vec![2, 12]);
+    }
+
+    #[test]
+    fn validate_transaction_simulates_sequential_edits() {
+        let table = PieceTable::from_text("cat cat");
+        let good = [
+            Edit::Delete {
+                position: 0,
+                text: "cat".to_owned(),
+            },
+            Edit::Insert {
+                position: 0,
+                text: "dog".to_owned(),
+            },
+            Edit::Delete {
+                position: 4,
+                text: "cat".to_owned(),
+            },
+        ];
+        assert!(table.validate_transaction(&good));
+        let bad = [
+            Edit::Insert {
+                position: 0,
+                text: "dog ".to_owned(),
+            },
+            Edit::Delete {
+                position: 4,
+                text: "dog".to_owned(),
+            },
+        ];
+        assert!(!table.validate_transaction(&bad));
+        assert_eq!(table.text().unwrap(), "cat cat");
     }
 
     #[test]
