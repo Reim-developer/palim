@@ -33,6 +33,15 @@ and an append-only add buffer.
 | `find_all(needle)` | Byte positions of non-overlapping matches, including matches spanning piece boundaries. Pieces are searched in place with `memmem`; the document is never copied |
 | `matching_lines(needle)` | Ascending numbers of lines containing `needle`, each once: the log-filter index, computed in one pass |
 
+## `ByteSource`
+
+The trait behind the original buffer. `as_slice()` returns the source
+bytes; `release_range(start, length)` drops resident pages after a
+scan and defaults to a no-op. Implemented for `Vec<u8>` (owned
+buffers) and for the memory-mapped file type, whose implementation
+releases pages of large mappings so a full-document scan does not
+leave the file resident.
+
 ## `Edit`
 
 One primitive edit: `Insert { position, text }` or
