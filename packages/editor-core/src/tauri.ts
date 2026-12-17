@@ -16,12 +16,14 @@ import type {
   DirectoryListing,
   DocumentSummary,
   EncodingMode,
+  FilteredLine,
   FindResult,
   ReplaceResult,
   SettingsFile,
   SettingsFiles,
   SettingsScope,
   Stats,
+  TailPollResult,
 } from "./types";
 
 interface TauriBridge {
@@ -149,6 +151,27 @@ export function createTauriBackend(): TauriBackend {
       tracked(invoke<Stats>("save_as", { id, path })),
     find: (id: number, query: string) =>
       invoke<FindResult>("find", { id, query }),
+    setFilter: (id: number, query: string | null) =>
+      invoke<{ total: number }>("set_filter", { id, query }),
+    getFilteredLines: (id: number, startRow: number, count: number) =>
+      invoke<FilteredLine[]>("get_filtered_lines", { id, startRow, count }),
+    rowOfLine: (id: number, line: number) =>
+      invoke<number | null>("row_of_line", { id, line }),
+    async pollTail(id: number): Promise<TailPollResult> {
+      const result = await invoke<{
+        outcome: TailPollResult["outcome"];
+        stats: Stats;
+        appended_lines: number;
+        filter_total: number | null;
+      }>("poll_tail", { id });
+      upsert(result.stats);
+      return {
+        outcome: result.outcome,
+        stats: result.stats,
+        appendedLines: result.appended_lines,
+        filterTotal: result.filter_total,
+      };
+    },
     setEncoding: (id: number, encoding: string, mode: EncodingMode) =>
       tracked(invoke<Stats>("set_encoding", { id, encoding, mode })),
     setLineEnding: (id: number, lineEnding: string) =>

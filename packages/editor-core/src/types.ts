@@ -63,6 +63,22 @@ export interface FindResult {
 /** Alias that reads better next to the DOM lib's own names. */
 export type FindMatch = Match;
 
+/** One filtered row: original line number plus its text. */
+export interface FilteredLine {
+  line: number;
+  text: string;
+}
+
+/** Tail-follow poll outcome. `changed` means the file was not a
+ * clean append (or the backend has no file to follow). */
+export interface TailPollResult {
+  outcome: "unchanged" | "appended" | "changed";
+  stats: Stats;
+  appendedLines: number;
+  /** Matching-line count when a filter is active, else null. */
+  filterTotal: number | null;
+}
+
 export interface ReplaceResult {
   stats: Stats;
   replaced: number;
@@ -176,6 +192,19 @@ export interface Backend {
    * when another open document already owns the target. */
   saveAs(id: number, path: string): Promise<Stats>;
   find(id: number, query: string): Promise<FindResult>;
+  /** Cache a line filter backend-side; null clears it. Returns
+   * the matching-line count. The index never crosses IPC whole:
+   * rows are fetched with getFilteredLines. */
+  setFilter(id: number, query: string | null): Promise<{ total: number }>;
+  getFilteredLines(
+    id: number,
+    startRow: number,
+    count: number,
+  ): Promise<FilteredLine[]>;
+  /** Filter row of an original line, or null when filtered out. */
+  rowOfLine(id: number, line: number): Promise<number | null>;
+  /** Fold externally appended bytes into the document. */
+  pollTail(id: number): Promise<TailPollResult>;
   setEncoding(id: number, encoding: string, mode: EncodingMode): Promise<Stats>;
   setLineEnding(id: number, lineEnding: string): Promise<Stats>;
   replaceAll(id: number, query: string, replacement: string): Promise<ReplaceResult>;

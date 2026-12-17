@@ -117,6 +117,25 @@ describe("memory backend", () => {
     expect(matches[0]?.offset).toBe(7);
   });
 
+  it("filters lines by substring and reports rows", async () => {
+    const backend = createMemoryBackend([
+      { name: "app.log", path: "preview/app.log", text: "INFO a\nERROR b\nINFO c\nERROR d" },
+    ]);
+    const stats = await backend.activate(1);
+    expect(await backend.setFilter(stats.id, "ERROR")).toEqual({ total: 2 });
+    expect(await backend.getFilteredLines(stats.id, 0, 10)).toEqual([
+      { line: 1, text: "ERROR b" },
+      { line: 3, text: "ERROR d" },
+    ]);
+    expect(await backend.rowOfLine(stats.id, 3)).toBe(1);
+    expect(await backend.rowOfLine(stats.id, 2)).toBeNull();
+    const poll = await backend.pollTail(stats.id);
+    expect(poll.outcome).toBe("changed");
+    expect(poll.filterTotal).toBe(2);
+    await backend.setFilter(stats.id, null);
+    expect(await backend.rowOfLine(stats.id, 2)).toBe(2);
+  });
+
   it("replaces all occurrences as one undo step", async () => {
     const backend = createMemoryBackend(seed("foo foo\nfoo"));
     const result = await backend.replaceAll(firstId(backend), "foo", "bar");

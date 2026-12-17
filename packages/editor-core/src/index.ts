@@ -20,6 +20,7 @@ export type {
   Encoding,
   EncodingMode,
   FindMatch,
+  FilteredLine,
   FindResult,
   LineEnding,
   Match,
@@ -29,6 +30,7 @@ export type {
   SettingsFiles,
   SettingsScope,
   Stats,
+  TailPollResult,
 } from "./types";
 export { createMemoryBackend } from "./memory";
 export type { MemoryBackend, MemoryDocument } from "./memory";

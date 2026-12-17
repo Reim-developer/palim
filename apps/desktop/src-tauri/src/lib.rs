@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use palim_core::{Document, LineEnding, SettingsFile, SettingsScope, TextEncoding};
+use palim_core::{Document, LineEnding, SettingsFile, SettingsScope, TailPoll, TextEncoding};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -21,6 +21,10 @@ use tauri_plugin_dialog::DialogExt;
 struct OpenDocument {
     document: Document,
     untitled_name: Option<String>,
+    /// Cached line filter: query plus matching line numbers.
+    /// Kept in Rust so a broad filter over millions of lines
+    /// never crosses IPC as one array; rows fetch by window.
+    filter: Option<(String, Vec<usize>)>,
 }
 
 impl OpenDocument {
@@ -59,6 +63,7 @@ impl Documents {
             OpenDocument {
                 document,
                 untitled_name,
+                filter: None,
             },
         );
         self.order.push(id);
@@ -273,19 +278,10 @@ fn get_lines(
     count: usize,
 ) -> Result<Vec<String>, String> {
     with_document(&state, id, |open| {
-        let document = &mut open.document;
-        let total = document.table().line_count();
-        let mut lines = Vec::new();
-        for line in start..(start + count).min(total) {
-            lines.push(
-                document
-                    .table()
-                    .line_text(line)
-                    .map_err(|error| error.to_string())?
-                    .unwrap_or_default(),
-            );
-        }
-        Ok(lines)
+        open.document
+            .table()
+            .lines_text(start, count)
+            .map_err(|error| error.to_string())
     })
 }
 
@@ -300,6 +296,7 @@ fn insert_text(
 ) -> Result<Stats, String> {
     with_document(&state, id, |open| {
         let offset = offset_of(&mut open.document, line, column)?;
+        open.filter = None;
         open.document
             .insert(offset, text)
             .map_err(|error| error.to_string())?;
@@ -320,6 +317,7 @@ fn delete_range(
     with_document(&state, id, |open| {
         let start = offset_of(&mut open.document, start_line, start_column)?;
         let end = offset_of(&mut open.document, end_line, end_column)?;
+        open.filter = None;
         open.document
             .delete(start..end)
             .map_err(|error| error.to_string())?;
@@ -331,6 +329,7 @@ fn delete_range(
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn undo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
     with_document(&state, id, |open| {
+        open.filter = None;
         open.document.undo().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
     })
@@ -340,6 +339,7 @@ fn undo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn redo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
     with_document(&state, id, |open| {
+        open.filter = None;
         open.document.redo().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
     })
@@ -403,17 +403,7 @@ fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<FindResul
         let total = offsets.len();
         let mut matches = Vec::new();
         for offset in offsets.into_iter().take(FIND_LIMIT) {
-            // Binary search the line whose start is the greatest
-            // start not past the match offset.
-            let total = document.table().line_count();
-            let (mut low, mut high) = (0, total);
-            while low + 1 < high {
-                let mid = low + (high - low) / 2;
-                match document.table().line_start(mid) {
-                    Some(start) if start <= offset => low = mid,
-                    _ => high = mid,
-                }
-            }
+            let low = document.table().line_at_offset(offset);
             let line_start = document.table().line_start(low).unwrap_or(0);
             let column = document
                 .table()
@@ -488,6 +478,7 @@ fn replace_all(
     replacement: &str,
 ) -> Result<ReplaceResult, String> {
     with_document(&state, id, |open| {
+        open.filter = None;
         let replaced = open
             .document
             .replace_all(query, replacement)
@@ -495,6 +486,154 @@ fn replace_all(
         Ok(ReplaceResult {
             stats: stats(id, open),
             replaced,
+        })
+    })
+}
+
+/// Filter outcome: matching-line count.
+#[derive(Serialize)]
+pub struct FilterResult {
+    total: usize,
+}
+
+/// One filtered row: original line number plus its text.
+#[derive(Serialize)]
+pub struct FilteredLine {
+    line: usize,
+    text: String,
+}
+
+/// Caches a line filter for a document, or clears it with a null
+/// or empty query. The matching index stays in Rust.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn set_filter(
+    state: State<'_, EditorState>,
+    id: u64,
+    query: Option<String>,
+) -> Result<FilterResult, String> {
+    with_document(&state, id, |open| {
+        match query.filter(|query| !query.is_empty()) {
+            None => {
+                open.filter = None;
+                Ok(FilterResult {
+                    total: open.document.table().line_count(),
+                })
+            }
+            Some(query) => {
+                let lines = open.document.table().matching_lines(&query);
+                let total = lines.len();
+                open.filter = Some((query, lines));
+                Ok(FilterResult { total })
+            }
+        }
+    })
+}
+
+/// Filtered rows `[start_row, start_row + count)` for the
+/// virtual-scroll window.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn get_filtered_lines(
+    state: State<'_, EditorState>,
+    id: u64,
+    start_row: usize,
+    count: usize,
+) -> Result<Vec<FilteredLine>, String> {
+    with_document(&state, id, |open| {
+        let Some((_, lines)) = &open.filter else {
+            return Ok(Vec::new());
+        };
+        let wanted: Vec<usize> = lines
+            .iter()
+            .skip(start_row)
+            .take(count)
+            .copied()
+            .collect();
+        let mut rows = Vec::with_capacity(wanted.len());
+        for line in wanted {
+            rows.push(FilteredLine {
+                line,
+                text: open
+                    .document
+                    .table()
+                    .line_text(line)
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(rows)
+    })
+}
+
+/// Filter row of an original line, or null when filtered out.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn row_of_line(
+    state: State<'_, EditorState>,
+    id: u64,
+    line: usize,
+) -> Result<Option<usize>, String> {
+    with_document(&state, id, |open| {
+        Ok(match &open.filter {
+            None => Some(line),
+            Some((_, lines)) => lines.binary_search(&line).ok(),
+        })
+    })
+}
+
+/// Tail-follow poll outcome for the frontend.
+#[derive(Serialize)]
+pub struct TailPollDto {
+    outcome: String,
+    stats: Stats,
+    appended_lines: usize,
+    filter_total: Option<usize>,
+}
+
+/// Folds externally appended bytes into the document and extends
+/// an active filter over just the new lines.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn poll_tail(state: State<'_, EditorState>, id: u64) -> Result<TailPollDto, String> {
+    with_document(&state, id, |open| {
+        let old_lines = open.document.table().line_count();
+        let poll = open
+            .document
+            .poll_external_append()
+            .map_err(|error| error.to_string())?;
+        let (outcome, appended_lines) = match poll {
+            TailPoll::Unchanged => ("unchanged", 0),
+            TailPoll::Changed => ("changed", 0),
+            TailPoll::Appended { lines, .. } => {
+                if let Some((query, matched)) = &mut open.filter {
+                    /* The previously last line may have been
+                     * completed by the append; recheck from it.
+                     * Drop a stale entry for it first. */
+                    let from = old_lines.saturating_sub(1);
+                    while matched.last().is_some_and(|line| *line >= from) {
+                        matched.pop();
+                    }
+                    let total = open.document.table().line_count();
+                    let texts = open
+                        .document
+                        .table()
+                        .lines_text(from, total - from)
+                        .map_err(|error| error.to_string())?;
+                    for (index, text) in texts.iter().enumerate() {
+                        if text.contains(query.as_str()) {
+                            matched.push(from + index);
+                        }
+                    }
+                }
+                ("appended", lines)
+            }
+        };
+        Ok(TailPollDto {
+            outcome: outcome.to_owned(),
+            appended_lines,
+            filter_total: open.filter.as_ref().map(|(_, lines)| lines.len()),
+            stats: stats(id, open),
         })
     })
 }
@@ -781,6 +920,10 @@ pub fn run() {
             set_encoding,
             set_line_ending,
             replace_all,
+            set_filter,
+            get_filtered_lines,
+            row_of_line,
+            poll_tail,
             pick_open_file,
             pick_save_file,
             pick_open_directory,

@@ -33,6 +33,7 @@ import type {
   Encoding,
   EncodingMode,
   LineEnding,
+  FilteredLine,
   FindResult,
   Match,
   ReplaceResult,
@@ -41,6 +42,7 @@ import type {
   SettingsFiles,
   SettingsScope,
   Stats,
+  TailPollResult,
 } from "./types";
 
 /* Settings in the preview live in browser storage, not on a
@@ -97,6 +99,8 @@ export interface MemoryDocument extends DocumentSummary {
   lineEnding: LineEnding;
   /** Bytes as last opened or saved; reopen reinterprets these. */
   savedBytes: Uint8Array;
+  /** Cached filter index: query plus matching line numbers. */
+  filter: { query: string; lines: number[] } | null;
 }
 
 export interface MemoryBackend extends Backend {
@@ -138,6 +142,7 @@ export function createMemoryBackend(
     const doc = docs.find((entry) => entry.path === settingsPath(scope));
     if (doc) {
       doc.lines = text.split("\n");
+      doc.filter = null;
       doc.savedBytes = encodeText(text, "UTF-8");
       doc.dirty = false;
     }
@@ -221,6 +226,7 @@ export function createMemoryBackend(
     };
   };
   const snapshot = (doc: MemoryDocument): void => {
+    doc.filter = null;
     doc.undoStack.push(doc.lines.slice());
     if (doc.undoStack.length > 200) doc.undoStack.shift();
     doc.redoStack.length = 0;
@@ -249,6 +255,7 @@ export function createMemoryBackend(
       detection: init.detection ?? "valid UTF-8",
       decodeErrors: init.decodeErrors ?? false,
       lineEnding,
+      filter: null,
       savedBytes:
         init.savedBytes ??
         encodeText(
@@ -530,6 +537,50 @@ export function createMemoryBackend(
         lineStart += encodeText(text, "UTF-8").length + 1;
       });
       return { matches, total };
+    },
+    async setFilter(
+      id: number,
+      query: string | null,
+    ): Promise<{ total: number }> {
+      const doc = byId(id);
+      if (query === null || query === "") {
+        doc.filter = null;
+        return { total: doc.lines.length };
+      }
+      const lines: number[] = [];
+      doc.lines.forEach((text, line) => {
+        if (text.includes(query)) lines.push(line);
+      });
+      doc.filter = { query, lines };
+      return { total: lines.length };
+    },
+    async getFilteredLines(
+      id: number,
+      startRow: number,
+      count: number,
+    ): Promise<FilteredLine[]> {
+      const doc = byId(id);
+      if (!doc.filter) return [];
+      return doc.filter.lines
+        .slice(startRow, startRow + count)
+        .map((line) => ({ line, text: doc.lines[line] ?? "" }));
+    },
+    async rowOfLine(id: number, line: number): Promise<number | null> {
+      const doc = byId(id);
+      if (!doc.filter) return line;
+      const at = doc.filter.lines.indexOf(line);
+      return at === -1 ? null : at;
+    },
+    async pollTail(id: number): Promise<TailPollResult> {
+      /* No file exists behind a preview document; following is
+       * honestly unavailable, never simulated. */
+      const doc = byId(id);
+      return {
+        outcome: "changed",
+        stats: stats(doc),
+        appendedLines: 0,
+        filterTotal: doc.filter ? doc.filter.lines.length : null,
+      };
     },
     pickOpenFile(): Promise<Stats | null> {
       /* The preview has no filesystem path to hand back, so the
