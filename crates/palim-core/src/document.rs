@@ -4,8 +4,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::buffer::{Edit, PieceTable};
+use crate::encoding::{detect, Detection, LineEnding, TextEncoding};
 use crate::error::Result;
 use crate::journal::Journal;
+
+/// Bytes sampled from the head of a file for encoding detection.
+const DETECTION_SAMPLE: usize = 256 * 1024;
 
 /// What journal recovery found when a document was opened.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,6 +36,11 @@ pub struct Document {
     path: PathBuf,
     recovery: Recovery,
     dirty: bool,
+    encoding: TextEncoding,
+    detection: Detection,
+    decode_errors: bool,
+    line_ending: LineEnding,
+    saved_line_ending: LineEnding,
 }
 
 impl Document {
@@ -44,26 +53,39 @@ impl Document {
         PathBuf::from(name)
     }
 
-    /// Opens the document at `path`, memory-mapping its content and
-    /// replaying any journal left by a previous session. A missing file
-    /// opens as an empty document that will be created on save.
+    /// Opens the document at `path`, detecting its encoding,
+    /// memory-mapping plain UTF-8 content (other encodings are
+    /// transcoded to UTF-8 in memory), and replaying any journal
+    /// left by a previous session. A missing file opens as an empty
+    /// UTF-8 document that will be created on save.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the file or journal cannot be read.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    /// Opens the document at `path` interpreting its bytes as
+    /// `encoding`, whatever detection would have guessed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the file or journal cannot be read.
+    pub fn open_with_encoding(path: &Path, encoding: TextEncoding) -> Result<Self> {
+        Self::open_inner(path, Some(encoding))
+    }
+
+    fn open_inner(path: &Path, forced: Option<TextEncoding>) -> Result<Self> {
         let journal_path = Self::journal_path_for(path);
         let replay = Journal::replay(&journal_path)?;
-        let mut table = if path.exists() {
-            PieceTable::open_mapped(path)?
-        } else {
-            PieceTable::from_bytes(Vec::new())
-        };
+        let (mut table, encoding, detection, decode_errors) = load(path, forced)?;
         let transactions = replay.transactions.len();
         for edits in &replay.transactions {
             table.apply_transaction(edits);
         }
         let journal = Journal::open(&journal_path)?;
+        let line_ending = detect_line_ending(&table);
         Ok(Self {
             table,
             journal,
@@ -73,7 +95,117 @@ impl Document {
                 torn_tail: replay.torn_tail,
             },
             dirty: transactions > 0,
+            encoding,
+            detection,
+            decode_errors,
+            line_ending,
+            saved_line_ending: line_ending,
         })
+    }
+
+    /// Encoding the document will be saved in.
+    #[must_use]
+    pub const fn encoding(&self) -> TextEncoding {
+        self.encoding
+    }
+
+    /// How the encoding was decided: byte order mark, valid UTF-8,
+    /// heuristic guess, or explicit user choice.
+    #[must_use]
+    pub const fn detection(&self) -> Detection {
+        self.detection
+    }
+
+    /// Whether decoding replaced invalid sequences with U+FFFD.
+    /// Saving such a document does not reproduce the original bytes.
+    #[must_use]
+    pub const fn had_decode_errors(&self) -> bool {
+        self.decode_errors
+    }
+
+    /// Converts the document to `encoding` on the next save. The
+    /// text itself is unchanged; only its on-disk representation
+    /// changes. Marks the document dirty when the encoding changes.
+    pub fn set_encoding(&mut self, encoding: TextEncoding) {
+        if encoding != self.encoding {
+            self.encoding = encoding;
+            self.detection = Detection::UserSpecified;
+            self.dirty = true;
+        }
+    }
+
+    /// Re-reads the file from disk interpreting its bytes as
+    /// `encoding`, discarding unsaved edits and the journal. This
+    /// is the recovery path when detection guessed wrong: the
+    /// journaled edits were positions in the old interpretation and
+    /// cannot be replayed into the new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the file cannot be read or the
+    /// journal cannot be checkpointed.
+    pub fn reopen_with_encoding(&mut self, encoding: TextEncoding) -> Result<()> {
+        let (table, encoding, detection, decode_errors) = load(&self.path, Some(encoding))?;
+        self.journal.checkpoint()?;
+        self.line_ending = detect_line_ending(&table);
+        self.saved_line_ending = self.line_ending;
+        self.table = table;
+        self.encoding = encoding;
+        self.detection = detection;
+        self.decode_errors = decode_errors;
+        self.recovery = Recovery::default();
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Line ending style the document will be saved with.
+    #[must_use]
+    pub const fn line_ending(&self) -> LineEnding {
+        self.line_ending
+    }
+
+    /// Converts line endings to `line_ending` on the next save.
+    pub fn set_line_ending(&mut self, line_ending: LineEnding) {
+        if line_ending != self.line_ending {
+            self.line_ending = line_ending;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces every non-overlapping occurrence of `needle` with
+    /// `replacement` as one journaled transaction, so one undo
+    /// restores the whole document. Returns the replacement count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if journaling fails; nothing is applied.
+    pub fn replace_all(&mut self, needle: &str, replacement: &str) -> Result<usize> {
+        let positions = self.table.find_all(needle);
+        if positions.is_empty() {
+            return Ok(0);
+        }
+        let mut edits = Vec::with_capacity(positions.len() * 2);
+        let (mut added, mut removed) = (0usize, 0usize);
+        for position in &positions {
+            // Sequential edits shift later positions by the net
+            // length change of earlier replacements.
+            let at = position + added - removed;
+            edits.push(Edit::Delete {
+                position: at,
+                text: needle.to_owned(),
+            });
+            if !replacement.is_empty() {
+                edits.push(Edit::Insert {
+                    position: at,
+                    text: replacement.to_owned(),
+                });
+            }
+            added += replacement.len();
+            removed += needle.len();
+        }
+        let count = positions.len();
+        self.apply_transaction(&edits)?;
+        Ok(count)
     }
 
     /// Path of the document file.
@@ -206,6 +338,20 @@ impl Document {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        // Encode before touching the file: an unmappable character
+        // must fail the save with the original and journal intact.
+        let encoded = if self.encoding.is_plain_utf8() && self.line_ending == self.saved_line_ending
+        {
+            None
+        } else {
+            let text = self.table.text()?;
+            let text = if self.line_ending == self.saved_line_ending {
+                text
+            } else {
+                self.line_ending.apply(&text)
+            };
+            Some(self.encoding.encode(&text)?)
+        };
         fs::create_dir_all(&directory)?;
         let temp_path = directory.join(format!(".palim-save-{}", std::process::id()));
         {
@@ -214,7 +360,10 @@ impl Document {
                 .create(true)
                 .truncate(true)
                 .open(&temp_path)?;
-            self.table.write_to(&mut temp)?;
+            match &encoded {
+                Some(bytes) => temp.write_all(bytes)?,
+                None => self.table.write_to(&mut temp)?,
+            }
             temp.flush()?;
             temp.sync_data()?;
         }
@@ -222,8 +371,59 @@ impl Document {
         sync_directory(&directory)?;
         self.journal.checkpoint()?;
         self.dirty = false;
+        self.saved_line_ending = self.line_ending;
         Ok(())
     }
+}
+
+/// Loads a file into a piece table of UTF-8 text. Plain UTF-8
+/// stays memory-mapped; anything else is read and transcoded.
+fn load(
+    path: &Path,
+    forced: Option<TextEncoding>,
+) -> Result<(PieceTable, TextEncoding, Detection, bool)> {
+    if !path.exists() {
+        return Ok((
+            PieceTable::from_bytes(Vec::new()),
+            forced.unwrap_or(TextEncoding::Utf8),
+            forced.map_or_else(|| Detection::ValidUtf8, |_| Detection::UserSpecified),
+            false,
+        ));
+    }
+    let (encoding, detection) = if let Some(encoding) = forced {
+        (encoding, Detection::UserSpecified)
+    } else {
+        use std::io::Read;
+        let mut sample = Vec::new();
+        File::open(path)?
+            .take(DETECTION_SAMPLE as u64)
+            .read_to_end(&mut sample)?;
+        detect(&sample)
+    };
+    if encoding.is_plain_utf8() && forced.is_none() {
+        return Ok((PieceTable::open_mapped(path)?, encoding, detection, false));
+    }
+    let bytes = fs::read(path)?;
+    let (text, decode_errors) = encoding.decode(&bytes);
+    Ok((
+        PieceTable::from_bytes(text.into_bytes()),
+        encoding,
+        detection,
+        decode_errors,
+    ))
+}
+
+/// Dominant line ending in the head of the document.
+fn detect_line_ending(table: &PieceTable) -> LineEnding {
+    let sample = table.len().min(64 * 1024);
+    let mut end = sample;
+    while end > 0 {
+        if let Ok(text) = table.text_range(0..end) {
+            return LineEnding::detect(&text);
+        }
+        end -= 1;
+    }
+    LineEnding::Lf
 }
 
 fn sync_directory(directory: &Path) -> Result<()> {
@@ -269,6 +469,63 @@ mod tests {
         let mut document = Document::open(&path).unwrap();
         assert_eq!(document.recovery().transactions, 0);
         assert_eq!(document.table().text().unwrap(), "hello world");
+    }
+
+    #[test]
+    fn utf16_file_opens_edits_and_saves_as_utf16() {
+        let path = temp_document("utf16");
+        fs::write(&path, TextEncoding::Utf16Le.encode("chào").unwrap()).unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.encoding(), TextEncoding::Utf16Le);
+        assert_eq!(document.detection(), Detection::ByteOrderMark);
+        assert_eq!(document.table().text().unwrap(), "chào");
+        let end = document.len();
+        document.insert(end, "!").unwrap();
+        document.save().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(TextEncoding::Utf16Le.decode(&bytes).0, "chào!");
+    }
+
+    #[test]
+    fn legacy_bytes_fall_back_and_reopen_reinterprets() {
+        let path = temp_document("legacy");
+        // "tiếng" in Windows-1258 is not valid UTF-8.
+        let bytes = TextEncoding::Windows1258.encode("tiếng Việt").unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.detection(), Detection::Heuristic);
+        document
+            .reopen_with_encoding(TextEncoding::Windows1258)
+            .unwrap();
+        assert_eq!(document.table().text().unwrap(), "tiếng Việt");
+        assert!(!document.is_dirty());
+    }
+
+    #[test]
+    fn convert_encoding_and_line_ending_on_save() {
+        let path = temp_document("convert");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.line_ending(), LineEnding::Lf);
+        document.set_encoding(TextEncoding::Utf8Bom);
+        document.set_line_ending(LineEnding::CrLf);
+        assert!(document.is_dirty());
+        document.save().unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"\xef\xbb\xbfone\r\ntwo\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step() {
+        let path = temp_document("replace");
+        fs::write(&path, "cat cat cat").unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.replace_all("cat", "dog").unwrap(), 3);
+        assert_eq!(document.table().text().unwrap(), "dog dog dog");
+        assert!(document.undo().unwrap());
+        assert_eq!(document.table().text().unwrap(), "cat cat cat");
     }
 
     #[test]

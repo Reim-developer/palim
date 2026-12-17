@@ -34,6 +34,12 @@ pub enum Error {
     InvalidUtf8,
     /// A value does not fit the journal record format.
     RecordTooLarge,
+    /// The document contains characters the target encoding cannot
+    /// represent; saving would lose them.
+    Unmappable {
+        /// Label of the target encoding.
+        encoding: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -57,6 +63,12 @@ impl fmt::Display for Error {
             }
             Self::InvalidUtf8 => write!(f, "document bytes are not valid UTF-8"),
             Self::RecordTooLarge => write!(f, "edit does not fit the journal record format"),
+            Self::Unmappable { encoding } => {
+                write!(
+                    f,
+                    "document contains characters {encoding} cannot represent"
+                )
+            }
         }
     }
 }

@@ -21,10 +21,12 @@
 
 mod buffer;
 mod document;
+mod encoding;
 mod error;
 mod journal;
 
 pub use buffer::{Edit, PieceTable};
 pub use document::{Document, Recovery};
+pub use encoding::{detect, Detection, LineEnding, TextEncoding};
 pub use error::{Error, Result};
 pub use journal::{Journal, Replay};
