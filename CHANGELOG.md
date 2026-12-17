@@ -39,3 +39,9 @@
   queries for Python, JavaScript, and TypeScript/TSX, replacing
   regex tinting for those languages. Grammars are shared with
   the outline and load lazily as WASM assets.
+- Huge-log support: sparse line index with incremental updates
+  (index memory proportional to bytes, not lines), in-place
+  memmem search without copying the document, a read-only line
+  filter with original line numbers (Ctrl+Shift+L), and tail
+  following that folds in only appended bytes. Word motion
+  fetches a window around the cursor instead of the document.

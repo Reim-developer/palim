@@ -26,8 +26,12 @@ and an append-only add buffer.
 | `peek_undo()`, `peek_redo()` | Effective edits an undo or redo would apply, without applying them |
 | `bytes_range(range)`, `text_range(range)`, `text()` | Materialize a range or the whole document |
 | `write_to(writer)` | Stream the document piece by piece |
-| `line_count()`, `line_range(line)`, `line_text(line)`, `line_start(line)` | Line index, built on demand and invalidated by edits; an empty document is one empty line and a trailing newline adds a final empty line; line text excludes the newline |
-| `find_all(needle)` | Byte positions of non-overlapping matches, including matches spanning piece boundaries |
+| `line_count()`, `line_range(line)`, `line_text(line)`, `line_start(line)`, `line_at_offset(offset)` | Sparse line index: checkpoints every 64 KiB, built on demand with a SIMD newline scan and updated incrementally by edits, so index memory is O(bytes / 64 KiB), not O(lines). An empty document is one empty line and a trailing newline adds a final empty line; line text excludes the newline |
+| `lines_text(start, count)` | A window of lines in one sequential pass: the virtual-scroll fetch |
+| `append_external(text)` | Append text that arrived from outside the editor, without recording undo |
+| `line_index_checkpoints()` | Checkpoint count of the built index, for verifying its memory bound |
+| `find_all(needle)` | Byte positions of non-overlapping matches, including matches spanning piece boundaries. Pieces are searched in place with `memmem`; the document is never copied |
+| `matching_lines(needle)` | Ascending numbers of lines containing `needle`, each once: the log-filter index, computed in one pass |
 
 ## `Edit`
 
@@ -74,6 +78,7 @@ before then.
 | `undo()`, `redo()` | Journal the effective inverse or forward edits, then apply |
 | `save()` | Atomic save: temporary file, flush, rename, directory flush, journal checkpoint. `NoPath` while untitled |
 | `save_as(path)` | Atomic save under `path` and bind to it; journaling moves to the new path, old and stale target journals are checkpointed |
+| `poll_external_append()` | Tail following: fold externally appended plain-UTF-8 bytes into a clean document, reading only the new bytes. Returns `TailPoll::Unchanged`, `Appended { bytes, lines }`, or `Changed` when the file is not a clean append; a trailing partial UTF-8 character waits for the next poll |
 | `discard_journal()` | Checkpoint the journal without saving, so reopening does not recover unsaved edits |
 | `recovery()`, `is_dirty()`, `has_journaled_edits()`, `exists_on_disk()`, `detection_label()`, `path()`, `is_untitled()`, `len()`, `is_empty()`, `table()` | State accessors; `path()` is `None` while untitled |
 

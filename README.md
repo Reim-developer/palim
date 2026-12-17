@@ -18,6 +18,7 @@ checkpoints the journal.
 | Save | Temporary file in the same directory, flush, atomic rename, directory flush, journal checkpoint |
 | Documents | Multiple open documents with independent journals and undo histories, addressed by id; untitled documents start journaling at their first save-as; closing a dirty tab asks Save / Don't Save / Cancel |
 | Rendering | Virtualized line window; the webview never holds the whole document |
+| Huge logs | Sparse line index (a checkpoint every 64 KiB, updated incrementally by edits), in-place `memmem` search, a line filter whose index stays in Rust (Ctrl+Shift+L), and tail following that reads only appended bytes (View menu, or Space T in Normal mode) |
 | Settings | JSONC documents (comments, trailing commas): user `~/.palim/settings.json`, workspace `<workspace>/.palim/settings.json` overriding user; schema diagnostics underline typos with suggestions |
 | Encoding | Detected on open (byte order mark, valid UTF-8, or a stated heuristic); UTF-8/16/32, Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR. Non-UTF-8 files transcode to UTF-8 in memory and encode back on save; unmappable characters fail the save instead of being substituted |
 
@@ -44,6 +45,7 @@ Build and test the engine:
 ```sh
 cargo test -p palim-core
 cargo run -p palim-core --example edit_and_recover
+cargo run --release -p palim-core --example huge_log -- 256
 ```
 
 Run the desktop application:
