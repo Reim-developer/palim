@@ -408,4 +408,45 @@ describe("memory backend file operations", () => {
     const listing = await backend.listDirectory("palim");
     expect(listing.entries.map((entry) => entry.name)).toContain("inner.txt");
   });
+
+  it("searches the folder tree respecting ignore files", async () => {
+    const backend = createMemoryBackend();
+    await backend.importFiles("proj", [
+      { path: ".gitignore", file: new File(["ignored.txt\nbuild/\n"], ".gitignore") },
+      { path: "src/main.ts", file: new File(["const needle = 1;\n"], "main.ts") },
+      { path: "notes.md", file: new File(["a needle here\n"], "notes.md") },
+      { path: "ignored.txt", file: new File(["needle ignored\n"], "ignored.txt") },
+      { path: "build/out.txt", file: new File(["needle built\n"], "out.txt") },
+      { path: ".hidden.txt", file: new File(["needle hidden\n"], ".hidden.txt") },
+    ]);
+    const result = await backend.searchFolder("proj", "needle", {
+      caseSensitive: false,
+      wholeWord: false,
+    });
+    expect(result.total).toBe(3);
+    expect(result.files).toBe(3);
+    expect(result.matches.map((match) => match.relativePath)).toEqual([
+      ".hidden.txt",
+      "notes.md",
+      "src/main.ts",
+    ]);
+  });
+
+  it("folder search sees unsaved edits, not the saved file", async () => {
+    const backend = createMemoryBackend(seed("saved needle\n"));
+    const stats = await backend.open("palim/note.md");
+    await backend.insert(stats.id, 0, 0, "unsaved ");
+    const result = await backend.searchFolder("palim", "unsaved", {
+      caseSensitive: true,
+      wholeWord: false,
+    });
+    expect(result.total).toBe(1);
+    expect(result.matches[0]?.preview).toBe("unsaved saved needle");
+    await expect(
+      backend.searchFolder("missing", "x", {
+        caseSensitive: true,
+        wholeWord: false,
+      }),
+    ).rejects.toThrow("is not a directory");
+  });
 });

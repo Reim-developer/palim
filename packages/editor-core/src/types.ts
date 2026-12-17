@@ -184,6 +184,42 @@ export type Encoding = (typeof ENCODINGS)[number];
 /** Find results are capped here; the UI reports truncation. */
 export const FIND_LIMIT = 1000;
 
+/** Folder-search matches returned per search; totals stay true. */
+export const FOLDER_SEARCH_LIMIT = 2000;
+
+/** Literal folder-search options. Case folding is ASCII-only
+ * in both backends, so positions stay exact. */
+export interface FolderSearchOptions {
+  caseSensitive: boolean;
+  wholeWord: boolean;
+}
+
+/** One match in one file of the searched folder. */
+export interface FolderMatch {
+  path: string;
+  /** Path relative to the searched root, "/" separated. */
+  relativePath: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  /** The matching line, trimmed and windowed when long. */
+  preview: string;
+  /** Character offset of the match inside `preview`. */
+  previewColumn: number;
+}
+
+/** Folder-search outcome: capped matches, true totals. */
+export interface FolderSearchResult {
+  matches: FolderMatch[];
+  total: number;
+  /** Files with at least one match. */
+  files: number;
+  truncated: boolean;
+  /** Files skipped for size or read errors. Binary files are
+   * excluded silently: they are not text. */
+  skippedFiles: number;
+}
+
 /** Language-server state for one document. `unsupported` means
  * no server owns this file type; `unavailable` carries the
  * install hint in `message`. */
@@ -261,6 +297,16 @@ export interface Backend {
    * when another open document already owns the target. */
   saveAs(id: number, path: string): Promise<Stats>;
   find(id: number, query: string): Promise<FindResult>;
+  /** Literal search across a folder tree, respecting ignore
+   * files. Dirty open documents under the root are searched
+   * from memory, so unsaved edits are what results describe.
+   * The desktop walks and matches in Rust; the preview
+   * searches its virtual tree. */
+  searchFolder(
+    root: string,
+    query: string,
+    options: FolderSearchOptions,
+  ): Promise<FolderSearchResult>;
   /** Cache a line filter backend-side; null clears it. Returns
    * the matching-line count. The index never crosses IPC whole:
    * rows are fetched with getFilteredLines. */

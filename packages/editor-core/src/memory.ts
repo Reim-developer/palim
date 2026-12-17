@@ -15,6 +15,11 @@
  * status bar says so. */
 
 import { SETTINGS_TEMPLATE } from "@palim/settings";
+import ignore from "ignore";
+import type { Ignore } from "ignore";
+
+import { searchEntries } from "./folder-search";
+import type { FolderSearchEntry } from "./folder-search";
 
 import {
   applyLineEnding,
@@ -37,6 +42,8 @@ import type {
   LineEnding,
   FilteredLine,
   FindResult,
+  FolderSearchOptions,
+  FolderSearchResult,
   ImageData,
   Match,
   ReplaceResult,
@@ -791,6 +798,102 @@ export function createMemoryBackend(
         lineStart += utf8Length(text) + 1;
       });
       return { matches, total };
+    },
+    async searchFolder(
+      root: string,
+      query: string,
+      options: FolderSearchOptions,
+    ): Promise<FolderSearchResult> {
+      const empty: FolderSearchResult = {
+        matches: [],
+        total: 0,
+        files: 0,
+        truncated: false,
+        skippedFiles: 0,
+      };
+      if (!query) return empty;
+      const prefix = `${root}/`;
+      const known =
+        root === workspaceRoot ||
+        virtualDirectories.has(root) ||
+        [...virtualFiles.keys()].some((path) => path.startsWith(prefix)) ||
+        docs.some((doc) => doc.path?.startsWith(prefix));
+      if (!known) throw new Error(`${root} is not a directory`);
+      /* Ignore files anywhere in the tree, matched with the
+       * `ignore` package (gitignore semantics). The deepest
+       * matcher that decides a path wins, as in git. */
+      interface Matcher {
+        dir: string;
+        matcher: Ignore;
+      }
+      const matchers: Matcher[] = [];
+      for (const [path, file] of virtualFiles) {
+        if (!path.startsWith(prefix)) continue;
+        const name = nameOf(path);
+        if (name !== ".gitignore" && name !== ".ignore") continue;
+        if (typeof file.arrayBuffer !== "function") continue;
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const { encoding } = detectEncodingInfo(bytes);
+        const { text } = decodeBytes(bytes, encoding);
+        const dir = path.slice(prefix.length, path.length - name.length - 1);
+        matchers.push({ dir, matcher: ignore().add(text) });
+      }
+      matchers.sort((a, b) => b.dir.length - a.dir.length);
+      const isIgnored = (relativePath: string): boolean => {
+        if (relativePath.split("/").includes(".git")) return true;
+        if (relativePath.endsWith(".palim-journal")) return true;
+        for (const { dir, matcher } of matchers) {
+          const sub =
+            dir === ""
+              ? relativePath
+              : relativePath.startsWith(`${dir}/`)
+                ? relativePath.slice(dir.length + 1)
+                : null;
+          if (!sub) continue;
+          const verdict = matcher.test(sub);
+          if (verdict.ignored) return true;
+          if (verdict.unignored) return false;
+        }
+        return false;
+      };
+      /* Open documents are searched from memory, dirty or not,
+       * so unsaved edits are what results describe; their
+       * virtual files are skipped. */
+      const entries: FolderSearchEntry[] = [];
+      const openPaths = new Set<string>();
+      for (const doc of docs) {
+        if (!doc.path?.startsWith(prefix) || doc.kind === "image") continue;
+        openPaths.add(doc.path);
+        const relativePath = doc.path.slice(prefix.length);
+        if (isIgnored(relativePath)) continue;
+        entries.push({
+          path: doc.path,
+          relativePath,
+          text: doc.lines.join("\n"),
+        });
+      }
+      let skippedFiles = 0;
+      const candidates = [...virtualFiles.entries()]
+        .filter(([path]) => path.startsWith(prefix) && !openPaths.has(path))
+        .sort(([a], [b]) => a.localeCompare(b));
+      for (const [path, file] of candidates) {
+        const relativePath = path.slice(prefix.length);
+        if (isIgnored(relativePath)) continue;
+        if (typeof file.arrayBuffer !== "function") continue;
+        if (file.size > 64 * 1024 * 1024) {
+          skippedFiles += 1;
+          continue;
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const { encoding } = detectEncodingInfo(bytes);
+        const wide =
+          encoding.startsWith("UTF-16") || encoding.startsWith("UTF-32");
+        if (!wide && bytes.subarray(0, 8192).includes(0)) continue;
+        const { text } = decodeBytes(bytes, encoding);
+        entries.push({ path, relativePath, text });
+      }
+      const result = searchEntries(entries, query, options);
+      return { ...result, skippedFiles };
     },
     async setFilter(
       id: number,

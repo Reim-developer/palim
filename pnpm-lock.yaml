@@ -78,6 +78,9 @@ importers:
       crc-32:
         specifier: ^1.2.2
         version: 1.2.2
+      ignore:
+        specifier: ^7.0.18
+        version: 7.0.18
       windows-1258:
         specifier: ^3.0.4
         version: 3.0.4
@@ -596,6 +599,10 @@ packages:
 
   fzf@0.5.2:
     resolution: {integrity: sha512-Tt4kuxLXFKHy8KT40zwsUPUkg1CrsgY25FxA2U/j/0WgEDCk3ddc/zLTCCcbSHX9FcKtLuVaDGtGE/STWC+j3Q==}
+
+  ignore@7.0.18:
+    resolution: {integrity: sha512-bI/oTzsM5+A0ZoAToYlhqkGAsbmxf8P2umUxhZXW12h2OzBYmy5BqRITFzd7FIzbS7fK15X4t6JmyzXgzdel+g==}
+    engines: {node: '>= 4'}
 
   is-reference@3.0.3:
     resolution: {integrity: sha512-ixkJoqQvAP88E6wLydLGGqCJsrFUnqoH6HnaczB8XmDH1oaWU+xxdptvikTgaEhtZ53Ky6YXiBuUI2WXLMCwjw==}
@@ -1212,6 +1219,8 @@ snapshots:
     optional: true
 
   fzf@0.5.2: {}
+
+  ignore@7.0.18: {}
 
   is-reference@3.0.3:
     dependencies:

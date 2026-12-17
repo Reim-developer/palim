@@ -17,6 +17,9 @@ import type {
   EncodingMode,
   FilteredLine,
   FindResult,
+  FolderMatch,
+  FolderSearchOptions,
+  FolderSearchResult,
   ImageData,
   LspCompletion,
   LspDiagnostic,
@@ -172,6 +175,48 @@ export function createTauriBackend(): TauriBackend {
       tracked(invoke<Stats>("save_as", { id, path })),
     find: (id: number, query: string) =>
       invoke<FindResult>("find", { id, query }),
+    async searchFolder(
+      root: string,
+      query: string,
+      options: FolderSearchOptions,
+    ): Promise<FolderSearchResult> {
+      const raw = await invoke<{
+        matches: {
+          path: string;
+          relative_path: string;
+          line: number;
+          column: number;
+          end_column: number;
+          preview: string;
+          preview_column: number;
+        }[];
+        total: number;
+        files: number;
+        truncated: boolean;
+        skipped_files: number;
+      }>("search_folder", {
+        root,
+        query,
+        caseSensitive: options.caseSensitive,
+        wholeWord: options.wholeWord,
+      });
+      const matches: FolderMatch[] = raw.matches.map((match) => ({
+        path: match.path,
+        relativePath: match.relative_path,
+        line: match.line,
+        column: match.column,
+        endColumn: match.end_column,
+        preview: match.preview,
+        previewColumn: match.preview_column,
+      }));
+      return {
+        matches,
+        total: raw.total,
+        files: raw.files,
+        truncated: raw.truncated,
+        skippedFiles: raw.skipped_files,
+      };
+    },
     setFilter: (id: number, query: string | null) =>
       invoke<{ total: number }>("set_filter", { id, query }),
     getFilteredLines: (id: number, startRow: number, count: number) =>

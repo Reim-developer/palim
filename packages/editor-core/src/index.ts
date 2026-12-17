@@ -11,7 +11,7 @@ import { createMemoryBackend } from "./memory";
 import { createTauriBackend, hasTauri } from "./tauri";
 import type { Backend } from "./types";
 
-export { ENCODINGS, FIND_LIMIT } from "./types";
+export { ENCODINGS, FIND_LIMIT, FOLDER_SEARCH_LIMIT } from "./types";
 export type {
   Backend,
   DirectoryEntry,
@@ -23,6 +23,9 @@ export type {
   FindMatch,
   FilteredLine,
   FindResult,
+  FolderMatch,
+  FolderSearchOptions,
+  FolderSearchResult,
   ImageData,
   LineEnding,
   LspCompletion,

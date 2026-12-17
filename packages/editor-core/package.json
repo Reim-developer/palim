@@ -4,6 +4,7 @@
         "@palim/settings": "workspace:*",
         "@tauri-apps/api": "^2.13.0",
         "crc-32": "^1.2.2",
+        "ignore": "^7.0.18",
         "windows-1258": "^3.0.4"
     },
     "exports": {
