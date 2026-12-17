@@ -8,6 +8,8 @@
 //! open activates the existing document instead of opening a second
 //! copy, which would fight over the same journal.
 
+mod lsp;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -93,6 +95,7 @@ impl Documents {
 #[derive(Default)]
 pub struct EditorState {
     documents: Mutex<Documents>,
+    lsp: std::sync::Arc<lsp::LspManager>,
 }
 
 /// Document statistics returned to the frontend.
@@ -186,6 +189,32 @@ fn with_document<T>(
     result
 }
 
+/// Snapshot of a document for the language server, or `None`
+/// while it is untitled (no path, no language).
+fn lsp_snapshot(state: &State<'_, EditorState>, id: u64) -> Option<lsp::Snapshot> {
+    let mut documents = lock(state).ok()?;
+    let snapshot = documents.by_id.get_mut(&id).and_then(|open| {
+        let path = open.document.path()?.to_path_buf();
+        let text = open.document.table().text().ok()?;
+        Some(lsp::Snapshot { path, text })
+    });
+    drop(documents);
+    snapshot
+}
+
+/// Syncs a document to its language server off the command
+/// thread: first spawn plus initialize can take seconds, and an
+/// edit must never wait on it. Failures surface through
+/// `lsp_status`, not as edit errors.
+fn lsp_sync_async(state: &State<'_, EditorState>, id: u64) {
+    if let Some(snapshot) = lsp_snapshot(state, id) {
+        let manager = std::sync::Arc::clone(&state.lsp);
+        std::thread::spawn(move || {
+            let _ = manager.sync(&snapshot);
+        });
+    }
+}
+
 /// Byte offset of (line, character column), clamped to the line.
 fn offset_of(document: &mut Document, line: usize, column: usize) -> Result<usize, String> {
     let range = document
@@ -210,11 +239,17 @@ fn open_document(state: State<'_, EditorState>, path: &str) -> Result<Stats, Str
     let path = Path::new(path);
     let mut documents = lock(&state)?;
     if let Some(id) = documents.id_for_path(path) {
-        return Ok(stats(id, documents.get_mut(id)?));
+        let result = stats(id, documents.get_mut(id)?);
+        drop(documents);
+        lsp_sync_async(&state, id);
+        return Ok(result);
     }
     let document = Document::open(path).map_err(|error| error.to_string())?;
     let id = documents.insert(document, None);
-    Ok(stats(id, documents.get_mut(id)?))
+    let result = stats(id, documents.get_mut(id)?);
+    drop(documents);
+    lsp_sync_async(&state, id);
+    Ok(result)
 }
 
 /// Creates a new untitled document.
@@ -262,10 +297,17 @@ fn close_document(
             .discard_journal()
             .map_err(|error| error.to_string())?;
     }
+    let closed_path = documents
+        .by_id
+        .get(&id)
+        .and_then(|open| open.document.path().map(Path::to_path_buf));
     documents.by_id.remove(&id);
     documents.order.retain(|open_id| *open_id != id);
     let result = summaries(&documents);
     drop(documents);
+    if let Some(path) = closed_path {
+        state.lsp.closed(&path);
+    }
     Ok(result)
 }
 
@@ -294,14 +336,18 @@ fn insert_text(
     column: usize,
     text: &str,
 ) -> Result<Stats, String> {
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         let offset = offset_of(&mut open.document, line, column)?;
         open.filter = None;
         open.document
             .insert(offset, text)
             .map_err(|error| error.to_string())?;
         Ok(stats(id, open))
-    })
+    });
+    if result.is_ok() {
+        lsp_sync_async(&state, id);
+    }
+    result
 }
 
 #[tauri::command]
@@ -314,7 +360,7 @@ fn delete_range(
     end_line: usize,
     end_column: usize,
 ) -> Result<Stats, String> {
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         let start = offset_of(&mut open.document, start_line, start_column)?;
         let end = offset_of(&mut open.document, end_line, end_column)?;
         open.filter = None;
@@ -322,36 +368,55 @@ fn delete_range(
             .delete(start..end)
             .map_err(|error| error.to_string())?;
         Ok(stats(id, open))
-    })
+    });
+    if result.is_ok() {
+        lsp_sync_async(&state, id);
+    }
+    result
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn undo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         open.filter = None;
         open.document.undo().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
-    })
+    });
+    if result.is_ok() {
+        lsp_sync_async(&state, id);
+    }
+    result
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn redo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         open.filter = None;
         open.document.redo().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
-    })
+    });
+    if result.is_ok() {
+        lsp_sync_async(&state, id);
+    }
+    result
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn save(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         open.document.save().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
-    })
+    });
+    if let Ok(saved) = &result {
+        lsp_sync_async(&state, id);
+        if let Some(path) = &saved.path {
+            state.lsp.saved(Path::new(path));
+        }
+    }
+    result
 }
 
 /// Saves a document under a new path and binds it there. Refused
@@ -373,6 +438,7 @@ fn save_as(state: State<'_, EditorState>, id: u64, path: &str) -> Result<Stats, 
     open.untitled_name = None;
     let result = stats(id, open);
     drop(documents);
+    lsp_sync_async(&state, id);
     Ok(result)
 }
 
@@ -432,7 +498,7 @@ fn set_encoding(
 ) -> Result<Stats, String> {
     let encoding =
         TextEncoding::from_label(encoding).ok_or_else(|| format!("unknown encoding {encoding}"))?;
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         match mode {
             "convert" => open.document.set_encoding(encoding),
             "reopen" => open
@@ -442,7 +508,11 @@ fn set_encoding(
             other => return Err(format!("unknown encoding mode {other}")),
         }
         Ok(stats(id, open))
-    })
+    });
+    if result.is_ok() {
+        lsp_sync_async(&state, id);
+    }
+    result
 }
 
 /// Converts line endings on the next save.
@@ -477,7 +547,7 @@ fn replace_all(
     query: &str,
     replacement: &str,
 ) -> Result<ReplaceResult, String> {
-    with_document(&state, id, |open| {
+    let result = with_document(&state, id, |open| {
         open.filter = None;
         let replaced = open
             .document
@@ -487,7 +557,11 @@ fn replace_all(
             stats: stats(id, open),
             replaced,
         })
-    })
+    });
+    if result.is_ok() {
+        lsp_sync_async(&state, id);
+    }
+    result
 }
 
 /// Filter outcome: matching-line count.
@@ -894,6 +968,110 @@ fn ensure_settings(
         .map_err(|error| error.to_string())
 }
 
+
+/// Language-server state for a document (status bar).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn lsp_status(state: State<'_, EditorState>, id: u64) -> Result<lsp::LspStatus, String> {
+    let path = {
+        let documents = lock(&state)?;
+        documents
+            .by_id
+            .get(&id)
+            .and_then(|open| open.document.path().map(Path::to_path_buf))
+    };
+    Ok(state.lsp.status(path.as_deref()))
+}
+
+/// Published diagnostics for a document, in editor columns.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn lsp_diagnostics(
+    state: State<'_, EditorState>,
+    id: u64,
+) -> Result<Vec<lsp::LspDiagnostic>, String> {
+    let path = {
+        let documents = lock(&state)?;
+        documents
+            .by_id
+            .get(&id)
+            .and_then(|open| open.document.path().map(Path::to_path_buf))
+    };
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    /* Line text for UTF-16 conversion, fetched per diagnostic
+     * line through a short-lived lock each time. */
+    let diagnostics = state.lsp.diagnostics(&path, &|line| {
+        lock(&state)
+            .ok()
+            .and_then(|mut documents| {
+                documents
+                    .by_id
+                    .get_mut(&id)
+                    .and_then(|open| open.document.table().line_text(line).ok().flatten())
+            })
+            .unwrap_or_default()
+    });
+    Ok(diagnostics)
+}
+
+fn lsp_position(
+    state: &State<'_, EditorState>,
+    id: u64,
+    line: usize,
+) -> Result<(lsp::Snapshot, String), String> {
+    let snapshot = lsp_snapshot(state, id)
+        .ok_or_else(|| "document has no path yet; save it first".to_owned())?;
+    let line_text = snapshot
+        .text
+        .lines()
+        .nth(line)
+        .unwrap_or_default()
+        .to_owned();
+    Ok((snapshot, line_text))
+}
+
+/// Completion candidates at a position. Syncs first, so the
+/// server sees the exact text being completed.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn lsp_completion(
+    state: State<'_, EditorState>,
+    id: u64,
+    line: usize,
+    column: usize,
+) -> Result<Vec<lsp::LspCompletion>, String> {
+    let (snapshot, line_text) = lsp_position(&state, id, line)?;
+    state.lsp.completion(&snapshot, line, column, &line_text)
+}
+
+/// Hover text at a position, or null when the server has none.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn lsp_hover(
+    state: State<'_, EditorState>,
+    id: u64,
+    line: usize,
+    column: usize,
+) -> Result<Option<lsp::LspHover>, String> {
+    let (snapshot, line_text) = lsp_position(&state, id, line)?;
+    state.lsp.hover(&snapshot, line, column, &line_text)
+}
+
+/// Definition targets at a position, in editor columns.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn lsp_definition(
+    state: State<'_, EditorState>,
+    id: u64,
+    line: usize,
+    column: usize,
+) -> Result<Vec<lsp::LspLocation>, String> {
+    let (snapshot, line_text) = lsp_position(&state, id, line)?;
+    state.lsp.definition(&snapshot, line, column, &line_text)
+}
+
 /// Trims `WebKitGTK` features the editor never exercises.
 ///
 /// Wry enables `WebGL`, `WebAudio`, and the page cache by default and
@@ -1103,7 +1281,12 @@ pub fn run() {
             list_directory,
             load_settings,
             write_settings,
-            ensure_settings
+            ensure_settings,
+            lsp_status,
+            lsp_diagnostics,
+            lsp_completion,
+            lsp_hover,
+            lsp_definition
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Palim");
