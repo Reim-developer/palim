@@ -53,11 +53,18 @@
       const chord = eventToKeys(event);
       if (!chord) return; // Lone modifier: keep waiting.
       const binding = keyBindings.bindingFor(current.command);
+      /* Sequence prefixes are whatever the current bindings
+       * use, not a hard-coded leader. */
+      const prefixes = new Set(
+        keyBindings.bindings
+          .filter((entry) => isSequence(entry.keys))
+          .map((entry) => entry.keys.split(" ")[0]),
+      );
       if (
         !current.first &&
         binding &&
         isSequence(binding.keys) &&
-        (chord === "space" || chord === "g")
+        prefixes.has(chord)
       ) {
         capture = { command: current.command, first: chord };
         return;
@@ -92,8 +99,18 @@
   /* The real path the backend resolved for this scope; before
    * the first load there is none to show. */
   const displayPath = $derived(
-    settings.loaded ? settings.selected.path : "loading settings",
+    settings.loaded
+      ? settings.selected.path +
+        (settings.selected.exists ? "" : " (not created yet)")
+      : settings.error
+        ? ""
+        : "loading settings",
   );
+  /* A Workspace value wins over the User document being edited:
+   * the control would write a value that does not take effect. */
+  function overridden(source: string): boolean {
+    return settings.selectedScope === "user" && source === "workspace";
+  }
   /* The editor diagnostics bar already lists these when the
    * selected document is open; listing them here too would say
    * the same thing twice. */
@@ -125,8 +142,8 @@
         onclick={() => (settings.selectedScope = entry.scope)}
       >
         {entry.title}
-        {#if settings.stateFor(entry.scope).diagnostics.length > 0}
-          <span class="settings-scope-errors">
+        {#if settings.selectedScope !== entry.scope && settings.stateFor(entry.scope).diagnostics.length > 0}
+          <span class="settings-scope-count">
             {settings.stateFor(entry.scope).diagnostics.length}
           </span>
         {/if}
@@ -140,6 +157,7 @@
     <button
       type="button"
       class="text-btn settings-open-json"
+      disabled={!settings.loaded}
       onclick={() => openJson(settings.selectedScope)}
     >
       Open JSON
@@ -171,6 +189,11 @@
     {/if}
     <input
       id="palim-tab-size"
+      disabled={!settings.loaded ||
+        overridden(settings.effective.editorSources.tabSize)}
+      title={overridden(settings.effective.editorSources.tabSize)
+        ? "Workspace value wins; edit the Workspace scope to change it"
+        : undefined}
       class="settings-number"
       type="number"
       min="1"
@@ -193,6 +216,11 @@
     {/if}
     <input
       id="palim-insert-spaces"
+      disabled={!settings.loaded ||
+        overridden(settings.effective.editorSources.insertSpaces)}
+      title={overridden(settings.effective.editorSources.insertSpaces)
+        ? "Workspace value wins; edit the Workspace scope to change it"
+        : undefined}
       class="settings-checkbox"
       type="checkbox"
       checked={settings.effective.editor.insertSpaces}
@@ -216,7 +244,11 @@
           <button
             class="settings-keys"
             class:capturing
-            title="Click, then press the new keys. Esc cancels."
+            disabled={!settings.loaded ||
+              overridden(keyBindings.sourceFor(binding.command))}
+            title={overridden(keyBindings.sourceFor(binding.command))
+              ? "Workspace binding wins; edit the Workspace scope to change it"
+              : "Click, then press the new keys. Esc cancels."}
             onclick={() =>
               capturing ? endCapture() : startCapture(binding.command)}
           >
@@ -227,7 +259,9 @@
             {/if}
           </button>
           {#if keyBindings.conflicts.has(binding.command)}
-            <span class="settings-conflict">Conflicts with another binding</span>
+            <span class="settings-conflict">
+              Conflicts with {keyBindings.conflictsWith(binding.command).join(", ")}
+            </span>
           {/if}
         </div>
       {/each}
@@ -235,6 +269,7 @@
   {/each}
   <button
     class="text-btn settings-reset"
+    disabled={!settings.loaded}
     onclick={() => {
       endCapture();
       void keyBindings.resetBindings();

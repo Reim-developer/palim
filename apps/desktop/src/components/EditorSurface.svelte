@@ -22,15 +22,28 @@
 
   let editorEl: HTMLDivElement | undefined = $state(undefined);
   let editorHeight = $state(0);
+  let editorWidth = $state(0);
+  /* Horizontal offset for long lines; the caret stays visible. */
+  let scrollX = $state(0);
+  let scrolledDocId = -1;
   let dragging = false;
   let scrollbarDragging = false;
   let charWidth = 7.8;
 
-  const breadcrumbs = $derived(
-    editor.stats?.path
-      ? editor.stats.path.split(/[\\/]/).filter(Boolean).slice(0, -1)
-      : [],
-  );
+  const breadcrumbs = $derived.by((): string[] => {
+    const path = editor.stats?.path;
+    if (!path) return [];
+    const parts = path.split(/[\\/]/).filter(Boolean).slice(0, -1);
+    return path.startsWith("/") ? ["/", ...parts] : parts;
+  });
+
+  /* Scrollbar marks sample evenly past the cap, so the map
+   * covers the whole document instead of only its head. */
+  function sampled<T>(items: T[], cap: number): T[] {
+    if (items.length <= cap) return items;
+    const stride = items.length / cap;
+    return Array.from({ length: cap }, (_, i) => items[Math.floor(i * stride)] as T);
+  }
 
   const thumb = $derived.by(() => {
     if (!editor.stats || editorHeight === 0) return null;
@@ -62,7 +75,7 @@
     const clampedLine = clamp(line, 0, editor.stats.lines - 1);
     const text = editor.lines[clampedLine - editor.topLine] ?? "";
     const column = Math.round(
-      (event.clientX - rect.left - 70) / measureCharWidth(),
+      (event.clientX - rect.left - 70 + scrollX) / measureCharWidth(),
     );
     return {
       line: clampedLine,
@@ -94,17 +107,46 @@
     );
   }
 
+  /* Keep the caret on screen horizontally; reset per document. */
+  $effect(() => {
+    const id = editor.stats?.id ?? -1;
+    if (id !== scrolledDocId) {
+      scrolledDocId = id;
+      scrollX = 0;
+      return;
+    }
+    if (editorWidth === 0) return;
+    const caretX = editor.cursor.column * measureCharWidth();
+    const view = Math.max(40, editorWidth - 94);
+    if (caretX < scrollX) scrollX = caretX;
+    else if (caretX > scrollX + view) scrollX = caretX - view;
+  });
+
   $effect(() => {
     if (!editorEl) return;
     const el = editorEl;
     const observer = new ResizeObserver(() => {
       editorHeight = el.clientHeight;
+      editorWidth = el.clientWidth;
       editor.setViewportLines(Math.floor(el.clientHeight / LINE_HEIGHT));
     });
     observer.observe(el);
     const onWheel = (event: WheelEvent): void => {
       if (!editor.stats) return;
       event.preventDefault();
+      if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+        const delta = event.shiftKey ? event.deltaY : event.deltaX;
+        const longest = Math.max(
+          0,
+          ...editor.lines.map((line) => charLength(line)),
+        );
+        const maxX = Math.max(
+          0,
+          longest * measureCharWidth() - Math.max(0, editorWidth - 94),
+        );
+        scrollX = clamp(scrollX + delta, 0, maxX);
+        return;
+      }
       void editor.scrollBy(Math.sign(event.deltaY) * 3);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
@@ -149,6 +191,7 @@
             class:active
             role="tab"
             aria-selected={active}
+            title={doc.path ?? doc.name}
             tabindex="-1"
             onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
             onkeydown={() => {}}
@@ -156,7 +199,7 @@
             <Icon name="file" class="tab-icon" />
             <span>{doc.name}</span>
             {#if doc.dirty}
-              <span class="dirty-dot"></span>
+              <span class="dirty-dot" title="Unsaved"></span>
             {/if}
             <button
               class="tab-close"
@@ -219,7 +262,7 @@
       </div>
     </div>
 
-    <div class="breadcrumbs">
+    <div class="breadcrumbs" title={editor.stats?.path ?? undefined}>
       {#each breadcrumbs as part, index (index)}
         {#if index > 0}<span class="sep">›</span>{/if}
         <span class="crumb">{part}</span>
@@ -241,7 +284,7 @@
             <span class="where">
               {diagnostic.line + 1}:{diagnostic.column + 1}
             </span>
-            <span class="message">{diagnostic.message}</span>
+            <span class="message" title={diagnostic.message}>{diagnostic.message}</span>
           </button>
         {/each}
         {#if editor.diagnostics.length > 4}
@@ -291,7 +334,7 @@
                 {/if}
                 {lineNo + 1}
               </span>
-              <span class="text">
+              <span class="text" style:transform="translateX({-scrollX}px)">
                 {#each buildLineSegments({
                   text,
                   lineNo,
@@ -328,8 +371,8 @@
               <span><kbd>{keyBindings.hintFor("openFile")}</kbd> open file</span>
               <span><kbd>{keyBindings.hintFor("newFile")}</kbd> new file</span>
               <span><kbd>{keyBindings.hintFor("palette")}</kbd> commands</span>
-              <span><kbd>{keyBindings.hintFor("normalMode")}</kbd> normal mode</span>
-              <span><kbd>{keyBindings.hintFor("leader")}</kbd> leader keys</span>
+              <span><kbd>{keyBindings.hintFor("openDirectory")}</kbd> open directory</span>
+              <span><kbd>{keyBindings.hintFor("settings")}</kbd> settings</span>
             </div>
           </div>
         {/if}
@@ -347,13 +390,13 @@
       >
         {#if editor.stats}
           <div class="scroll-marks">
-            {#each editor.matches.slice(0, 400) as match}
+            {#each sampled(editor.matches, 400) as match}
               <div
                 class="scroll-mark"
                 style:top="{(match.line / editor.stats.lines) * editorHeight}px"
               ></div>
             {/each}
-            {#each editor.diagnostics.slice(0, 400) as diagnostic}
+            {#each sampled(editor.diagnostics, 400) as diagnostic}
               <div
                 class="scroll-mark diagnostic"
                 class:warning={diagnostic.severity === "warning"}

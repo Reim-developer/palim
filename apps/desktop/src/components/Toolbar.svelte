@@ -20,11 +20,10 @@
   <MenuBar />
   <button
     class="palette-open"
-    title="Command palette ({keyBindings.hintFor('palette')})"
     onclick={() => (editor.paletteOpen = true)}
   >
     <Icon name="search" />
-    <span class="palette-hint">Search, open, or run a command</span>
+    <span class="palette-hint">Run a command or switch tab</span>
     <kbd>{keyBindings.hintFor("palette")}</kbd>
   </button>
 </header>

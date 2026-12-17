@@ -10,7 +10,8 @@
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
 
-  /* Command palette: every action, file, and heading in one place. */
+  /* Command palette: runnable actions, open files, and
+   * headings. Commands that cannot run now are not listed. */
 
   interface PaletteItem {
     kind: string;
@@ -28,6 +29,7 @@
 
   function actions(): PaletteItem[] {
     const hint = keyBindings.hintFor.bind(keyBindings);
+    const stats = editor.stats;
     const items: PaletteItem[] = [
       {
         kind: "command",
@@ -97,7 +99,7 @@
       },
       {
         kind: "command",
-        label: "Replace all in file",
+        label: "Replace…",
         hint: "Find panel",
         refocusEditor: false,
         run: () => {
@@ -201,6 +203,32 @@
             : undefined,
       },
     ];
+    const unavailable = new Set<string>();
+    if (!stats) {
+      for (const label of [
+        "Save",
+        "Save as",
+        "Close tab",
+        "Undo",
+        "Redo",
+        "Find in file",
+        "Replace…",
+        "Change encoding (reopen or convert)",
+        "Change line ending",
+        "Go to top",
+        "Go to bottom",
+        "Enter Normal mode",
+        "Enter Insert mode",
+      ]) {
+        unavailable.add(label);
+      }
+    } else {
+      if (stats.undoDepth === 0) unavailable.add("Undo");
+      if (stats.redoDepth === 0) unavailable.add("Redo");
+    }
+    const runnable = items.filter((item) => !unavailable.has(item.label));
+    items.length = 0;
+    items.push(...runnable);
     for (const doc of editor.docs) {
       items.push({
         kind: "file",
@@ -235,6 +263,7 @@
       query = "";
       index = 0;
       inputEl?.focus();
+      void editor.refreshOutline();
     }
   });
 
@@ -303,12 +332,15 @@
             >
               <span class="kind">{item.kind}</span>
               <span class="label">{item.label}</span>
-              <span class="hint">{item.hint}</span>
+              <span class="hint" title={item.hint}>{item.hint}</span>
             </button>
           {/each}
         {/if}
       </div>
       <div class="palette-foot">
+        {#if editor.stats && editor.stats.lines > 1000}
+          <span>Headings from first 1,000 lines</span>
+        {/if}
         <span><kbd>↑↓</kbd> navigate</span>
         <span><kbd>Enter</kbd> run</span>
         <span><kbd>Esc</kbd> close</span>

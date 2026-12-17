@@ -92,6 +92,10 @@
   >
     <div class="dialog-card" role="dialog" aria-label="Save as">
       <p class="dialog-text">Save as</p>
+      <p class="dialog-note">
+        The web preview downloads the file under this name; it cannot
+        write to a folder.
+      </p>
       <input
         class="field-input dialog-input"
         type="text"

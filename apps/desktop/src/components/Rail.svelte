@@ -38,7 +38,7 @@
   <button
     class="rail-btn"
     class:active={editor.leftOpen && editor.panel === "layers"}
-    title="Layers: journal and history ({keyBindings.hintFor('panelLayers')})"
+    title="Layers: undo and redo ({keyBindings.hintFor('panelLayers')})"
     onclick={() => toggle("layers")}
   >
     <Icon name="layers" /><span>Layers</span>

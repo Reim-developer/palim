@@ -55,7 +55,11 @@
   });
 
   function dirtyAt(path: string): boolean {
-    return editor.docs.some((doc) => doc.path === path && doc.dirty);
+    /* The active document's dirty state is in its tab and the
+     * status bar; the tree dot is for the other documents. */
+    return editor.docs.some(
+      (doc) => doc.path === path && doc.dirty && doc.id !== editor.stats?.id,
+    );
   }
 </script>
 
@@ -68,6 +72,16 @@
 >
   <div class="panel-head">
     <span>{PANEL_TITLES[editor.panel]}</span>
+    {#if editor.panel === "files" && editor.workspacePath}
+      <button
+        class="icon-btn small"
+        title="Refresh tree"
+        aria-label="Refresh tree"
+        onclick={() => void editor.refreshTree()}
+      >
+        <Icon name="refresh" />
+      </button>
+    {/if}
     <button
       class="icon-btn small"
       title="Hide panel"
@@ -119,7 +133,7 @@
                 class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
               />
               <span>{entry.name}</span>
-              {#if dirtyAt(entry.path)}<span class="dirty-dot"></span>{/if}
+              {#if dirtyAt(entry.path)}<span class="dirty-dot" title="Unsaved"></span>{/if}
             </button>
           {:else}
             <div
@@ -154,6 +168,9 @@
         spellcheck="false"
         aria-label="Find in file"
         bind:value={query}
+        oninput={() => {
+          if (query !== editor.matchQuery) editor.clearFindResults();
+        }}
         onkeydown={(event) => {
           if (event.key === "Enter") void editor.runFind(query);
           if (event.key === "Escape") focusEditor();
@@ -176,6 +193,7 @@
       />
       <button
         class="text-btn"
+        disabled={!editor.stats || !query}
         onclick={() => void editor.replaceAll(query, replacement)}
       >
         Replace all
@@ -191,6 +209,7 @@
         <button
           type="button"
           class="result-row"
+          title={result.text}
           onclick={() =>
             void editor.goTo(result.line, result.column).then(focusEditor)}
         >
@@ -212,7 +231,6 @@
       {#if !editor.stats}
         <div class="stratum empty">no document</div>
       {:else}
-        <div class="stratum top">current sheet</div>
         <div
           class="stratum"
           class:mid={editor.stats.undoDepth > 0}

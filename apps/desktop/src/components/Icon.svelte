@@ -19,7 +19,8 @@
     | "file"
     | "folder"
     | "plus"
-    | "open";
+    | "open"
+    | "refresh";
 
   let { name, class: className = "" }: { name: IconName; class?: string } =
     $props();
@@ -63,6 +64,8 @@
       <path d="M8 3v10M3 8h10" />
     {:else if name === "open"}
       <path d="M1.5 13.5v-9a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1v1.5M3.5 13.5 5 8h9.5l-1.5 5.5Z" />
+    {:else if name === "refresh"}
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.7 1.8v3h-3" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}

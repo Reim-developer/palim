@@ -160,7 +160,7 @@
             },
           },
           {
-            label: "Replace All",
+            label: "Replace…",
             hint: "",
             disabled: !hasDocument,
             refocusEditor: false,

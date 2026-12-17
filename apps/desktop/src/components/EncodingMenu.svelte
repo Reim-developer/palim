@@ -37,7 +37,7 @@
 {#if open && editor.stats}
   {@const stats = editor.stats}
   <div class="encoding-menu" bind:this={menuEl}>
-    {#if stats.decodeErrors}
+    {#if stats.decodeErrors && editor.encodingMenu === "encoding"}
       <div class="encoding-note">
         Invalid sequences were replaced. Reopen with the right encoding to
         recover them.
@@ -45,7 +45,7 @@
     {/if}
 
     {#snippet encodingSections()}
-      <div class="encoding-section">Save with encoding (convert)</div>
+      <div class="encoding-section">Convert on save</div>
       {#each ENCODING_NAMES as encoding (encoding)}
         <button
           class="encoding-row"
@@ -61,9 +61,13 @@
       {#each ENCODING_NAMES as encoding (encoding)}
         <button
           class="encoding-row"
+          disabled={stats.path === null}
+          title={stats.path === null
+            ? "Save the document first"
+            : undefined}
           onclick={() => run(editor.applyEncoding(encoding, "reopen"))}
         >
-          <span class="check">{encoding === stats.encoding ? "✓" : ""}</span>
+          <span class="check"></span>
           <span>{encoding}</span>
         </button>
       {/each}
