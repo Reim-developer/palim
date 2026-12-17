@@ -40,6 +40,9 @@ pub enum Error {
         /// Label of the target encoding.
         encoding: &'static str,
     },
+    /// The document is untitled: it has no file to save to or
+    /// reopen from until it is saved under a path.
+    NoPath,
 }
 
 impl fmt::Display for Error {
@@ -68,6 +71,9 @@ impl fmt::Display for Error {
                     f,
                     "document contains characters {encoding} cannot represent"
                 )
+            }
+            Self::NoPath => {
+                write!(f, "document is untitled; save it under a path first")
             }
         }
     }

@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 
 use crate::buffer::{Edit, PieceTable};
 use crate::encoding::{detect, Detection, LineEnding, TextEncoding};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::journal::Journal;
 
 /// Bytes sampled from the head of a file for encoding detection.
 const DETECTION_SAMPLE: usize = 256 * 1024;
+
+/// Sequence making temporary save files unique within the process:
+/// several documents may save into the same directory.
+static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What journal recovery found when a document was opened.
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,8 +24,8 @@ pub struct Recovery {
     pub torn_tail: bool,
 }
 
-/// A text document backed by a file, a piece table, and a write-ahead
-/// journal.
+/// A text document backed by a piece table and, once it has a
+/// path, a write-ahead journal.
 ///
 /// Every edit, undo, and redo is appended to the journal and flushed
 /// before it is applied in memory. If the process dies before saving,
@@ -30,10 +34,15 @@ pub struct Recovery {
 /// Saving writes a temporary file in the same directory, flushes it,
 /// renames it over the original, flushes the directory, and only then
 /// checkpoints (truncates) the journal.
+///
+/// An untitled document (see [`Document::untitled`]) has no path and
+/// no journal: its edits are not durable until the first
+/// [`Document::save_as`], which binds it to a path and starts
+/// journaling from there.
 pub struct Document {
     table: PieceTable,
-    journal: Journal,
-    path: PathBuf,
+    journal: Option<Journal>,
+    path: Option<PathBuf>,
     recovery: Recovery,
     dirty: bool,
     encoding: TextEncoding,
@@ -76,6 +85,25 @@ impl Document {
         Self::open_inner(path, Some(encoding))
     }
 
+    /// Creates an empty untitled document: no path, no journal,
+    /// UTF-8, LF. Edits are in memory only until
+    /// [`Document::save_as`] binds the document to a path.
+    #[must_use]
+    pub fn untitled() -> Self {
+        Self {
+            table: PieceTable::from_bytes(Vec::new()),
+            journal: None,
+            path: None,
+            recovery: Recovery::default(),
+            dirty: false,
+            encoding: TextEncoding::Utf8,
+            detection: Detection::ValidUtf8,
+            decode_errors: false,
+            line_ending: LineEnding::Lf,
+            saved_line_ending: LineEnding::Lf,
+        }
+    }
+
     fn open_inner(path: &Path, forced: Option<TextEncoding>) -> Result<Self> {
         let journal_path = Self::journal_path_for(path);
         let replay = Journal::replay(&journal_path)?;
@@ -88,8 +116,8 @@ impl Document {
         let line_ending = detect_line_ending(&table);
         Ok(Self {
             table,
-            journal,
-            path: path.to_path_buf(),
+            journal: Some(journal),
+            path: Some(path.to_path_buf()),
             recovery: Recovery {
                 transactions,
                 torn_tail: replay.torn_tail,
@@ -145,8 +173,11 @@ impl Document {
     /// Returns an I/O error if the file cannot be read or the
     /// journal cannot be checkpointed.
     pub fn reopen_with_encoding(&mut self, encoding: TextEncoding) -> Result<()> {
-        let (table, encoding, detection, decode_errors) = load(&self.path, Some(encoding))?;
-        self.journal.checkpoint()?;
+        let path = self.path.clone().ok_or(Error::NoPath)?;
+        let (table, encoding, detection, decode_errors) = load(&path, Some(encoding))?;
+        if let Some(journal) = &mut self.journal {
+            journal.checkpoint()?;
+        }
         self.line_ending = detect_line_ending(&table);
         self.saved_line_ending = self.line_ending;
         self.table = table;
@@ -208,10 +239,16 @@ impl Document {
         Ok(count)
     }
 
-    /// Path of the document file.
+    /// Path of the document file, or `None` while untitled.
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Whether the document has no path yet.
+    #[must_use]
+    pub const fn is_untitled(&self) -> bool {
+        self.path.is_none()
     }
 
     /// Recovery outcome from opening this document.
@@ -243,6 +280,15 @@ impl Document {
         self.table.is_empty()
     }
 
+    /// Write-ahead step: appends to the journal when the document
+    /// has one. Untitled documents skip it; nothing is durable
+    /// until the first save-as.
+    fn journal_append(&mut self, edits: &[Edit]) -> Result<()> {
+        self.journal
+            .as_mut()
+            .map_or(Ok(()), |journal| journal.append(edits))
+    }
+
     /// Inserts `text` at byte `position`, journaling before applying.
     ///
     /// # Errors
@@ -251,7 +297,7 @@ impl Document {
     /// on journal failure the edit is not applied.
     pub fn insert(&mut self, position: usize, text: &str) -> Result<()> {
         let edit = self.table.prepare_insert(position, text)?;
-        self.journal.append(std::slice::from_ref(&edit))?;
+        self.journal_append(std::slice::from_ref(&edit))?;
         self.table.apply_recorded(&edit);
         self.dirty = true;
         Ok(())
@@ -264,7 +310,7 @@ impl Document {
     /// Returns an error if the range is invalid or journaling fails.
     pub fn delete(&mut self, range: Range<usize>) -> Result<()> {
         let edit = self.table.prepare_delete(range)?;
-        self.journal.append(std::slice::from_ref(&edit))?;
+        self.journal_append(std::slice::from_ref(&edit))?;
         self.table.apply_recorded(&edit);
         self.dirty = true;
         Ok(())
@@ -279,7 +325,7 @@ impl Document {
     /// Returns an I/O error if journaling fails; the batch is then not
     /// applied.
     pub fn apply_transaction(&mut self, edits: &[Edit]) -> Result<()> {
-        self.journal.append(edits)?;
+        self.journal_append(edits)?;
         self.table.apply_transaction(edits);
         if !edits.is_empty() {
             self.dirty = true;
@@ -298,7 +344,7 @@ impl Document {
         if effective.is_empty() {
             return Ok(false);
         }
-        self.journal.append(&effective)?;
+        self.journal_append(&effective)?;
         let done = self.table.undo();
         if done {
             self.dirty = true;
@@ -316,7 +362,7 @@ impl Document {
         if effective.is_empty() {
             return Ok(false);
         }
-        self.journal.append(&effective)?;
+        self.journal_append(&effective)?;
         let done = self.table.redo();
         if done {
             self.dirty = true;
@@ -330,11 +376,71 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if any step fails. On failure before the
-    /// rename, the original file and journal are untouched.
+    /// Returns [`Error::NoPath`] for an untitled document, or an I/O
+    /// error if any step fails. On failure before the rename, the
+    /// original file and journal are untouched.
     pub fn save(&mut self) -> Result<()> {
-        let directory = self
-            .path
+        let path = self.path.clone().ok_or(Error::NoPath)?;
+        self.write_atomically(&path)?;
+        if let Some(journal) = &mut self.journal {
+            journal.checkpoint()?;
+        }
+        self.dirty = false;
+        self.saved_line_ending = self.line_ending;
+        Ok(())
+    }
+
+    /// Saves under `path` and binds the document to it: the file is
+    /// written atomically, journaling moves to the new path's
+    /// journal, and both the old journal (its edits now live in the
+    /// new file) and any stale journal left at the target by an
+    /// earlier session (its edits belong to the overwritten
+    /// content) are checkpointed away. Saving an untitled document
+    /// this way starts its journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if any step fails. On failure before the
+    /// rename, the document keeps its previous path and journal.
+    pub fn save_as(&mut self, path: &Path) -> Result<()> {
+        if self.path.as_deref() == Some(path) {
+            return self.save();
+        }
+        self.write_atomically(path)?;
+        let mut journal = Journal::open(&Self::journal_path_for(path))?;
+        journal.checkpoint()?;
+        if let Some(old) = &mut self.journal {
+            // Best effort: the content is saved; a leftover old
+            // journal would only offer recovery of edits that are
+            // no longer unsaved.
+            let _ = old.checkpoint();
+        }
+        self.journal = Some(journal);
+        self.path = Some(path.to_path_buf());
+        self.dirty = false;
+        self.saved_line_ending = self.line_ending;
+        Ok(())
+    }
+
+    /// Discards the journal without saving, so reopening the file
+    /// does not recover the unsaved edits. This is the explicit
+    /// "do not save" path when a dirty document is closed; the
+    /// in-memory text is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the journal cannot be checkpointed.
+    pub fn discard_journal(&mut self) -> Result<()> {
+        if let Some(journal) = &mut self.journal {
+            journal.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Encodes and writes the document to `path` atomically,
+    /// without touching path binding, journal, or dirty state.
+    fn write_atomically(&self, path: &Path) -> Result<()> {
+        let directory = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -353,8 +459,9 @@ impl Document {
             Some(self.encoding.encode(&text)?)
         };
         fs::create_dir_all(&directory)?;
-        let temp_path = directory.join(format!(".palim-save-{}", std::process::id()));
-        {
+        let sequence = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = directory.join(format!(".palim-save-{}-{sequence}", std::process::id()));
+        let written = (|| -> Result<()> {
             let mut temp = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -366,12 +473,14 @@ impl Document {
             }
             temp.flush()?;
             temp.sync_data()?;
+            Ok(())
+        })();
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
         }
-        fs::rename(&temp_path, &self.path)?;
+        fs::rename(&temp_path, path)?;
         sync_directory(&directory)?;
-        self.journal.checkpoint()?;
-        self.dirty = false;
-        self.saved_line_ending = self.line_ending;
         Ok(())
     }
 }
@@ -539,5 +648,67 @@ mod tests {
         }
         let mut document = Document::open(&path).unwrap();
         assert_eq!(document.table().text().unwrap(), "abc");
+    }
+
+    #[test]
+    fn untitled_document_saves_as_and_starts_journaling() {
+        let path = temp_document("untitled");
+        let mut document = Document::untitled();
+        assert!(document.is_untitled());
+        assert_eq!(document.path(), None);
+        assert!(!document.is_dirty());
+        document.insert(0, "draft").unwrap();
+        assert!(document.is_dirty());
+        assert!(matches!(document.save(), Err(Error::NoPath)));
+        document.save_as(&path).unwrap();
+        assert_eq!(document.path(), Some(path.as_path()));
+        assert!(!document.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "draft");
+        // Edits after save-as journal against the new path.
+        document.insert(5, "!").unwrap();
+        drop(document);
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.recovery().transactions, 1);
+        assert_eq!(document.table().text().unwrap(), "draft!");
+    }
+
+    #[test]
+    fn save_as_clears_old_and_stale_target_journals() {
+        let source = temp_document("save-as-source");
+        let target = source.with_file_name("target.txt");
+        fs::write(&source, "one").unwrap();
+        fs::write(&target, "old").unwrap();
+        {
+            // A stale journal at the target from an earlier session.
+            let mut stale = Document::open(&target).unwrap();
+            stale.insert(3, " stale").unwrap();
+        }
+        let mut document = Document::open(&source).unwrap();
+        document.insert(3, " two").unwrap();
+        document.save_as(&target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "one two");
+        drop(document);
+        // Neither file recovers edits that save-as settled.
+        let mut reopened_target = Document::open(&target).unwrap();
+        assert_eq!(reopened_target.recovery().transactions, 0);
+        assert_eq!(reopened_target.table().text().unwrap(), "one two");
+        let mut reopened_source = Document::open(&source).unwrap();
+        assert_eq!(reopened_source.recovery().transactions, 0);
+        assert_eq!(reopened_source.table().text().unwrap(), "one");
+    }
+
+    #[test]
+    fn discard_journal_drops_unsaved_recovery() {
+        let path = temp_document("discard");
+        fs::write(&path, "kept").unwrap();
+        {
+            let mut document = Document::open(&path).unwrap();
+            document.insert(4, " dropped").unwrap();
+            document.discard_journal().unwrap();
+        }
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.recovery().transactions, 0);
+        assert_eq!(document.table().text().unwrap(), "kept");
+        assert!(!document.is_dirty());
     }
 }
