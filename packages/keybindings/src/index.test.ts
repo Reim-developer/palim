@@ -1,0 +1,227 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_BINDINGS,
+  eventToKeys,
+  findBinding,
+  findConflicts,
+  formatKeys,
+  hasSequencePrefix,
+  isSequence,
+  mergeBindings,
+  normalizeKeys,
+} from "./index";
+import type { KeyBinding, KeyEventLike } from "./index";
+
+const event = (partial: Partial<KeyEventLike> & { key: string }): KeyEventLike => ({
+  ctrlKey: false,
+  metaKey: false,
+  altKey: false,
+  shiftKey: false,
+  ...partial,
+});
+
+describe("eventToKeys", () => {
+  it("normalizes ctrl chords and treats meta as ctrl", () => {
+    expect(eventToKeys(event({ key: "k", ctrlKey: true }))).toBe("ctrl+k");
+    expect(eventToKeys(event({ key: "k", metaKey: true }))).toBe("ctrl+k");
+    expect(eventToKeys(event({ key: ",", ctrlKey: true }))).toBe("ctrl+,");
+    expect(eventToKeys(event({ key: "r", ctrlKey: true }))).toBe("ctrl+r");
+  });
+
+  it("spells shift out only beside another modifier", () => {
+    expect(eventToKeys(event({ key: "Z", ctrlKey: true, shiftKey: true }))).toBe(
+      "ctrl+shift+z",
+    );
+    expect(eventToKeys(event({ key: "F", ctrlKey: true, shiftKey: true }))).toBe(
+      "ctrl+shift+f",
+    );
+    expect(eventToKeys(event({ key: "G", shiftKey: true }))).toBe("G");
+    expect(eventToKeys(event({ key: "$", shiftKey: true }))).toBe("$");
+    expect(eventToKeys(event({ key: "g" }))).toBe("g");
+    expect(eventToKeys(event({ key: "h" }))).toBe("h");
+  });
+
+  it("names space, escape, and other named keys", () => {
+    expect(eventToKeys(event({ key: " " }))).toBe("space");
+    expect(eventToKeys(event({ key: "Escape" }))).toBe("escape");
+    expect(eventToKeys(event({ key: "Tab", shiftKey: true }))).toBe("shift+tab");
+    expect(eventToKeys(event({ key: "ArrowLeft" }))).toBe("arrowleft");
+    expect(eventToKeys(event({ key: "Enter", ctrlKey: true }))).toBe("ctrl+enter");
+  });
+
+  it("ignores lone modifier presses", () => {
+    expect(eventToKeys(event({ key: "Control", ctrlKey: true }))).toBe("");
+    expect(eventToKeys(event({ key: "Shift", shiftKey: true }))).toBe("");
+    expect(eventToKeys(event({ key: "Meta", metaKey: true }))).toBe("");
+  });
+
+  it("orders modifiers ctrl, alt, shift", () => {
+    expect(
+      eventToKeys(
+        event({ key: "P", ctrlKey: true, altKey: true, shiftKey: true }),
+      ),
+    ).toBe("ctrl+alt+shift+p");
+  });
+});
+
+describe("formatKeys and isSequence", () => {
+  it("formats chords and sequences for display", () => {
+    expect(formatKeys("ctrl+k")).toBe("Ctrl+K");
+    expect(formatKeys("ctrl+shift+z")).toBe("Ctrl+Shift+Z");
+    expect(formatKeys("ctrl+,")).toBe("Ctrl+,");
+    expect(formatKeys("space e")).toBe("Space E");
+    expect(formatKeys("space")).toBe("Space");
+    expect(formatKeys("g g")).toBe("g g");
+    expect(formatKeys("G")).toBe("G");
+    expect(formatKeys("h")).toBe("h");
+    expect(formatKeys("escape")).toBe("Esc");
+  });
+
+  it("recognizes sequences but not the leader alone", () => {
+    expect(isSequence("space e")).toBe(true);
+    expect(isSequence("g g")).toBe(true);
+    expect(isSequence("space")).toBe(false);
+    expect(isSequence("ctrl+k")).toBe(false);
+    expect(isSequence("")).toBe(false);
+  });
+
+  it("canonicalizes stored keys", () => {
+    expect(normalizeKeys(" Shift+Ctrl+K ")).toBe("ctrl+shift+k");
+    expect(normalizeKeys("meta+s")).toBe("ctrl+s");
+    expect(normalizeKeys("space  E")).toBe("space E");
+    expect(normalizeKeys("Escape")).toBe("escape");
+    expect(normalizeKeys("ctrl+banana+k")).toBe("");
+    expect(normalizeKeys("")).toBe("");
+  });
+});
+
+describe("findBinding and hasSequencePrefix", () => {
+  it("matches global bindings inside normal scope", () => {
+    expect(findBinding(DEFAULT_BINDINGS, "ctrl+k", "global")?.command).toBe(
+      "palette",
+    );
+    expect(findBinding(DEFAULT_BINDINGS, "ctrl+s", "normal")?.command).toBe(
+      "save",
+    );
+    expect(findBinding(DEFAULT_BINDINGS, "escape", "normal")?.command).toBe(
+      "normalMode",
+    );
+  });
+
+  it("keeps normal bindings out of global scope", () => {
+    expect(findBinding(DEFAULT_BINDINGS, "h", "global")).toBeUndefined();
+    expect(findBinding(DEFAULT_BINDINGS, "h", "normal")?.command).toBe(
+      "moveLeft",
+    );
+    expect(findBinding(DEFAULT_BINDINGS, "space e", "normal")?.command).toBe(
+      "panelFiles",
+    );
+    expect(findBinding(DEFAULT_BINDINGS, "ctrl+q", "global")).toBeUndefined();
+  });
+
+  it("detects pending sequence prefixes", () => {
+    expect(hasSequencePrefix(DEFAULT_BINDINGS, "space", "normal")).toBe(true);
+    expect(hasSequencePrefix(DEFAULT_BINDINGS, "g", "normal")).toBe(true);
+    expect(hasSequencePrefix(DEFAULT_BINDINGS, "h", "normal")).toBe(false);
+    expect(hasSequencePrefix(DEFAULT_BINDINGS, "space", "global")).toBe(false);
+  });
+});
+
+describe("findConflicts", () => {
+  it("reports no conflicts in the defaults", () => {
+    expect(findConflicts(DEFAULT_BINDINGS)).toEqual([]);
+  });
+
+  it("flags duplicates in one scope and across global/normal", () => {
+    const sameScope: KeyBinding[] = [
+      { command: "moveLeft", label: "Move left", keys: "h", scope: "normal" },
+      { command: "moveRight", label: "Move right", keys: "h", scope: "normal" },
+    ];
+    expect(findConflicts(sameScope)).toEqual([
+      { keys: "h", scope: "normal", commands: ["moveLeft", "moveRight"] },
+    ]);
+
+    const crossScope: KeyBinding[] = [
+      { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
+      { command: "leader", label: "Leader", keys: "ctrl+s", scope: "normal" },
+    ];
+    expect(findConflicts(crossScope)).toEqual([
+      { keys: "ctrl+s", scope: "global", commands: ["save", "leader"] },
+    ]);
+  });
+
+  it("exempts escape and leader prefixes", () => {
+    const bindings: KeyBinding[] = [
+      { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
+      { command: "leader", label: "Leader", keys: "escape", scope: "normal" },
+      { command: "panelFiles", label: "Files panel", keys: "space", scope: "normal" },
+      { command: "panelFind", label: "Find panel", keys: "space f", scope: "normal" },
+    ];
+    expect(findConflicts(bindings)).toEqual([]);
+  });
+});
+
+describe("mergeBindings", () => {
+  it("returns the defaults for unusable input", () => {
+    for (const saved of [undefined, null, 42, "ctrl+k", {}, []]) {
+      const merged = mergeBindings(saved);
+      expect(merged).toEqual(DEFAULT_BINDINGS);
+      expect(merged).not.toBe(DEFAULT_BINDINGS);
+    }
+  });
+
+  it("applies array overrides and fills the rest from defaults", () => {
+    const merged = mergeBindings([
+      { command: "palette", keys: "ctrl+p" },
+      { command: "goBottom", keys: "shift+g" },
+    ]);
+    expect(merged).toHaveLength(DEFAULT_BINDINGS.length);
+    expect(merged.find((b) => b.command === "palette")?.keys).toBe("ctrl+p");
+    expect(merged.find((b) => b.command === "save")?.keys).toBe("ctrl+s");
+    /* Labels and scopes survive from the defaults. */
+    expect(merged.find((b) => b.command === "palette")?.label).toBe(
+      "Command palette",
+    );
+    expect(merged.find((b) => b.command === "goBottom")?.scope).toBe("normal");
+  });
+
+  it("accepts a command-to-keys record", () => {
+    const merged = mergeBindings({ settings: "ctrl+.", leader: { keys: "," } });
+    expect(merged.find((b) => b.command === "settings")?.keys).toBe("ctrl+.");
+    expect(merged.find((b) => b.command === "leader")?.keys).toBe(",");
+  });
+
+  it("drops unknown commands and malformed entries", () => {
+    const merged = mergeBindings([
+      { command: "explode", keys: "ctrl+x" },
+      { command: "save", keys: "" },
+      { command: "undo", keys: 7 },
+      { command: "find", keys: "ctrl+banana+f" },
+      "junk",
+      null,
+    ]);
+    expect(merged).toEqual(DEFAULT_BINDINGS);
+  });
+
+  it("keeps the first entry per command and honors a saved scope", () => {
+    const merged = mergeBindings([
+      { command: "save", keys: "ctrl+w", scope: "normal" },
+      { command: "save", keys: "ctrl+s" },
+    ]);
+    const save = merged.find((b) => b.command === "save");
+    expect(save?.keys).toBe("ctrl+w");
+    expect(save?.scope).toBe("normal");
+  });
+
+  it("does not mutate the defaults", () => {
+    const merged = mergeBindings([{ command: "save", keys: "ctrl+w" }]);
+    const first = merged[0];
+    if (first) first.keys = "ctrl+q";
+    expect(
+      DEFAULT_BINDINGS.find((b) => b.command === "palette")?.keys,
+    ).toBe("ctrl+k");
+    expect(DEFAULT_BINDINGS.find((b) => b.command === "save")?.keys).toBe(
+      "ctrl+s",
+    );
+  });
+});

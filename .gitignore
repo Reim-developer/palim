@@ -3,3 +3,5 @@
 *.palim-journal
 .DS_Store
 apps/desktop/src-tauri/gen/
+node_modules/
+dist/

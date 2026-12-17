@@ -1,0 +1,16 @@
+{
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "main": "./src/index.ts",
+    "name": "@palim/keybindings",
+    "private": true,
+    "scripts": {
+        "test": "vitest run",
+        "typecheck": "tsc --noEmit"
+    },
+    "sideEffects": false,
+    "type": "module",
+    "types": "./src/index.ts",
+    "version": "0.1.0"
+}

@@ -1,0 +1,445 @@
+/* Customizable key bindings for Palim.
+ *
+ * A binding maps a command to a key chord or a short sequence:
+ *
+ *   "ctrl+k"        one chord, modifiers joined with "+"
+ *   "ctrl+shift+z"  modifier order is always ctrl, alt, shift
+ *   "escape"        named keys are lowercase words
+ *   "h", "G", ","   a single character, case included, no "shift+"
+ *   "space"         the space bar on its own (the leader key)
+ *   "space e"       a sequence: chords separated by one space
+ *   "g g"           a sequence of two plain chords
+ *
+ * Scope decides where a binding is live. "global" bindings fire in
+ * every mode; "normal" bindings fire only in Normal mode, where
+ * plain characters do not insert text. Escape is global so it can
+ * leave Insert mode, and it is exempt from conflict detection
+ * because several surfaces also use it to dismiss themselves.
+ */
+
+export type CommandId =
+  | "palette"
+  | "save"
+  | "undo"
+  | "redo"
+  | "find"
+  | "focusMode"
+  | "settings"
+  | "panelFiles"
+  | "panelFind"
+  | "panelLayers"
+  | "panelOutline"
+  | "normalMode"
+  | "insertMode"
+  | "appendMode"
+  | "moveLeft"
+  | "moveRight"
+  | "moveUp"
+  | "moveDown"
+  | "wordForward"
+  | "wordBack"
+  | "goTop"
+  | "goBottom"
+  | "toggleSelect"
+  | "deleteChar"
+  | "undoNormal"
+  | "redoNormal"
+  | "leader";
+
+export type BindingScope = "global" | "normal";
+
+export interface KeyBinding {
+  command: CommandId;
+  label: string;
+  keys: string;
+  scope: BindingScope;
+}
+
+/* The structural subset of KeyboardEvent the normalizer reads, so
+ * callers can pass a DOM event or a plain object in tests. */
+export interface KeyEventLike {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}
+
+export interface BindingConflict {
+  keys: string;
+  scope: BindingScope;
+  commands: CommandId[];
+}
+
+export const COMMAND_IDS: readonly CommandId[] = [
+  "palette",
+  "save",
+  "undo",
+  "redo",
+  "find",
+  "focusMode",
+  "settings",
+  "panelFiles",
+  "panelFind",
+  "panelLayers",
+  "panelOutline",
+  "normalMode",
+  "insertMode",
+  "appendMode",
+  "moveLeft",
+  "moveRight",
+  "moveUp",
+  "moveDown",
+  "wordForward",
+  "wordBack",
+  "goTop",
+  "goBottom",
+  "toggleSelect",
+  "deleteChar",
+  "undoNormal",
+  "redoNormal",
+  "leader",
+];
+
+/* Treat as immutable; copy with mergeBindings(saved) or a map over
+ * the entries before editing. Order is the Settings display order:
+ * global commands first, then leader sequences, then Normal mode. */
+export const DEFAULT_BINDINGS: KeyBinding[] = [
+  { command: "palette", label: "Command palette", keys: "ctrl+k", scope: "global" },
+  { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
+  { command: "undo", label: "Undo", keys: "ctrl+z", scope: "global" },
+  { command: "redo", label: "Redo", keys: "ctrl+shift+z", scope: "global" },
+  { command: "find", label: "Find", keys: "ctrl+f", scope: "global" },
+  { command: "focusMode", label: "Focus mode", keys: "ctrl+shift+f", scope: "global" },
+  { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
+  { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
+  { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
+  { command: "panelFind", label: "Find panel", keys: "space f", scope: "normal" },
+  { command: "panelLayers", label: "Layers panel", keys: "space l", scope: "normal" },
+  { command: "panelOutline", label: "Outline panel", keys: "space o", scope: "normal" },
+  { command: "leader", label: "Leader", keys: "space", scope: "normal" },
+  { command: "insertMode", label: "Insert mode", keys: "i", scope: "normal" },
+  { command: "appendMode", label: "Append", keys: "a", scope: "normal" },
+  { command: "moveLeft", label: "Move left", keys: "h", scope: "normal" },
+  { command: "moveRight", label: "Move right", keys: "l", scope: "normal" },
+  { command: "moveUp", label: "Move up", keys: "k", scope: "normal" },
+  { command: "moveDown", label: "Move down", keys: "j", scope: "normal" },
+  { command: "wordForward", label: "Word forward", keys: "w", scope: "normal" },
+  { command: "wordBack", label: "Word back", keys: "b", scope: "normal" },
+  { command: "goTop", label: "Go to top", keys: "g g", scope: "normal" },
+  { command: "goBottom", label: "Go to bottom", keys: "G", scope: "normal" },
+  { command: "toggleSelect", label: "Toggle selection", keys: "v", scope: "normal" },
+  { command: "deleteChar", label: "Delete character", keys: "x", scope: "normal" },
+  { command: "undoNormal", label: "Undo (Normal)", keys: "u", scope: "normal" },
+  { command: "redoNormal", label: "Redo (Normal)", keys: "ctrl+r", scope: "normal" },
+];
+
+const MODIFIER_KEYS = new Set(["control", "shift", "alt", "meta"]);
+
+/* Named DOM keys mapped to the stored spelling. Anything else with
+ * length over one is lowercased as-is (arrowleft, f5, dead, ...). */
+const NAMED_KEYS: Record<string, string> = {
+  " ": "space",
+  spacebar: "space",
+  esc: "escape",
+  escape: "escape",
+  enter: "enter",
+  tab: "tab",
+  backspace: "backspace",
+  delete: "delete",
+  home: "home",
+  end: "end",
+  pageup: "pageup",
+  pagedown: "pagedown",
+  arrowleft: "arrowleft",
+  arrowright: "arrowright",
+  arrowup: "arrowup",
+  arrowdown: "arrowdown",
+};
+
+/**
+ * Normalize a keyboard event to the stored keys format.
+ *
+ * Ctrl and Meta both become "ctrl", so one binding serves every
+ * platform. Shift is spelled out only when another modifier is
+ * present or the key is a named key: Shift+G is "G", never
+ * "shift+g", while Ctrl+Shift+Z is "ctrl+shift+z". A lone modifier
+ * press yields "" so capture UIs can ignore it.
+ */
+export function eventToKeys(event: KeyEventLike): string {
+  const raw = event.key;
+  if (MODIFIER_KEYS.has(raw.toLowerCase())) return "";
+
+  const ctrl = event.ctrlKey || event.metaKey;
+  const alt = event.altKey;
+
+  let key: string;
+  let shift = false;
+  if (raw.length === 1 && raw !== " ") {
+    if (ctrl || alt) {
+      /* With a modifier held, the letter case carries no meaning;
+       * Shift becomes an explicit modifier instead. Symbols keep
+       * the produced character ("," stays "," under Ctrl). */
+      key = raw.toLowerCase();
+      shift = event.shiftKey;
+    } else {
+      /* The character already encodes Shift: "G", "$", "?". */
+      key = raw;
+    }
+  } else {
+    key = NAMED_KEYS[raw.toLowerCase()] ?? raw.toLowerCase();
+    shift = event.shiftKey;
+  }
+
+  const parts: string[] = [];
+  if (ctrl) parts.push("ctrl");
+  if (alt) parts.push("alt");
+  if (shift) parts.push("shift");
+  parts.push(key);
+  return parts.join("+");
+}
+
+/**
+ * Canonicalize a stored keys string: trim, collapse sequence
+ * whitespace, lowercase modifiers and named keys, order modifiers
+ * ctrl/alt/shift. Single characters keep their case ("G" stays).
+ * Returns "" when the shape is not a usable binding.
+ */
+export function normalizeKeys(keys: string): string {
+  const chords = keys.trim().split(/\s+/).filter(Boolean);
+  if (chords.length === 0) return "";
+  const normalized: string[] = [];
+  for (const chord of chords) {
+    const parts = chord.split("+").filter(Boolean);
+    const key = parts.pop();
+    if (key === undefined) return "";
+    const modifiers = parts.map((part) => part.toLowerCase());
+    if (modifiers.some((part) => !["ctrl", "alt", "shift", "meta"].includes(part))) {
+      return "";
+    }
+    const ordered: string[] = [];
+    if (modifiers.includes("ctrl") || modifiers.includes("meta")) ordered.push("ctrl");
+    if (modifiers.includes("alt")) ordered.push("alt");
+    if (modifiers.includes("shift")) ordered.push("shift");
+    /* Beside a modifier, letter case carries no meaning and the
+     * event normalizer lowercases it; a bare character keeps its
+     * case, so "G" and "g" stay distinct bindings. */
+    ordered.push(
+      key.length === 1
+        ? ordered.length > 0
+          ? key.toLowerCase()
+          : key
+        : (NAMED_KEYS[key.toLowerCase()] ?? key.toLowerCase()),
+    );
+    normalized.push(ordered.join("+"));
+  }
+  return normalized.join(" ");
+}
+
+/** True for "space e" and "g g"; false for "space", "ctrl+k", "". */
+export function isSequence(keys: string): boolean {
+  return keys.trim().split(/\s+/).filter(Boolean).length > 1;
+}
+
+const DISPLAY_NAMES: Record<string, string> = {
+  ctrl: "Ctrl",
+  alt: "Alt",
+  shift: "Shift",
+  escape: "Esc",
+  space: "Space",
+  enter: "Enter",
+  tab: "Tab",
+  backspace: "Backspace",
+  delete: "Delete",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  arrowleft: "Left",
+  arrowright: "Right",
+  arrowup: "Up",
+  arrowdown: "Down",
+};
+
+/**
+ * Display form for menus and Settings: "Ctrl+K", "Ctrl+,",
+ * "Space E", "g g", "G", "Esc". A letter after the leader reads
+ * uppercase; other plain sequence letters keep their case.
+ */
+export function formatKeys(keys: string): string {
+  const chords = keys.trim().split(/\s+/).filter(Boolean);
+  return chords
+    .map((chord, index) => {
+      const parts = chord.split("+").filter(Boolean);
+      return parts
+        .map((part) => {
+          const named = DISPLAY_NAMES[part.toLowerCase()];
+          if (named !== undefined && part.length > 1) return named;
+          if (part.length === 1 && /[a-z]/i.test(part)) {
+            const afterLeader = index > 0 && chords[0] === "space";
+            if (parts.length > 1 || afterLeader) return part.toUpperCase();
+            return part;
+          }
+          return part;
+        })
+        .join("+");
+    })
+    .join(" ");
+}
+
+function scopeMatches(binding: KeyBinding, scope: BindingScope): boolean {
+  return binding.scope === scope || binding.scope === "global";
+}
+
+/**
+ * The binding for one chord or full sequence in a scope. A
+ * scope-specific binding wins over a global one on the same keys,
+ * although findConflicts reports that pairing as a conflict.
+ */
+export function findBinding(
+  bindings: readonly KeyBinding[],
+  keys: string,
+  scope: BindingScope,
+): KeyBinding | undefined {
+  const wanted = normalizeKeys(keys);
+  if (!wanted) return undefined;
+  return (
+    bindings.find((binding) => binding.keys === wanted && binding.scope === scope) ??
+    bindings.find((binding) => binding.keys === wanted && scopeMatches(binding, scope))
+  );
+}
+
+/**
+ * True when some binding in scope starts with these chords and
+ * continues past them, so the caller should wait for the next key
+ * instead of firing or discarding the input.
+ */
+export function hasSequencePrefix(
+  bindings: readonly KeyBinding[],
+  keys: string,
+  scope: BindingScope,
+): boolean {
+  const prefix = normalizeKeys(keys);
+  if (!prefix) return false;
+  return bindings.some(
+    (binding) =>
+      scopeMatches(binding, scope) &&
+      isSequence(binding.keys) &&
+      binding.keys.startsWith(`${prefix} `),
+  );
+}
+
+export function getBinding(
+  bindings: readonly KeyBinding[],
+  command: CommandId,
+): KeyBinding | undefined {
+  return bindings.find((binding) => binding.command === command);
+}
+
+/**
+ * Duplicate keys whose scopes overlap: same scope, or either side
+ * global (a global binding also fires in Normal mode). "escape"
+ * is exempt. A leader prefix is not a conflict: "space" and
+ * "space e" coexist by design.
+ */
+export function findConflicts(bindings: readonly KeyBinding[]): BindingConflict[] {
+  const byKeys = new Map<string, KeyBinding[]>();
+  for (const binding of bindings) {
+    const keys = normalizeKeys(binding.keys);
+    if (!keys || keys === "escape") continue;
+    const group = byKeys.get(keys) ?? [];
+    group.push(binding);
+    byKeys.set(keys, group);
+  }
+  const conflicts: BindingConflict[] = [];
+  for (const [keys, group] of byKeys) {
+    if (group.length < 2) continue;
+    const involved = group.filter((binding, index) =>
+      group.some(
+        (other, otherIndex) =>
+          otherIndex !== index &&
+          (other.scope === binding.scope ||
+            other.scope === "global" ||
+            binding.scope === "global"),
+      ),
+    );
+    if (involved.length < 2) continue;
+    const commands: CommandId[] = [];
+    for (const binding of involved) {
+      if (!commands.includes(binding.command)) commands.push(binding.command);
+    }
+    conflicts.push({
+      keys,
+      scope: involved.some((binding) => binding.scope === "global")
+        ? "global"
+        : "normal",
+      commands,
+    });
+  }
+  return conflicts;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface SavedBinding {
+  keys: string;
+  scope?: BindingScope;
+}
+
+/* Accept the shapes Settings might persist: an array of
+ * {command, keys, scope?} entries, or a record mapping a command
+ * to its keys string or to a {keys, scope?} object. */
+function readSaved(saved: unknown): Map<CommandId, SavedBinding> {
+  const found = new Map<CommandId, SavedBinding>();
+  const known = new Set<string>(COMMAND_IDS);
+  const take = (command: unknown, value: unknown): void => {
+    if (typeof command !== "string" || !known.has(command)) return;
+    const id = command as CommandId;
+    if (found.has(id)) return;
+    if (typeof value === "string") {
+      const keys = normalizeKeys(value);
+      if (keys) found.set(id, { keys });
+      return;
+    }
+    if (isRecord(value) && typeof value.keys === "string") {
+      const keys = normalizeKeys(value.keys);
+      if (!keys) return;
+      const scope =
+        value.scope === "global" || value.scope === "normal"
+          ? value.scope
+          : undefined;
+      found.set(id, scope === undefined ? { keys } : { keys, scope });
+    }
+  };
+  if (Array.isArray(saved)) {
+    for (const entry of saved) {
+      if (isRecord(entry)) take(entry.command, entry);
+    }
+  } else if (isRecord(saved)) {
+    for (const [command, value] of Object.entries(saved)) take(command, value);
+  }
+  return found;
+}
+
+/**
+ * Merge persisted bindings over the defaults. Unknown commands and
+ * malformed entries are dropped, missing commands fall back to
+ * their default, labels always come from the defaults, and the
+ * result is a fresh array in default order with one entry per
+ * command. Passing anything unusable yields the defaults.
+ */
+export function mergeBindings(saved: unknown): KeyBinding[] {
+  const overrides = readSaved(saved);
+  return DEFAULT_BINDINGS.map((fallback) => {
+    const override = overrides.get(fallback.command);
+    if (override === undefined) return { ...fallback };
+    return {
+      command: fallback.command,
+      label: fallback.label,
+      keys: override.keys,
+      scope: override.scope ?? fallback.scope,
+    };
+  });
+}

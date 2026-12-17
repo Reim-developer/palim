@@ -1,0 +1,17 @@
+{
+    "devDependencies": {
+        "typescript": "^5.9.0",
+        "vitest": "^3.2.0"
+    },
+    "name": "palim",
+    "packageManager": "pnpm@10.34.10",
+    "private": true,
+    "scripts": {
+        "build": "pnpm --filter @palim/desktop build",
+        "dev": "pnpm --filter @palim/desktop dev",
+        "test": "vitest run",
+        "typecheck": "pnpm -r typecheck"
+    },
+    "type": "module",
+    "version": "0.1.0"
+}
