@@ -24,3 +24,7 @@
   workspace settings to that directory, and replaces the
   open-by-path field. Clipboard and select-all are customizable
   bindings.
+- Honest state reporting: Layers shows real undo and redo depths,
+  settings paths are the resolved ones, the web preview starts
+  empty and decodes picked files with their real encoding and line
+  ending, and no panel presents stale or invented information.
