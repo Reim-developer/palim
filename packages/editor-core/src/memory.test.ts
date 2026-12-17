@@ -359,6 +359,76 @@ describe("memory backend empty directory picker", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("shows the real name of an empty folder from selection entries", async () => {
+    const emptyReader = {
+      readEntries: (resolve: (entries: unknown[]) => void) => resolve([]),
+    };
+    const input = {
+      type: "",
+      style: {} as Record<string, string>,
+      files: [] as File[],
+      webkitEntries: [
+        {
+          isDirectory: true,
+          isFile: false,
+          name: "myproj",
+          createReader: () => emptyReader,
+        },
+      ],
+      onchange: null as (() => void) | null,
+      oncancel: null as (() => void) | null,
+      setAttribute: vi.fn(),
+      remove: vi.fn(),
+      click: vi.fn(),
+    };
+    vi.stubGlobal("window", {
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      setTimeout,
+      clearTimeout,
+      localStorage: { getItem: () => null, setItem: () => undefined },
+    });
+    vi.stubGlobal("document", {
+      createElement: () => input,
+      body: { append: () => undefined },
+    });
+    try {
+      const backend = createMemoryBackend();
+      const picked = backend.pickOpenDirectory();
+      input.onchange?.();
+      const listing = await picked;
+      expect(listing?.path).toBe("myproj");
+      expect(listing?.name).toBe("myproj");
+      expect(listing?.entries).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("opens a dropped empty folder as the workspace under its name", async () => {
+    const backend = createMemoryBackend();
+    const result = await backend.importFiles(null, [], ["myproj"]);
+    expect(result.opened).toEqual([]);
+    expect(result.workspace?.path).toBe("myproj");
+    expect(result.workspace?.name).toBe("myproj");
+    expect(result.workspace?.entries).toEqual([]);
+    expect(await backend.workspace()).toEqual(result.workspace);
+  });
+
+  it("imports a dropped empty folder into a tree folder", async () => {
+    const backend = createMemoryBackend();
+    await backend.importFiles("proj", [], ["assets"]);
+    const listing = await backend.listDirectory("proj");
+    expect(listing.entries).toEqual([
+      {
+        name: "assets",
+        path: "proj/assets",
+        isDirectory: true,
+        isSymlink: false,
+      },
+    ]);
+  });
 });
 
 describe("memory backend byte accounting", () => {
@@ -493,7 +563,7 @@ describe("memory backend file operations", () => {
     const second = await backend.newDocument();
     const listed = await backend.reorderDocuments([second.id, first.id]);
     expect(listed.map((doc) => doc.id)).toEqual([second.id, first.id]);
-    const opened = await backend.importFiles(null, [
+    const { opened } = await backend.importFiles(null, [
       { path: "dropped.txt", file: new File(["hi"], "dropped.txt") },
     ]);
     expect(opened[0]?.name).toBe("dropped.txt");

@@ -149,5 +149,9 @@
   without the tree context menu. Subfolder roots are covered
   by tests in both backends.
 - Preview directory picker: a selection whose `change` event
-  arrives after focus returns is kept, and an empty folder is
-  reported instead of silently doing nothing.
+  arrives after focus returns is kept, and an empty folder
+  opens under its real name where the browser reports it.
+- Files tree: an empty folder shows its name once, with no
+  note under it. A folder dropped on the editor becomes the
+  workspace, empty or not, and a folder dropped on a tree
+  folder is copied in with its empty subfolders.

@@ -45,6 +45,7 @@ import type {
   FolderSearchOptions,
   FolderSearchResult,
   ImageData,
+  ImportResult,
   Match,
   ReplaceResult,
   SeedDoc,
@@ -160,7 +161,41 @@ function utf8Length(text: string): number {
  * selection settle the promise, after a grace period for a
  * late `change`; a picker promise that never settles would
  * block every operation queued behind it. */
-function pickFiles(directory: boolean): Promise<File[] | null> {
+/** Directory paths in a selection-entry tree, root first. */
+async function collectEntryDirectories(
+  entries: readonly FileSystemEntry[],
+): Promise<string[]> {
+  const directories: string[] = [];
+  const walk = async (
+    entry: FileSystemEntry,
+    prefix: string,
+  ): Promise<void> => {
+    if (!entry.isDirectory) return;
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    directories.push(path);
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    for (;;) {
+      const batch = await new Promise<FileSystemEntry[]>(
+        (resolve, reject) => {
+          reader.readEntries(resolve, reject);
+        },
+      );
+      if (batch.length === 0) break;
+      for (const child of batch) await walk(child, path);
+    }
+  };
+  for (const entry of entries) await walk(entry, "");
+  return directories;
+}
+
+interface PickedFiles {
+  files: File[];
+  /** Directory paths from the selection entries, when the
+   * browser reports them; empty otherwise. */
+  directories: string[];
+}
+
+function pickFiles(directory: boolean): Promise<PickedFiles | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -169,13 +204,13 @@ function pickFiles(directory: boolean): Promise<File[] | null> {
     const cancelSupported = "oncancel" in input;
     let settled = false;
     let focusTimer: number | undefined;
-    const settle = (files: File[] | null): void => {
+    const settle = (picked: PickedFiles | null): void => {
       if (settled) return;
       settled = true;
       window.clearTimeout(focusTimer);
       window.removeEventListener("focus", onFocus);
       input.remove();
-      resolve(files);
+      resolve(picked);
     };
     const onFocus = (): void => {
       focusTimer = window.setTimeout(() => {
@@ -184,8 +219,23 @@ function pickFiles(directory: boolean): Promise<File[] | null> {
     };
     input.onchange = () => {
       /* An empty selection is a selection (an empty folder),
-       * not a cancel; callers decide what it means. */
-      settle(Array.from(input.files ?? []));
+       * not a cancel; callers decide what it means. The file
+       * list alone cannot name an empty folder, so the
+       * selection entries are read too where the browser
+       * reports them: they carry the folder's real name and
+       * its empty subfolders. */
+      const files = Array.from(input.files ?? []);
+      const entries =
+        (input as unknown as { webkitEntries?: FileSystemEntry[] })
+          .webkitEntries ?? [];
+      if (!directory || entries.length === 0) {
+        settle({ files, directories: [] });
+        return;
+      }
+      void collectEntryDirectories(entries).then(
+        (directories) => settle({ files, directories }),
+        () => settle({ files, directories: [] }),
+      );
     };
     input.oncancel = () => settle(null);
     if (!cancelSupported) window.addEventListener("focus", onFocus);
@@ -213,9 +263,12 @@ interface PickedDirectory {
 }
 
 /** Picks a directory. The File System Access API reports the
- * folder itself, so an empty folder opens like any other;
- * the input picker only reports files, so an empty selection
- * there opens as an empty folder too. Null on cancel. */
+ * folder itself, so an empty folder opens under its real
+ * name; the input picker reports files and, where available,
+ * selection entries carrying that same name. Only a browser
+ * that reports neither leaves an empty folder unnamed, and
+ * then the tree header is the single label for it. Null on
+ * cancel. */
 async function pickDirectory(): Promise<PickedDirectory | null> {
   const showDirectoryPicker = (
     window as unknown as {
@@ -255,13 +308,16 @@ async function pickDirectory(): Promise<PickedDirectory | null> {
        * through to the input picker. */
     }
   }
-  const files = await pickFiles(true);
-  if (!files) return null;
+  const picked = await pickFiles(true);
+  if (!picked) return null;
+  const { files, directories } = picked;
+  const entryRoot = directories[0];
+  if (entryRoot) return { root: entryRoot, files, directories };
   const first = files[0];
   if (!first) return { root: "Empty folder", files: [], directories: [] };
   const root =
     (first.webkitRelativePath || first.name).split("/")[0] ?? "workspace";
-  return { root, files, directories: [] };
+  return { root, files, directories };
 }
 
 export function createMemoryBackend(
@@ -567,6 +623,32 @@ export function createMemoryBackend(
       current = current ? `${current}/${part}` : part;
       virtualDirectories.add(current);
     }
+  };
+  /* Registers a picked or dropped folder as the workspace.
+   * Replacing the workspace replaces only its own tree: files
+   * of a previously opened directory stay addressable for the
+   * documents still open from it. */
+  const adoptWorkspaceTree = (
+    root: string,
+    files: readonly { path: string; file: File }[],
+    directories: readonly string[],
+  ): DirectoryListing => {
+    for (const path of [...virtualFiles.keys()]) {
+      if (isUnder(path, root)) virtualFiles.delete(path);
+    }
+    for (const path of [...virtualDirectories]) {
+      if (isUnder(path, root)) virtualDirectories.delete(path);
+    }
+    for (const directory of directories) {
+      virtualDirectories.add(directory);
+    }
+    for (const { path, file } of files) {
+      virtualFiles.set(path, file);
+      ensureDirectories(parentOf(path));
+    }
+    virtualDirectories.add(root);
+    workspaceRoot = root;
+    return listDirectory(root);
   };
   const validateName = (name: string, allowSegments: boolean): string[] => {
     const segments = name.split(/[\\/]/).filter(Boolean);
@@ -1070,8 +1152,8 @@ export function createMemoryBackend(
       /* The preview has no filesystem path to hand back, so the
        * picked file is read into a new in-memory document under
        * an explicit preview path. */
-      const files = await pickFiles(false);
-      const file = files?.[0];
+      const picked = await pickFiles(false);
+      const file = picked?.files[0];
       if (!file) return null;
       const buffer = await file.arrayBuffer().catch(() => null);
       if (!buffer) return null;
@@ -1093,30 +1175,14 @@ export function createMemoryBackend(
       const picked = await pickDirectory();
       if (!picked) return null;
       const { root, files, directories } = picked;
-      /* Replacing the workspace replaces only its own tree:
-       * files of a previously opened directory stay addressable
-       * for the documents still open from it. */
-      for (const path of [...virtualFiles.keys()]) {
-        if (path === root || path.startsWith(`${root}/`)) {
-          virtualFiles.delete(path);
-        }
-      }
-      for (const path of [...virtualDirectories]) {
-        if (path === root || path.startsWith(`${root}/`)) {
-          virtualDirectories.delete(path);
-        }
-      }
-      for (const directory of directories) {
-        virtualDirectories.add(directory);
-      }
-      for (const file of files) {
-        const path = file.webkitRelativePath || file.name;
-        virtualFiles.set(path, file);
-        ensureDirectories(parentOf(path));
-      }
-      virtualDirectories.add(root);
-      workspaceRoot = root;
-      return listDirectory(workspaceRoot);
+      return adoptWorkspaceTree(
+        root,
+        files.map((file) => ({
+          path: file.webkitRelativePath || file.name,
+          file,
+        })),
+        directories,
+      );
     },
     async listDirectory(path: string): Promise<DirectoryListing> {
       const known =
@@ -1235,25 +1301,47 @@ export function createMemoryBackend(
     async importFiles(
       directory: string | null,
       files: { path: string; file: File }[],
-    ): Promise<Stats[]> {
-      const opened: Stats[] = [];
-      for (const { path, file } of files) {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        if (directory) {
+      directories: string[] = [],
+    ): Promise<ImportResult> {
+      if (directory) {
+        for (const dropped of directories) {
+          ensureDirectories(`${directory}/${dropped}`);
+        }
+        for (const { path, file } of files) {
           const target = uniqueCopyPath(`${directory}/${path}`);
           ensureDirectories(parentOf(target));
           virtualFiles.set(target, file);
-        } else {
-          let target = path;
-          for (let n = 2; entryExists(target); n += 1) {
-            target = `${path} (${n})`;
-          }
-          ensureDirectories(parentOf(target));
-          virtualFiles.set(target, file);
-          opened.push(stats(addBytesDocument(nameOf(target), target, bytes)));
         }
+        return { opened: [], workspace: null };
       }
-      return opened;
+      /* A single dropped folder becomes the workspace under
+       * its real name, empty or not; loose files open. */
+      const roots = directories.filter(
+        (dropped) =>
+          !directories.some(
+            (other) => other !== dropped && dropped.startsWith(`${other}/`),
+          ),
+      );
+      const root = roots.length === 1 ? roots[0] : undefined;
+      if (root && files.every(({ path }) => isUnder(path, root))) {
+        return {
+          opened: [],
+          workspace: adoptWorkspaceTree(root, files, directories),
+        };
+      }
+      for (const dropped of directories) ensureDirectories(dropped);
+      const opened: Stats[] = [];
+      for (const { path, file } of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let target = path;
+        for (let n = 2; entryExists(target); n += 1) {
+          target = `${path} (${n})`;
+        }
+        ensureDirectories(parentOf(target));
+        virtualFiles.set(target, file);
+        opened.push(stats(addBytesDocument(nameOf(target), target, bytes)));
+      }
+      return { opened, workspace: null };
     },
     async loadSettings(): Promise<SettingsFiles> {
       return {

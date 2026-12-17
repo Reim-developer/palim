@@ -1508,15 +1508,29 @@ export class EditorStore {
     return this.transferEntries(paths, destinationDirectory, true);
   }
 
-  /** Browser-dropped files in the preview. */
+  /** Browser-dropped files in the preview. A single dropped
+   * folder becomes the workspace, as on the desktop. */
   importDroppedFiles(
     directory: string | null,
-    files: { path: string; file: File }[],
+    dropped: {
+      files: { path: string; file: File }[];
+      directories: string[];
+    },
     groupId?: number,
   ): Promise<void> {
     return this.#enqueue(async () => {
       if (groupId !== undefined) await this.#focusGroupLocked(groupId);
-      const opened = await this.#backend.importFiles(directory, files);
+      const { opened, workspace } = await this.#backend.importFiles(
+        directory,
+        dropped.files,
+        dropped.directories,
+      );
+      if (workspace) {
+        this.#adoptWorkspace(workspace);
+        this.panel = "files";
+        this.leftOpen = true;
+        this.#workspaceListeners.emit(workspace.path);
+      }
       this.#syncDocs();
       for (const stats of opened) this.#adoptTab(this.activeGroup, stats.id);
       const last = opened[opened.length - 1];

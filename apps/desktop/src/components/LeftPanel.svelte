@@ -450,9 +450,9 @@
       }
       return;
     }
-    if (event.dataTransfer && event.dataTransfer.files.length > 0) {
-      void collectDroppedFiles(event.dataTransfer).then((files) =>
-        editor.importDroppedFiles(directory, files),
+    if (event.dataTransfer && event.dataTransfer.items.length > 0) {
+      void collectDroppedFiles(event.dataTransfer).then((dropped) =>
+        editor.importDroppedFiles(directory, dropped),
       );
     }
   }
@@ -728,11 +728,6 @@
               }}
               onblur={commitInline}
             />
-          </div>
-        {/if}
-        {#if editor.expandedDirectories.includes(root) && (editor.directoryEntries[root]?.length ?? 0) === 0 && !inlineEdit}
-          <div class="tree-row tree-note" style:padding-left="20px" style:--depth="1">
-            <span>Empty folder</span>
           </div>
         {/if}
         {#each treeRows as row (row.entry?.path ?? row.note + row.depth)}

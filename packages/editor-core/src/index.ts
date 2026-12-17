@@ -27,6 +27,7 @@ export type {
   FolderSearchOptions,
   FolderSearchResult,
   ImageData,
+  ImportResult,
   LineEnding,
   LspCompletion,
   LspDiagnostic,

@@ -97,13 +97,13 @@
       }
       return;
     }
-    if (event.dataTransfer && event.dataTransfer.files.length > 0) {
+    if (event.dataTransfer && event.dataTransfer.items.length > 0) {
       event.preventDefault();
       const target = document.elementFromPoint(event.clientX, event.clientY);
       const groupEl = target?.closest<HTMLElement>("[data-group-id]");
       const groupId = groupEl ? Number(groupEl.dataset.groupId) : undefined;
       void collectDroppedFiles(event.dataTransfer)
-        .then((files) => editor.importDroppedFiles(null, files, groupId))
+        .then((dropped) => editor.importDroppedFiles(null, dropped, groupId))
         .then(focusEditor);
     }
   }

@@ -164,6 +164,14 @@ export interface DirectoryListing {
   truncated: boolean;
 }
 
+/** Result of a browser drop import: documents opened, and the
+ * workspace listing when a single dropped folder became the
+ * workspace. */
+export interface ImportResult {
+  opened: Stats[];
+  workspace: DirectoryListing | null;
+}
+
 export const ENCODINGS = [
   "UTF-8",
   "UTF-8 BOM",
@@ -367,13 +375,16 @@ export interface Backend {
   revealEntry(path: string): Promise<void>;
   /** Reorder open documents (tab drag) to the given id order. */
   reorderDocuments(ids: number[]): Promise<DocumentSummary[]>;
-  /** Import browser-dropped files. With a directory, they land
-   * in that tree folder; without one, they open as documents.
-   * Desktop drops arrive as paths instead and never call this. */
+  /** Import browser-dropped files and directories. With a
+   * directory, they land in that tree folder; without one, a
+   * single dropped folder becomes the workspace and loose
+   * files open as documents. Desktop drops arrive as paths
+   * instead and never call this. */
   importFiles(
     directory: string | null,
     files: { path: string; file: File }[],
-  ): Promise<Stats[]>;
+    directories?: string[],
+  ): Promise<ImportResult>;
   /** Both settings documents. The hint is an open document path,
    * used to find the workspace root; nothing is created. */
   loadSettings(workspaceHint?: string): Promise<SettingsFiles>;

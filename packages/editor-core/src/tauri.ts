@@ -21,6 +21,7 @@ import type {
   FolderSearchOptions,
   FolderSearchResult,
   ImageData,
+  ImportResult,
   LspCompletion,
   LspDiagnostic,
   LspHover,
@@ -303,9 +304,9 @@ export function createTauriBackend(): TauriBackend {
         await invoke<DocumentSummary[]>("reorder_documents", { ids }),
       );
     },
-    async importFiles(): Promise<Stats[]> {
+    async importFiles(): Promise<ImportResult> {
       /* Desktop drops carry paths, handled by the editor. */
-      return [];
+      return { opened: [], workspace: null };
     },
     loadSettings: (workspaceHint?: string) =>
       invoke<SettingsFiles>("load_settings", {
