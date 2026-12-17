@@ -17,13 +17,17 @@
   import { clamp } from "@/lib/format";
   import { attachKeyboard } from "@/lib/keyboard";
   import { editor } from "@/state/editor.svelte";
+  import { settings } from "@/state/settings.svelte";
 
   let leftWidth = $state(264);
   let rightWidth = $state(240);
 
   onMount(() => {
     const detach = attachKeyboard();
-    void editor.boot().then(focusEditor);
+    void editor
+      .boot()
+      .then(() => settings.load(editor.stats?.path))
+      .then(focusEditor);
     return detach;
   });
 

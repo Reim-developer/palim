@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { tokenize } from "@palim/editor-core";
-import type { Match } from "@palim/editor-core";
+import type { Match, TokenizeLanguage } from "@palim/editor-core";
+import type { Diagnostic } from "@palim/settings";
 import { charLength } from "@/lib/format";
 import type { Pos, SelectionRange } from "@/lib/format";
 
@@ -13,7 +14,7 @@ import type { Pos, SelectionRange } from "@/lib/format";
  * column. Pure, so the editor surface only maps segments to spans. */
 
 export type LineSegment =
-  | { kind: "text"; text: string; className: string }
+  | { kind: "text"; text: string; className: string; title?: string }
   | { kind: "caret" };
 
 export interface LineBodyInput {
@@ -23,10 +24,22 @@ export interface LineBodyInput {
   selection: SelectionRange | null;
   matches: readonly Match[];
   matchQuery: string;
+  diagnostics?: readonly Diagnostic[];
+  language?: TokenizeLanguage;
 }
 
 export function buildLineSegments(input: LineBodyInput): LineSegment[] {
   const { text, lineNo, cursor, selection, matches, matchQuery } = input;
+  const diagnostics = (input.diagnostics ?? []).filter(
+    (diagnostic) =>
+      lineNo >= diagnostic.line && lineNo <= diagnostic.endLine,
+  );
+  const diagnosticAt = (col: number): Diagnostic | undefined =>
+    diagnostics.find(
+      (diagnostic) =>
+        (lineNo > diagnostic.line || col >= diagnostic.column) &&
+        (lineNo < diagnostic.endLine || col < diagnostic.endColumn),
+    );
   const chars = Array.from(text);
   const isHeading = /^#{1,6}\s/.test(text);
   const lineMatches = matchQuery
@@ -60,13 +73,19 @@ export function buildLineSegments(input: LineBodyInput): LineSegment[] {
     ) {
       classes.push("match");
     }
+    const diagnostic = diagnosticAt(col);
+    if (diagnostic) {
+      classes.push(
+        diagnostic.severity === "warning" ? "diag-warning" : "diag-error",
+      );
+    }
     return classes;
   };
 
   const synClass: string[] = new Array<string>(chars.length).fill("");
   if (!isHeading) {
     let col = 0;
-    for (const token of tokenize(text)) {
+    for (const token of tokenize(text, input.language ?? "generic")) {
       const length = charLength(token.text);
       for (let i = 0; i < length && col + i < chars.length; i += 1) {
         synClass[col + i] = token.cls;
@@ -80,9 +99,14 @@ export function buildLineSegments(input: LineBodyInput): LineSegment[] {
   const segments: LineSegment[] = [];
   let run = "";
   let runClass: string | null = null;
+  let runTitle: string | undefined = undefined;
   const flush = (): void => {
     if (!run) return;
-    segments.push({ kind: "text", text: run, className: runClass ?? "" });
+    const segment: LineSegment =
+      runTitle === undefined
+        ? { kind: "text", text: run, className: runClass ?? "" }
+        : { kind: "text", text: run, className: runClass ?? "", title: runTitle };
+    segments.push(segment);
     run = "";
   };
   for (let col = 0; col <= chars.length; col += 1) {
@@ -90,14 +114,17 @@ export function buildLineSegments(input: LineBodyInput): LineSegment[] {
       flush();
       segments.push({ kind: "caret" });
       runClass = null;
+      runTitle = undefined;
     }
     if (col === chars.length) break;
     const cls = [synClass[col] ?? "", ...overlayAt(col)]
       .filter(Boolean)
       .join(" ");
-    if (cls !== runClass) {
+    const title = diagnosticAt(col)?.message;
+    if (cls !== runClass || title !== runTitle) {
       flush();
       runClass = cls;
+      runTitle = title;
     }
     run += chars[col] ?? "";
   }

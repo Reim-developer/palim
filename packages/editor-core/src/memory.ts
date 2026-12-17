@@ -38,7 +38,9 @@ export const SAMPLE_DOCS: SampleDoc[] = [
       "  file, and heading in one place.",
       "- Esc enters Normal mode (hjkl, w, b, gg, G, v, x, u).",
       "  i returns to Insert. Typing works by default.",
-      "  Key bindings are customizable in Settings (Ctrl+,).",
+      "  Key bindings are customizable in Settings (Ctrl+,),",
+      "  backed by JSONC settings: ~/.palim/settings.json for",
+      "  you, .palim/settings.json per workspace (it wins).",
       "",
       "## Design",
       "",
@@ -216,7 +218,16 @@ export function createMemoryBackend(
     }
   };
 
-  const stats = (): Stats => ({
+  const stats = (): Stats => {
+    /* Unsaved settings edits persist like a journal: reloading
+     * the preview reapplies them, as journal recovery does on
+     * the desktop. The dirty flag still tracks unsaved state. */
+    const scope = settingsScopeOf(active.path);
+    if (scope) {
+      settingsText[scope] = active.lines.join("\n");
+      storeSettings(scope, settingsText[scope]);
+    }
+    return {
     path: active.path,
     bytes: active.lines.join("\n").length,
     lines: active.lines.length,
@@ -229,7 +240,8 @@ export function createMemoryBackend(
     detection: active.detection,
     decode_errors: false,
     line_ending: active.lineEnding,
-  });
+    };
+  };
   const snapshot = (): void => {
     active.undoStack.push(active.lines.slice());
     if (active.undoStack.length > 200) active.undoStack.shift();

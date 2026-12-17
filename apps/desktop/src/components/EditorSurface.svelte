@@ -4,9 +4,10 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
+  import { isSettingsPath } from "@palim/settings";
   import Icon from "@/components/Icon.svelte";
   import { EDITOR_ID, focusEditor } from "@/lib/dom";
-  import { charLength, clamp, fileName } from "@/lib/format";
+  import { charLength, clamp } from "@/lib/format";
   import type { Pos } from "@/lib/format";
   import { buildLineSegments } from "@/lib/segments";
   import { editor } from "@/state/editor.svelte";
@@ -143,7 +144,7 @@
       <div class="tabs" role="tablist">
         {#each editor.docs as doc (doc.path)}
           {@const active = Boolean(
-            editor.stats && fileName(editor.stats.path) === doc.name,
+            editor.stats && editor.stats.path === doc.path,
           )}
           <div
             class="tab"
@@ -151,7 +152,7 @@
             role="tab"
             aria-selected={active}
             tabindex="-1"
-            onclick={() => void editor.activateTab(doc.name).then(focusEditor)}
+            onclick={() => void editor.activateTab(doc.path).then(focusEditor)}
             onkeydown={() => {}}
           >
             <Icon name="file" class="tab-icon" />
@@ -165,7 +166,7 @@
                 aria-label="Close {doc.name}"
                 onclick={(event) => {
                   event.stopPropagation();
-                  void editor.closeDocument(doc.name);
+                  void editor.closeDocument(doc.path);
                 }}
               >
                 <Icon name="close" />
@@ -212,6 +213,32 @@
       {/each}
     </div>
 
+    {#if editor.diagnostics.length > 0}
+      <div class="diagnostics-bar" role="list" aria-label="Problems">
+        {#each editor.diagnostics.slice(0, 4) as diagnostic (diagnostic.start + diagnostic.message)}
+          <button
+            type="button"
+            class="diagnostic-row"
+            class:warning={diagnostic.severity === "warning"}
+            onclick={() =>
+              void editor
+                .goTo(diagnostic.line, diagnostic.column)
+                .then(focusEditor)}
+          >
+            <span class="where">
+              {diagnostic.line + 1}:{diagnostic.column + 1}
+            </span>
+            <span class="message">{diagnostic.message}</span>
+          </button>
+        {/each}
+        {#if editor.diagnostics.length > 4}
+          <span class="diagnostics-more">
+            +{editor.diagnostics.length - 4} more
+          </span>
+        {/if}
+      </div>
+    {/if}
+
     <div class="editor-row">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -230,7 +257,25 @@
             {@const lineNo = editor.topLine + index}
             <div class="line" class:current={lineNo === editor.cursor.line}>
               <span class="gutter">
-                {#if editor.changedLines.includes(lineNo)}
+                {#if editor.diagnostics.some(
+                  (d) => lineNo >= d.line && lineNo <= d.endLine,
+                )}
+                  <span
+                    class="diagnostic-mark"
+                    class:warning={editor.diagnostics.some(
+                      (d) =>
+                        d.severity === "warning" &&
+                        lineNo >= d.line &&
+                        lineNo <= d.endLine,
+                    ) &&
+                      !editor.diagnostics.some(
+                        (d) =>
+                          d.severity === "error" &&
+                          lineNo >= d.line &&
+                          lineNo <= d.endLine,
+                      )}
+                  ></span>
+                {:else if editor.changedLines.includes(lineNo)}
                   <span class="change-mark"></span>
                 {/if}
                 {lineNo + 1}
@@ -243,11 +288,18 @@
                   selection: editor.selection,
                   matches: editor.matches,
                   matchQuery: editor.matchQuery,
+                  diagnostics: editor.diagnostics,
+                  language:
+                    editor.stats && isSettingsPath(editor.stats.path)
+                      ? "jsonc"
+                      : "generic",
                 }) as segment}
                   {#if segment.kind === "caret"}
                     <span class="caret"></span>
                   {:else}
-                    <span class={segment.className}>{segment.text}</span>
+                    <span class={segment.className} title={segment.title}
+                      >{segment.text}</span
+                    >
                   {/if}
                 {/each}
               </span>
@@ -287,6 +339,14 @@
               <div
                 class="scroll-mark"
                 style:top="{(match.line / editor.stats.lines) * editorHeight}px"
+              ></div>
+            {/each}
+            {#each editor.diagnostics.slice(0, 400) as diagnostic}
+              <div
+                class="scroll-mark diagnostic"
+                class:warning={diagnostic.severity === "warning"}
+                style:top="{(diagnostic.line / editor.stats.lines) *
+                  editorHeight}px"
               ></div>
             {/each}
             <div

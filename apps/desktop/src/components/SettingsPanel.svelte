@@ -6,13 +6,21 @@
    */
   import { eventToKeys, formatKeys, isSequence } from "@palim/keybindings";
   import type { BindingScope, CommandId } from "@palim/keybindings";
+  import type { SettingsScope } from "@palim/settings";
   import { focusEditor } from "@/lib/dom";
+  import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
+  import { settings } from "@/state/settings.svelte";
 
-  /* Key bindings, grouped by scope. Click a binding and press the
-   * new keys; sequence bindings accept two keystrokes when the
-   * first is the leader or "g". Esc cancels. Changes apply
-   * immediately and persist locally. */
+  /* Settings: two JSONC documents, one panel.
+   *
+   * The scope selector chooses which document edits land in:
+   * User (~/.palim/settings.json) or Workspace
+   * (<workspace>/.palim/settings.json, overriding User). Open
+   * JSON edits the same document as text, with schema
+   * diagnostics; the panel and the JSON stay in sync either
+   * way. Binding rows show provenance only when the effective
+   * value comes from another layer than the one being edited. */
 
   interface Capture {
     command: CommandId;
@@ -55,9 +63,12 @@
         return;
       }
       const keys = current.first ? `${current.first} ${chord}` : chord;
-      keyBindings.setBinding(current.command, keys);
-      endCapture();
-      focusEditor();
+      void keyBindings.setBinding(current.command, keys).then((ok) => {
+        if (ok) {
+          endCapture();
+          focusEditor();
+        }
+      });
     };
     window.addEventListener("keydown", onKeyDown, { capture: true });
     return () =>
@@ -68,20 +79,142 @@
     { scope: "global", title: "Global" },
     { scope: "normal", title: "Normal" },
   ];
+  const scopes: { scope: SettingsScope; title: string }[] = [
+    { scope: "user", title: "User" },
+    { scope: "workspace", title: "Workspace" },
+  ];
+
+  function sourceLabel(source: string): string {
+    if (source === settings.selectedScope || source === "default") return "";
+    return source === "legacy" ? "Legacy" : source[0]?.toUpperCase() + source.slice(1);
+  }
+
+  /* Short form for the panel; the full path is the tooltip. The
+   * scope selector already says which document this is. */
+  const displayPath = $derived(
+    settings.selectedScope === "user"
+      ? "~/.palim/settings.json"
+      : ".palim/settings.json",
+  );
+  /* The editor diagnostics bar already lists these when the
+   * selected document is open; listing them here too would say
+   * the same thing twice. */
+  const showDiagnostics = $derived(
+    editor.stats?.path !== settings.selected.path,
+  );
+
+  function openJson(scope: SettingsScope): void {
+    void settings.openSettings(scope).then(focusEditor);
+  }
+
+  function goToDiagnostic(line: number, column: number): void {
+    void settings
+      .openSettings(settings.selectedScope)
+      .then(() => editor.goTo(line, column))
+      .then(focusEditor);
+  }
 </script>
 
 <div class="settings">
-  <p class="panel-note settings-note">
-    Bindings apply immediately and are saved locally. Click a binding, then
-    press the new keys; Esc cancels.
-  </p>
+  <div class="settings-scopes" role="tablist" aria-label="Settings scope">
+    {#each scopes as entry (entry.scope)}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={settings.selectedScope === entry.scope}
+        class="settings-scope"
+        class:active={settings.selectedScope === entry.scope}
+        onclick={() => (settings.selectedScope = entry.scope)}
+      >
+        {entry.title}
+        {#if settings.stateFor(entry.scope).diagnostics.length > 0}
+          <span class="settings-scope-errors">
+            {settings.stateFor(entry.scope).diagnostics.length}
+          </span>
+        {/if}
+      </button>
+    {/each}
+  </div>
+  <div class="settings-path-row">
+    <span class="settings-path" title={settings.selected.path}>
+      {displayPath}
+    </span>
+    <button
+      type="button"
+      class="text-btn settings-open-json"
+      onclick={() => openJson(settings.selectedScope)}
+    >
+      Open JSON
+    </button>
+  </div>
+
+  {#if settings.error}
+    <p class="settings-error">{settings.error}</p>
+  {/if}
+  {#each showDiagnostics ? settings.selected.diagnostics : [] as diagnostic (diagnostic.start + diagnostic.message)}
+    <button
+      type="button"
+      class="settings-diagnostic"
+      class:warning={diagnostic.severity === "warning"}
+      onclick={() => goToDiagnostic(diagnostic.line, diagnostic.column)}
+    >
+      <span class="where">{diagnostic.line + 1}:{diagnostic.column + 1}</span>
+      <span>{diagnostic.message}</span>
+    </button>
+  {/each}
+
+  <div class="settings-section">Editor</div>
+  <div class="settings-row">
+    <label class="settings-label" for="palim-tab-size">Tab size</label>
+    {#if sourceLabel(settings.effective.editorSources.tabSize)}
+      <span class="settings-source">
+        {sourceLabel(settings.effective.editorSources.tabSize)}
+      </span>
+    {/if}
+    <input
+      id="palim-tab-size"
+      class="settings-number"
+      type="number"
+      min="1"
+      max="16"
+      value={settings.effective.editor.tabSize}
+      onchange={(event) => {
+        const value = Number(event.currentTarget.value);
+        if (Number.isInteger(value) && value >= 1 && value <= 16) {
+          void settings.setEditorSetting("tabSize", value);
+        }
+      }}
+    />
+  </div>
+  <div class="settings-row">
+    <label class="settings-label" for="palim-insert-spaces">Insert spaces</label>
+    {#if sourceLabel(settings.effective.editorSources.insertSpaces)}
+      <span class="settings-source">
+        {sourceLabel(settings.effective.editorSources.insertSpaces)}
+      </span>
+    {/if}
+    <input
+      id="palim-insert-spaces"
+      class="settings-checkbox"
+      type="checkbox"
+      checked={settings.effective.editor.insertSpaces}
+      onchange={(event) =>
+        void settings.setEditorSetting(
+          "insertSpaces",
+          event.currentTarget.checked,
+        )}
+    />
+  </div>
+
   {#each groups as group (group.scope)}
     <div class="settings-group">
-      <div class="settings-section">{group.title}</div>
+      <div class="settings-section">{group.title} key bindings</div>
       {#each keyBindings.bindings.filter((b) => b.scope === group.scope) as binding (binding.command)}
         {@const capturing = capture?.command === binding.command}
+        {@const source = sourceLabel(keyBindings.sourceFor(binding.command))}
         <div class="settings-row">
           <span class="settings-label">{binding.label}</span>
+          {#if source}<span class="settings-source">{source}</span>{/if}
           <button
             class="settings-keys"
             class:capturing
@@ -106,9 +239,9 @@
     class="text-btn settings-reset"
     onclick={() => {
       endCapture();
-      keyBindings.resetBindings();
+      void keyBindings.resetBindings();
     }}
   >
-    Reset all
+    Reset {settings.selectedScope} bindings
   </button>
 </div>

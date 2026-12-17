@@ -3,9 +3,11 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import { FIND_LIMIT, createBackend } from "@palim/editor-core";
+import { FIND_LIMIT } from "@palim/editor-core";
 import type { Backend, Match, Stats } from "@palim/editor-core";
-import { SAMPLE_DOC_ENTRIES, normalizeStats } from "@/lib/backend";
+import { isSettingsPath } from "@palim/settings";
+import type { Diagnostic } from "@palim/settings";
+import { SAMPLE_DOC_ENTRIES, backend, normalizeStats } from "@/lib/backend";
 import type { DocEntry, StatsView } from "@/lib/backend";
 import {
   charLength,
@@ -37,6 +39,11 @@ export interface FindResult {
 
 type RefreshMode = "cursor" | "scroll" | "recenter";
 
+/** Notified after document operations. `text` carries the full
+ * document only for settings files, which are small; other
+ * documents report null so the webview never holds them whole. */
+export type DocumentListener = (path: string, text: string | null) => void;
+
 const FIND_RESULT_LIMIT = 200;
 
 export class EditorStore {
@@ -60,6 +67,8 @@ export class EditorStore {
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
   outline = $state<OutlineEntry[]>([]);
+  /** Schema/syntax diagnostics for the active settings document. */
+  diagnostics = $state<Diagnostic[]>([]);
   mode = $state<Mode>("insert");
   /** Pending leader/sequence prefix, shown once in the status bar. */
   pendingKeys = $state("");
@@ -73,10 +82,16 @@ export class EditorStore {
   #backend: Backend;
   #queue: Promise<void> = Promise.resolve();
   #booted = false;
+  #listeners = new Set<DocumentListener>();
 
   constructor() {
-    this.#backend = createBackend();
+    this.#backend = backend;
     this.backendKind = this.#backend.kind;
+  }
+
+  addDocumentListener(listener: DocumentListener): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
   }
 
   /* ------------------------------------------------------------ */
@@ -145,6 +160,12 @@ export class EditorStore {
     this.docs = this.#docsFromBackend(stats);
     if (options.outline) await this.#refreshOutline(stats);
     await this.#refresh();
+    if (this.#listeners.size > 0) {
+      const text = isSettingsPath(stats.path)
+        ? (await this.#backend.getLines(0, stats.lines)).join("\n")
+        : null;
+      for (const listener of this.#listeners) listener(stats.path, text);
+    }
   }
 
   #resetDocumentView(): void {
@@ -157,6 +178,7 @@ export class EditorStore {
     this.matchQuery = "";
     this.findSummary = "";
     this.findResults = [];
+    this.diagnostics = [];
   }
 
   #markChanged(line: number): void {
@@ -251,26 +273,24 @@ export class EditorStore {
     });
   }
 
-  activateTab(name: string): Promise<void> {
+  activateTab(path: string): Promise<void> {
     return this.#enqueue(async () => {
       if (this.#backend.kind !== "memory" || !this.#backend.activate) return;
-      if (this.stats && fileName(this.stats.path) === name) return;
+      if (this.stats && this.stats.path === path) return;
       this.#resetDocumentView();
-      await this.#applyStats(this.#backend.activate(name), { outline: true });
+      await this.#applyStats(this.#backend.activate(path), { outline: true });
     });
   }
 
-  closeDocument(name: string): Promise<void> {
+  closeDocument(path: string): Promise<void> {
     return this.#enqueue(async () => {
       const docs = this.#backend.docs;
       if (this.#backend.kind !== "memory" || !docs || !this.#backend.activate) {
         this.#clearDocument();
         return;
       }
-      const wasActive = Boolean(
-        this.stats && fileName(this.stats.path) === name,
-      );
-      const index = docs.findIndex((doc) => doc.name === name);
+      const wasActive = Boolean(this.stats && this.stats.path === path);
+      const index = docs.findIndex((doc) => doc.path === path);
       if (index !== -1) docs.splice(index, 1);
       if (docs.length === 0) {
         this.#clearDocument();
@@ -278,7 +298,7 @@ export class EditorStore {
       }
       if (wasActive && docs[0]) {
         this.#resetDocumentView();
-        await this.#applyStats(this.#backend.activate(docs[0].name), {
+        await this.#applyStats(this.#backend.activate(docs[0].path), {
           outline: true,
         });
       } else {
@@ -289,6 +309,7 @@ export class EditorStore {
 
   #clearDocument(): void {
     this.stats = null;
+    this.diagnostics = [];
     this.lines = [];
     this.docs = [];
     this.outline = [];
@@ -303,6 +324,27 @@ export class EditorStore {
       this.changedLines = [];
       this.message = "";
       await this.#applyStats(stats);
+    });
+  }
+
+  /** Replaces the whole document as one visible change. Used by
+   * the Settings UI when the settings document is open, so the
+   * edit goes through the journal like any other. */
+  replaceWholeText(text: string): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      const lastLine = this.stats.lines - 1;
+      const tail = await this.#backend.getLines(lastLine, 1);
+      const deleted = await this.#backend.deleteRange(
+        0,
+        0,
+        lastLine,
+        charLength(tail[0] ?? ""),
+      );
+      const stats = text
+        ? await this.#backend.insert(0, 0, text)
+        : deleted;
+      await this.#applyStats(stats, { outline: true });
     });
   }
 

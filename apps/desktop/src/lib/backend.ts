@@ -3,8 +3,8 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import { ENCODINGS, SAMPLE_DOCS } from "@palim/editor-core";
-import type { DocumentSummary, Stats } from "@palim/editor-core";
+import { ENCODINGS, SAMPLE_DOCS, createBackend } from "@palim/editor-core";
+import type { Backend, DocumentSummary, Stats } from "@palim/editor-core";
 
 /* View shape for backend stats.
  *
@@ -58,3 +58,7 @@ export const SAMPLE_DOC_ENTRIES: DocEntry[] = SAMPLE_DOCS.map((doc) => ({
   name: doc.name,
   path: doc.path,
 }));
+
+/** The one backend instance: editor and settings share it, so the
+ * preview's in-memory documents are the same documents. */
+export const backend: Backend = createBackend();

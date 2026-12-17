@@ -13,6 +13,7 @@
   import { fuzzyScore } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
+  import { settings } from "@/state/settings.svelte";
 
   /* Command palette: every action, file, and heading in one place. */
 
@@ -132,6 +133,20 @@
       },
       {
         kind: "command",
+        label: "Open User Settings (JSON)",
+        hint: "~/.palim/settings.json",
+        refocusEditor: true,
+        run: () => settings.openSettings("user"),
+      },
+      {
+        kind: "command",
+        label: "Open Workspace Settings (JSON)",
+        hint: ".palim/settings.json",
+        refocusEditor: true,
+        run: () => settings.openSettings("workspace"),
+      },
+      {
+        kind: "command",
         label: "Toggle Focus mode",
         hint: hint("focusMode"),
         refocusEditor: true,
@@ -173,7 +188,7 @@
           label: doc.name,
           hint: doc.path,
           refocusEditor: true,
-          run: () => editor.activateTab(doc.name),
+          run: () => editor.activateTab(doc.path),
         });
       }
     }

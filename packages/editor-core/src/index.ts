@@ -27,7 +27,7 @@ export type { MemoryBackend, MemoryDocument } from "./memory";
 export { createTauriBackend, hasTauri } from "./tauri";
 export type { TauriBackend } from "./tauri";
 export { KEYWORDS, tokenize } from "./tokenize";
-export type { Token, TokenClass } from "./tokenize";
+export type { Token, TokenClass, TokenizeLanguage } from "./tokenize";
 
 /** The real core under Tauri, the seeded preview anywhere else. */
 export function createBackend(): Backend {

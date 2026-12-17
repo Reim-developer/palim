@@ -3,37 +3,21 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import {
-  DEFAULT_BINDINGS,
-  findConflicts,
-  formatKeys,
-  getBinding,
-  mergeBindings,
-} from "@palim/keybindings";
+import { findConflicts, formatKeys, getBinding } from "@palim/keybindings";
 import type { CommandId, KeyBinding } from "@palim/keybindings";
+import { settings } from "@/state/settings.svelte";
 
-/* User key bindings.
+/* Key bindings are a view over settings.
  *
- * Only overrides are persisted (command -> keys) under
- * "palim.keybindings.v1"; the effective list is mergeBindings over
- * the defaults, so new commands in a later version arrive with
- * their default keys instead of vanishing from a saved snapshot.
- * Changes apply immediately: dispatch and Settings read the same
- * list. */
-
-const STORAGE_KEY = "palim.keybindings.v1";
-
-function loadBindings(): KeyBinding[] {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    return mergeBindings(raw ? (JSON.parse(raw) as unknown) : null);
-  } catch {
-    return mergeBindings(null);
-  }
-}
+ * The effective list is defaults, then user settings
+ * (~/.palim/settings.json), then workspace settings
+ * (<workspace>/.palim/settings.json). Editing a binding in the
+ * Settings UI writes the selected scope's document; editing the
+ * JSON applies the same way. Dispatch and Settings read this
+ * one list, so a rebind takes effect immediately. */
 
 export class KeyBindingsStore {
-  bindings = $state<KeyBinding[]>(loadBindings());
+  bindings: KeyBinding[] = $derived(settings.effective.keyBindings);
   /** True while Settings is capturing a new binding. */
   capturing = $state(false);
 
@@ -41,20 +25,15 @@ export class KeyBindingsStore {
     new Set(findConflicts(this.bindings).flatMap((c) => c.commands)),
   );
 
-  setBinding(command: CommandId, keys: string): void {
-    this.bindings = this.bindings.map((binding) =>
-      binding.command === command ? { ...binding, keys } : binding,
-    );
-    this.#persist();
+  /** Writes the binding to the selected settings scope. */
+  setBinding(command: CommandId, keys: string): Promise<boolean> {
+    const scope = this.bindingFor(command)?.scope ?? "global";
+    return settings.updateKeyBinding(command, keys, scope);
   }
 
-  resetBindings(): void {
-    this.bindings = mergeBindings(null);
-    try {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      /* Storage unavailable: defaults still apply this session. */
-    }
+  /** Clears overrides in the selected settings scope. */
+  resetBindings(): Promise<boolean> {
+    return settings.resetKeyBindings();
   }
 
   bindingFor(command: CommandId): KeyBinding | undefined {
@@ -70,24 +49,9 @@ export class KeyBindingsStore {
     return keys ? formatKeys(keys) : "";
   }
 
-  #persist(): void {
-    const overrides: Partial<Record<CommandId, string>> = {};
-    for (const binding of this.bindings) {
-      const fallback = getBinding(DEFAULT_BINDINGS, binding.command);
-      if (fallback && fallback.keys !== binding.keys) {
-        overrides[binding.command] = binding.keys;
-      }
-    }
-    try {
-      if (Object.keys(overrides).length === 0) {
-        window.localStorage.removeItem(STORAGE_KEY);
-      } else {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
-      }
-    } catch {
-      /* Storage unavailable (private mode): bindings still apply
-       * for this session. */
-    }
+  /** Which layer a binding came from: default, user, workspace. */
+  sourceFor(command: CommandId): string {
+    return settings.effective.bindingSources[command] ?? "default";
   }
 }
 

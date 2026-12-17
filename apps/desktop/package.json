@@ -2,6 +2,7 @@
     "dependencies": {
         "@palim/editor-core": "workspace:*",
         "@palim/keybindings": "workspace:*",
+        "@palim/settings": "workspace:*",
         "svelte": "^5.0.0"
     },
     "devDependencies": {

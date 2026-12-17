@@ -8,7 +8,10 @@ export type TokenClass =
   | "syn-string"
   | "syn-number"
   | "syn-keyword"
+  | "syn-property"
   | "syn-punct";
+
+export type TokenizeLanguage = "generic" | "jsonc";
 
 export interface Token {
   text: string;
@@ -25,17 +28,28 @@ export const KEYWORDS: ReadonlySet<string> = new Set(
   ).split(/\s+/),
 );
 
-export function tokenize(text: string): Token[] {
+export function tokenize(
+  text: string,
+  language: TokenizeLanguage = "generic",
+): Token[] {
   const tokens: Token[] = [];
   const pattern =
-    /(\/\/.*$|--.*$|#.*$)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b(\d[\d_]*(?:\.\d+)?)\b|([A-Za-z_][A-Za-z0-9_]*)|(\s+)|(.)/g;
+    /(\/\/.*$|\/\*.*?(?:\*\/|$)|--.*$|#.*$)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b(\d[\d_]*(?:\.\d+)?)\b|([A-Za-z_][A-Za-z0-9_]*)|(\s+)|(.)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
     const [whole, comment, string, number, word] = match;
     if (whole === undefined) break;
     let cls: TokenClass = "";
     if (comment) cls = "syn-comment";
-    else if (string) cls = "syn-string";
+    else if (string) {
+      /* In JSONC a string followed by ":" is a property name. */
+      cls =
+        language === "jsonc" &&
+        string.startsWith('"') &&
+        /^\s*:/.test(text.slice(pattern.lastIndex))
+          ? "syn-property"
+          : "syn-string";
+    }
     else if (number) cls = "syn-number";
     else if (word && KEYWORDS.has(word)) cls = "syn-keyword";
     else if (/^[^\w\s]$/.test(whole)) cls = "syn-punct";

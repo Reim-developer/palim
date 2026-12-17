@@ -12,6 +12,7 @@ import type { BindingScope, CommandId } from "@palim/keybindings";
 import { focusEditor, focusFindQuery, isEditableTarget } from "@/lib/dom";
 import { editor } from "@/state/editor.svelte";
 import { keyBindings } from "@/state/keybindings.svelte";
+import { settings } from "@/state/settings.svelte";
 
 /* Keyboard dispatch.
  *
@@ -340,9 +341,14 @@ export function attachKeyboard(): () => void {
       case "Delete":
         handled(() => void editor.deleteChar());
         return;
-      case "Tab":
-        handled(() => void editor.insertText("    "));
+      case "Tab": {
+        const { tabSize, insertSpaces } = settings.effective.editor;
+        const text = insertSpaces
+          ? " ".repeat(tabSize - (column % tabSize))
+          : "\t";
+        handled(() => void editor.insertText(text));
         return;
+      }
       default:
         if (event.key.length === 1 && !event.altKey) {
           handled(() => void editor.insertText(event.key));

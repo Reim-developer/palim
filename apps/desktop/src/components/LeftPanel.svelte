@@ -12,7 +12,7 @@
     PATH_INPUT_ID,
     focusEditor,
   } from "@/lib/dom";
-  import { charLength, fileName } from "@/lib/format";
+  import { charLength } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
 
@@ -84,10 +84,10 @@
             type="button"
             class="tree-row"
             class:selected={Boolean(
-              editor.stats && fileName(editor.stats.path) === doc.name,
+              editor.stats && editor.stats.path === doc.path,
             )}
             style:padding-left="20px"
-            onclick={() => void editor.activateTab(doc.name).then(focusEditor)}
+            onclick={() => void editor.activateTab(doc.path).then(focusEditor)}
           >
             <span class="twisty"></span>
             <Icon name="file" class="node-icon file" />

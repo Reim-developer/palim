@@ -23,6 +23,9 @@ importers:
       '@palim/keybindings':
         specifier: workspace:*
         version: link:../../packages/keybindings
+      '@palim/settings':
+        specifier: workspace:*
+        version: link:../../packages/settings
       svelte:
         specifier: ^5.0.0
         version: 5.61.1
