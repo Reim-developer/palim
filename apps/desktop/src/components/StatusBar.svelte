@@ -5,26 +5,12 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import { formatKeys } from "@palim/keybindings";
-  import { isSettingsPath } from "@palim/settings";
   import { editor } from "@/state/editor.svelte";
 
-  /* Saved state, stated only as far as it is true: an untitled
-   * document has never been saved, and the preview holds text
-   * in memory only. */
   const savedLabel = $derived.by((): string => {
     const stats = editor.stats;
     if (!stats) return "";
-    if (editor.backendKind === "memory") {
-      /* Preview settings persist in browser storage; other
-       * documents live in memory only. */
-      if (stats.path && isSettingsPath(stats.path)) {
-        return stats.dirty ? "unsaved, stored in browser" : "stored in browser";
-      }
-      return stats.dirty ? "unsaved, in memory" : "in memory only";
-    }
-    if (stats.dirty) {
-      return stats.journaled ? "unsaved, journaled" : "unsaved";
-    }
+    if (stats.dirty) return "unsaved";
     if (!stats.path) return "not saved yet";
     return stats.exists ? "saved" : "not created yet";
   });
@@ -43,20 +29,13 @@
     {#if editor.stats && !editor.isImage}
       <span class="status-item">{savedLabel}</span>
       {#if editor.stats.recoveredTransactions > 0}
-        <span class="status-item warn">
-          recovered {editor.stats.recoveredTransactions}
-        </span>
-      {/if}
-      {#if editor.stats.tornTail}
-        <span class="status-item warn">torn journal tail ignored</span>
+        <span class="status-item warn">unsaved changes recovered</span>
       {/if}
       {#if editor.stats.recoveryConflict}
         <span class="status-item warn">
-          journal did not match file, not recovered
+          unsaved changes could not be recovered
         </span>
       {/if}
-    {:else if editor.backendKind === "memory"}
-      <span class="status-item warn">web preview, not durable</span>
     {/if}
   </span>
   <span class="status-message" title={editor.message}>{editor.message}</span>

@@ -154,11 +154,15 @@
           icon: "copy",
           action: () => void editor.copyPath(doc.path ?? "", true),
         },
-        {
-          label: "Reveal in File Manager",
-          icon: "reveal",
-          action: () => void editor.revealEntry(doc.path ?? ""),
-        },
+        ...(editor.backendKind === "tauri"
+          ? [
+              {
+                label: "Reveal in File Manager",
+                icon: "reveal" as const,
+                action: () => void editor.revealEntry(doc.path ?? ""),
+              },
+            ]
+          : []),
       );
     }
     tabMenu = { x: event.clientX, y: event.clientY, items };

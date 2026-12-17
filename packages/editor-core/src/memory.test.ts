@@ -24,7 +24,7 @@ describe("memory backend", () => {
     expect(backend.docs).toEqual([]);
     expect(await backend.workspace()).toBeNull();
     await expect(backend.open("palim/welcome.md")).rejects.toThrow(
-      "not available in the web preview",
+      "could not be opened",
     );
   });
 
@@ -169,10 +169,8 @@ describe("memory backend", () => {
   it("loads settings as missing until they are created", async () => {
     const backend = createMemoryBackend();
     const files = await backend.loadSettings();
-    expect(files.user.path).toBe("preview://user/.palim/settings.json");
-    expect(files.workspace.path).toBe(
-      "preview://workspace/.palim/settings.json",
-    );
+    expect(files.user.path).toBe("~/.palim/settings.json");
+expect(files.workspace.path).toBe(".palim/settings.json");
     expect(files.user.exists).toBe(false);
     expect(files.user.text).toBe("");
     expect(files.workspace.exists).toBe(false);
@@ -189,7 +187,7 @@ describe("memory backend", () => {
     );
     expect(written.exists).toBe(true);
     const opened = await backend.open(written.path);
-    expect(opened.path).toBe("preview://workspace/.palim/settings.json");
+    expect(opened.path).toBe(".palim/settings.json");
     expect(backend.docs.map((doc) => doc.name)).toContain(
       "settings.json (Workspace)",
     );
@@ -321,7 +319,7 @@ describe("memory backend directory picker", () => {
 });
 
 describe("memory backend empty directory picker", () => {
-  it("reports an empty folder instead of doing nothing", async () => {
+  it("opens an empty folder", async () => {
     const input = {
       type: "",
       style: {} as Record<string, string>,
@@ -347,8 +345,16 @@ describe("memory backend empty directory picker", () => {
       const backend = createMemoryBackend();
       const picked = backend.pickOpenDirectory();
       input.onchange?.();
-      await expect(picked).rejects.toThrow("contains no files");
-      expect(await backend.workspace()).toBeNull();
+      const listing = await picked;
+      expect(listing?.entries).toEqual([]);
+      expect(await backend.workspace()).toEqual(listing);
+      /* New entries can be created in the empty folder. */
+      const created = await backend.createEntry(
+        listing?.path ?? "",
+        "note.md",
+        false,
+      );
+      expect(created).toBe(`${listing?.path}/note.md`);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -477,7 +483,7 @@ describe("memory backend file operations", () => {
     await backend.deleteEntries(["palim/note.md"]);
     expect(await backend.listDocuments()).toEqual([]);
     await expect(backend.revealEntry("palim")).rejects.toThrow(
-      "desktop app",
+      "not available",
     );
   });
 

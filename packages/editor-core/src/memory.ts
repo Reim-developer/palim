@@ -60,9 +60,8 @@ import type {
  * does not exist yet, exactly like a missing settings file on
  * the desktop. */
 
-export const USER_SETTINGS_PATH = "preview://user/.palim/settings.json";
-export const WORKSPACE_SETTINGS_PATH =
-  "preview://workspace/.palim/settings.json";
+export const USER_SETTINGS_PATH = "~/.palim/settings.json";
+export const WORKSPACE_SETTINGS_PATH = ".palim/settings.json";
 
 const WORKSPACE_SETTINGS_SEED = `{
     // Workspace settings: these override user settings
@@ -193,6 +192,76 @@ function pickFiles(directory: boolean): Promise<File[] | null> {
     document.body.append(input);
     input.click();
   });
+}
+
+interface FileHandleLike {
+  kind: "file";
+  name: string;
+  getFile(): Promise<File>;
+}
+
+interface DirectoryHandleLike {
+  kind: "directory";
+  name: string;
+  values(): AsyncIterable<FileHandleLike | DirectoryHandleLike>;
+}
+
+interface PickedDirectory {
+  root: string;
+  files: File[];
+  directories: string[];
+}
+
+/** Picks a directory. The File System Access API reports the
+ * folder itself, so an empty folder opens like any other;
+ * the input picker only reports files, so an empty selection
+ * there opens as an empty folder too. Null on cancel. */
+async function pickDirectory(): Promise<PickedDirectory | null> {
+  const showDirectoryPicker = (
+    window as unknown as {
+      showDirectoryPicker?: () => Promise<DirectoryHandleLike>;
+    }
+  ).showDirectoryPicker;
+  if (showDirectoryPicker) {
+    try {
+      const handle = await showDirectoryPicker.call(window);
+      const files: File[] = [];
+      const directories: string[] = [handle.name];
+      const walk = async (
+        directory: DirectoryHandleLike,
+        prefix: string,
+      ): Promise<void> => {
+        for await (const entry of directory.values()) {
+          const path = `${prefix}/${entry.name}`;
+          if (entry.kind === "directory") {
+            directories.push(path);
+            await walk(entry, path);
+          } else {
+            const file = await entry.getFile();
+            Object.defineProperty(file, "webkitRelativePath", {
+              value: path,
+            });
+            files.push(file);
+          }
+        }
+      };
+      await walk(handle, handle.name);
+      return { root: handle.name, files, directories };
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return null;
+      }
+      /* Blocked (for example inside a sandboxed frame): fall
+       * through to the input picker. */
+    }
+  }
+  const files = await pickFiles(true);
+  if (!files) return null;
+  const first = files[0];
+  if (!first) return { root: "Empty folder", files: [], directories: [] };
+  const root =
+    (first.webkitRelativePath || first.name).split("/")[0] ?? "workspace";
+  return { root, files, directories: [] };
 }
 
 export function createMemoryBackend(
@@ -566,7 +635,7 @@ export function createMemoryBackend(
       }
       const virtual = virtualFiles.get(path);
       if (!virtual) {
-        throw new Error(`${path} is not available in the web preview`);
+        throw new Error("The file could not be opened.");
       }
       const bytes = new Uint8Array(await virtual.arrayBuffer());
       return stats(
@@ -604,7 +673,7 @@ export function createMemoryBackend(
       }
       if (doc.savedBytes.length > MAX_IMAGE_BYTES) {
         throw new Error(
-          `${doc.name} is ${(doc.savedBytes.length / 1024 / 1024).toFixed(1)} MiB; images over ${MAX_IMAGE_BYTES / 1024 / 1024} MiB are not previewed`,
+          `${doc.name} is ${(doc.savedBytes.length / 1024 / 1024).toFixed(1)} MiB; images over ${MAX_IMAGE_BYTES / 1024 / 1024} MiB are too large to display`,
         );
       }
       return {
@@ -1008,9 +1077,9 @@ export function createMemoryBackend(
       if (!buffer) return null;
       /* Same-name picks get distinct preview paths, so tabs
        * never alias each other. */
-      let path = `preview/${file.name}`;
+      let path = file.name;
       for (let n = 2; docs.some((entry) => entry.path === path); n += 1) {
-        path = `preview/${n}/${file.name}`;
+        path = `${file.name} (${n})`;
       }
       return stats(addBytesDocument(file.name, path, new Uint8Array(buffer)));
     },
@@ -1021,19 +1090,9 @@ export function createMemoryBackend(
       return workspaceRoot === null ? null : listDirectory(workspaceRoot);
     },
     async pickOpenDirectory(): Promise<DirectoryListing | null> {
-      const files = await pickFiles(true);
-      if (!files) return null;
-      const first = files[0];
-      if (!first) {
-        /* The directory picker reports files only, so an empty
-         * folder has no name or tree to open in the preview.
-         * Say so instead of silently doing nothing. */
-        throw new Error(
-          "the selected folder contains no files; empty folders cannot be opened in the web preview",
-        );
-      }
-      const root =
-        (first.webkitRelativePath || first.name).split("/")[0] ?? "workspace";
+      const picked = await pickDirectory();
+      if (!picked) return null;
+      const { root, files, directories } = picked;
       /* Replacing the workspace replaces only its own tree:
        * files of a previously opened directory stay addressable
        * for the documents still open from it. */
@@ -1047,11 +1106,15 @@ export function createMemoryBackend(
           virtualDirectories.delete(path);
         }
       }
+      for (const directory of directories) {
+        virtualDirectories.add(directory);
+      }
       for (const file of files) {
         const path = file.webkitRelativePath || file.name;
         virtualFiles.set(path, file);
         ensureDirectories(parentOf(path));
       }
+      virtualDirectories.add(root);
       workspaceRoot = root;
       return listDirectory(workspaceRoot);
     },
@@ -1063,7 +1126,7 @@ export function createMemoryBackend(
           known.startsWith(`${path}/`),
         );
       if (!known) {
-        throw new Error(`${path} is not available in the web preview`);
+        throw new Error("The folder could not be opened.");
       }
       return listDirectory(path);
     },
@@ -1156,7 +1219,7 @@ export function createMemoryBackend(
       }
     },
     async revealEntry(): Promise<void> {
-      throw new Error("revealing in the file manager needs the desktop app");
+      throw new Error("Reveal in File Manager is not available.");
     },
     async reorderDocuments(ids: number[]): Promise<DocumentSummary[]> {
       const byIdMap = new Map(docs.map((doc) => [doc.id, doc]));
@@ -1181,9 +1244,9 @@ export function createMemoryBackend(
           ensureDirectories(parentOf(target));
           virtualFiles.set(target, file);
         } else {
-          let target = `preview/${path}`;
+          let target = path;
           for (let n = 2; entryExists(target); n += 1) {
-            target = `preview/${n}/${path}`;
+            target = `${path} (${n})`;
           }
           ensureDirectories(parentOf(target));
           virtualFiles.set(target, file);

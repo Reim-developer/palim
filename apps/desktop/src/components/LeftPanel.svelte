@@ -296,12 +296,14 @@
         { label: "", separator: true },
       );
     }
-    items.push({
-      label: "Reveal in File Manager",
-      icon: "reveal",
-      disabled: multi,
-      action: () => void editor.revealEntry(entry.path),
-    });
+    if (editor.backendKind === "tauri") {
+      items.push({
+        label: "Reveal in File Manager",
+        icon: "reveal",
+        disabled: multi,
+        action: () => void editor.revealEntry(entry.path),
+      });
+    }
     menu = { x: event.clientX, y: event.clientY, items };
   }
 
@@ -384,11 +386,15 @@
           icon: "copy",
           action: () => void editor.copyPath(doc.path ?? "", false),
         },
-        {
-          label: "Reveal in File Manager",
-          icon: "reveal",
-          action: () => void editor.revealEntry(doc.path ?? ""),
-        },
+        ...(editor.backendKind === "tauri"
+          ? [
+              {
+                label: "Reveal in File Manager",
+                icon: "reveal" as const,
+                action: () => void editor.revealEntry(doc.path ?? ""),
+              },
+            ]
+          : []),
       );
     }
     items.push(
