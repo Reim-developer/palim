@@ -9,15 +9,8 @@
   import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
   import ImageViewer from "@/components/ImageViewer.svelte";
-  import {
-    EDITOR_ID,
-    FILTER_QUERY_ID,
-    FIND_QUERY_ID,
-    FIND_REPLACEMENT_ID,
-    focusEditor,
-    focusFilterQuery,
-    focusFindQuery,
-  } from "@/lib/dom";
+  import { focusEditor, focusFilterQuery, focusFindQuery } from "@/lib/dom";
+  import { PALIM_PATHS_TYPE } from "@/lib/drop";
   import { charLength, clamp } from "@/lib/format";
   import type { Pos } from "@/lib/format";
   import { highlightLines } from "@/lib/highlight";
@@ -27,14 +20,42 @@
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
 
-  /* The editor sheet: tabs, breadcrumbs, and a virtualized window
-   * of lines. Only the visible window is in the DOM; Svelte's
-   * compiled each-block reuses row nodes by index as the window
-   * slides, so scrolling touches text nodes, not structure. */
+  /* One editor group's sheet: tabs, breadcrumbs, and a
+   * virtualized window of lines from the group's own pane.
+   * Only the visible window is in the DOM; Svelte's compiled
+   * each-block reuses row nodes by index as the window slides,
+   * so scrolling touches text nodes, not structure. Actions act
+   * on the focused group, so interacting with a group focuses
+   * it first (mousedown capture); wheel scrolling is the
+   * exception and scrolls the group under the pointer. */
+
+  let { groupId }: { groupId: number } = $props();
+
+  /* Spread into a fresh object on every groups change: the
+   * group object itself is mutated in place (tab order, active
+   * tab), and a derived returning the same identity would
+   * never invalidate the tab row below. The pane reference is
+   * shared, so view state is unaffected. */
+  const group = $derived({
+    ...(editor.groups.find((entry) => entry.id === groupId) ??
+      editor.activeGroup),
+  });
+  const pane = $derived(group.pane);
+  const isActive = $derived(editor.activeGroupId === groupId);
+  const tabs = $derived(
+    group.tabIds
+      .map((id) => editor.docs.find((doc) => doc.id === id))
+      .filter((doc) => doc !== undefined),
+  );
+
+  function focusGroup(): void {
+    if (!isActive) void editor.focusGroup(groupId);
+  }
 
   const LINE_HEIGHT = 20;
 
   let editorEl: HTMLDivElement | undefined = $state(undefined);
+  let scrollbarEl: HTMLDivElement | undefined = $state(undefined);
   let editorHeight = $state(0);
   let editorWidth = $state(0);
   /* Horizontal offset for long lines; the caret stays visible. */
@@ -50,8 +71,8 @@
   let syntaxSpans = $state<SyntaxSpan[][] | null>(null);
   let highlightToken = 0;
   $effect(() => {
-    const path = editor.stats?.path ?? editor.stats?.name;
-    const lines = [...editor.lines];
+    const path = pane.stats?.path ?? pane.stats?.name;
+    const lines = [...pane.lines];
     const token = ++highlightToken;
     if (!treeSitterLanguage(path)) {
       syntaxSpans = null;
@@ -84,18 +105,40 @@
         label: "Close",
         icon: "close",
         hint: keyBindings.hintFor("closeTab"),
-        action: () => void editor.closeDocument(doc.id),
+        action: () => void editor.closeDocument(doc.id, groupId),
       },
       {
         label: "Close Others",
         icon: "close",
-        disabled: editor.docs.length < 2,
-        action: () => void editor.closeOthers(doc.id),
+        disabled: tabs.length < 2,
+        action: () => void editor.closeOthers(doc.id, groupId),
       },
       {
         label: "Close Saved",
         icon: "close",
-        action: () => void editor.closeSaved(),
+        action: () => void editor.closeSaved(groupId),
+      },
+      { label: "", separator: true },
+      {
+        label: "Split Right",
+        icon: "split-right",
+        hint: keyBindings.hintFor("splitRight"),
+        action: () =>
+          void editor.splitEditor("row", doc.id, groupId).then(focusEditor),
+      },
+      {
+        label: "Split Down",
+        icon: "split-down",
+        hint: keyBindings.hintFor("splitDown"),
+        action: () =>
+          void editor.splitEditor("column", doc.id, groupId).then(focusEditor),
+      },
+      {
+        label: "Close Group",
+        icon: "close",
+        hint: keyBindings.hintFor("closeGroup"),
+        disabled: editor.groups.length < 2,
+        action: () => void editor.closeGroup(groupId).then(focusEditor),
       },
     ];
     if (doc.path) {
@@ -122,8 +165,27 @@
   }
 
   function onTabDragStart(event: DragEvent, id: number): void {
-    event.dataTransfer?.setData("application/x-palim-tab", String(id));
+    event.dataTransfer?.setData(
+      "application/x-palim-tab",
+      JSON.stringify({ id, groupId }),
+    );
     if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  }
+
+  function draggedTab(
+    event: DragEvent,
+  ): { id: number; groupId: number } | null {
+    try {
+      const parsed = JSON.parse(
+        event.dataTransfer?.getData("application/x-palim-tab") ?? "",
+      ) as { id?: unknown; groupId?: unknown };
+      return typeof parsed.id === "number" &&
+        typeof parsed.groupId === "number"
+        ? { id: parsed.id, groupId: parsed.groupId }
+        : null;
+    } catch {
+      return null;
+    }
   }
 
   function onTabDragOver(event: DragEvent, id: number): void {
@@ -136,18 +198,98 @@
   function onTabDrop(event: DragEvent, id: number): void {
     event.preventDefault();
     event.stopPropagation();
-    const dragged = Number(event.dataTransfer?.getData("application/x-palim-tab"));
+    const dragged = draggedTab(event);
     const after = tabDrop?.after ?? false;
     tabDrop = null;
-    if (!dragged || dragged === id) return;
-    const ids = editor.docs.map((doc) => doc.id).filter((known) => known !== dragged);
+    dropEdge = null;
+    if (!dragged || (dragged.id === id && dragged.groupId === groupId)) {
+      return;
+    }
+    const ids = group.tabIds.filter((known) => known !== dragged.id);
     const at = ids.indexOf(id) + (after ? 1 : 0);
-    ids.splice(at, 0, dragged);
-    void editor.reorderTabs(ids);
+    void editor
+      .moveTab(dragged.id, dragged.groupId, groupId, at)
+      .then(focusEditor);
+  }
+
+  /* Dropping a tab or explorer files on the sheet: the center
+   * moves/opens in this group, an edge splits the group first,
+   * as in VS Code. */
+  type DropEdge = "left" | "right" | "top" | "bottom" | "center";
+  let dropEdge = $state<DropEdge | null>(null);
+
+  function dropEdgeAt(event: DragEvent): DropEdge {
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    if (x < 0.2) return "left";
+    if (x > 0.8) return "right";
+    if (y < 0.2) return "top";
+    if (y > 0.8) return "bottom";
+    return "center";
+  }
+
+  function onSheetDragOver(event: DragEvent): void {
+    const types = event.dataTransfer?.types ?? [];
+    if (
+      !types.includes("application/x-palim-tab") &&
+      !types.includes(PALIM_PATHS_TYPE)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    dropEdge = dropEdgeAt(event);
+  }
+
+  function onSheetDrop(event: DragEvent): void {
+    const edge = dropEdgeAt(event);
+    dropEdge = null;
+    const dragged = draggedTab(event);
+    if (dragged) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (edge === "center") {
+        void editor
+          .moveTab(dragged.id, dragged.groupId, groupId)
+          .then(focusEditor);
+      } else {
+        void editor
+          .dropTabOnEdge(dragged.id, dragged.groupId, groupId, edge)
+          .then(focusEditor);
+      }
+      return;
+    }
+    const internal = event.dataTransfer?.getData(PALIM_PATHS_TYPE);
+    if (internal) {
+      event.preventDefault();
+      event.stopPropagation();
+      try {
+        const paths = JSON.parse(internal) as string[];
+        const [first, ...rest] = paths;
+        if (first) {
+          void editor
+            .openPathInGroup(
+              first,
+              groupId,
+              edge === "center" ? undefined : edge,
+            )
+            .then(async () => {
+              for (const path of rest) {
+                await editor.openPath(path);
+              }
+              focusEditor();
+            });
+        }
+      } catch {
+        /* Malformed payload: nothing to open. */
+      }
+    }
   }
 
   const breadcrumbs = $derived.by((): string[] => {
-    const path = editor.stats?.path;
+    const path = pane.stats?.path;
     if (!path) return [];
     const parts = path.split(/[\\/]/).filter(Boolean).slice(0, -1);
     return path.startsWith("/") ? ["/", ...parts] : parts;
@@ -162,13 +304,13 @@
   }
 
   const thumb = $derived.by(() => {
-    if (!editor.stats || editorHeight === 0) return null;
-    const total = Math.max(1, editor.viewRows);
+    if (!pane.stats || editorHeight === 0) return null;
+    const total = Math.max(1, pane.viewRows);
     const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
     const height = Math.max(28, (visible / total) * editorHeight);
     const maxTop = Math.max(1, total - visible);
     const top = clamp(
-      (editor.topLine / maxTop) * (editorHeight - height),
+      (pane.topLine / maxTop) * (editorHeight - height),
       0,
       Math.max(0, editorHeight - height),
     );
@@ -184,14 +326,14 @@
   }
 
   function positionFromEvent(event: MouseEvent): Pos | null {
-    if (!editorEl || !editor.stats) return null;
+    if (!editorEl || !pane.stats) return null;
     const rect = editorEl.getBoundingClientRect();
     const row =
-      editor.topLine + Math.floor((event.clientY - rect.top - 6) / LINE_HEIGHT);
-    const clampedRow = clamp(row, 0, Math.max(0, editor.viewRows - 1));
+      pane.topLine + Math.floor((event.clientY - rect.top - 6) / LINE_HEIGHT);
+    const clampedRow = clamp(row, 0, Math.max(0, pane.viewRows - 1));
     const clampedLine =
-      editor.rowLines[clampedRow - editor.topLine] ?? clampedRow;
-    const text = editor.lines[clampedRow - editor.topLine] ?? "";
+      pane.rowLines[clampedRow - pane.topLine] ?? clampedRow;
+    const text = pane.lines[clampedRow - pane.topLine] ?? "";
     const column = Math.round(
       (event.clientX - rect.left - 70 + scrollX) / measureCharWidth(),
     );
@@ -225,7 +367,7 @@
       if (pos) void editor.mouseDrag(pos);
       return;
     }
-    if (editor.completion) return;
+    if (!isActive || pane.completion) return;
     const pos = positionFromEvent(event);
     if (!pos) return;
     if (
@@ -250,10 +392,10 @@
   let findTimer: ReturnType<typeof setTimeout> | null = null;
 
   function onContextMenu(event: MouseEvent): void {
-    if (!editor.stats) return;
+    if (!pane.stats) return;
     event.preventDefault();
     const pos = positionFromEvent(event);
-    const sel = editor.selection;
+    const sel = pane.selection;
     const inside =
       pos && sel &&
       (pos.line > sel.start.line ||
@@ -285,14 +427,14 @@
   /* Popup anchor for a document position, in editor-card
    * coordinates: below the line, at its column. */
   function popupAnchor(pos: Pos): { top: number; left: number } {
-    const row = editor.rowLines.indexOf(pos.line);
+    const row = pane.rowLines.indexOf(pos.line);
     const gutter = Math.max(
       58,
-      String(editor.stats?.lines ?? 1).length * 8 + 22,
+      String(pane.stats?.lines ?? 1).length * 8 + 22,
     );
     const diagnosticsOffset =
-      editor.diagnostics.length > 0
-        ? 22 + Math.min(4, editor.diagnostics.length) * 20
+      pane.diagnostics.length > 0
+        ? 22 + Math.min(4, pane.diagnostics.length) * 20
         : 0;
     return {
       top:
@@ -311,7 +453,7 @@
     if (findTimer) clearTimeout(findTimer);
     findTimer = setTimeout(() => {
       findTimer = null;
-      void editor.runFind(editor.findQuery, true);
+      void editor.runFind(pane.findQuery, true);
     }, 150);
   }
 
@@ -332,7 +474,7 @@
     if (filterTimer) clearTimeout(filterTimer);
     filterTimer = setTimeout(() => {
       filterTimer = null;
-      void editor.applyFilter(editor.filterQuery);
+      void editor.applyFilter(pane.filterQuery);
     }, 300);
   }
 
@@ -340,7 +482,7 @@
     if (event.key === "Enter") {
       event.preventDefault();
       if (filterTimer) clearTimeout(filterTimer);
-      void editor.applyFilter(editor.filterQuery).then(focusEditor);
+      void editor.applyFilter(pane.filterQuery).then(focusEditor);
     } else if (event.key === "Escape") {
       event.preventDefault();
       void editor.closeFilter().then(focusEditor);
@@ -348,25 +490,26 @@
   }
 
   function scrollbarJump(event: MouseEvent): void {
-    if (!editor.stats) return;
+    if (!pane.stats) return;
     const track = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const ratio = clamp((event.clientY - track.top) / track.height, 0, 1);
     const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
     void editor.scrollTo(
-      Math.floor(ratio * Math.max(0, editor.viewRows - visible)),
+      Math.floor(ratio * Math.max(0, pane.viewRows - visible)),
+      groupId,
     );
   }
 
   /* Keep the caret on screen horizontally; reset per document. */
   $effect(() => {
-    const id = editor.stats?.id ?? -1;
+    const id = pane.stats?.id ?? -1;
     if (id !== scrolledDocId) {
       scrolledDocId = id;
       scrollX = 0;
       return;
     }
     if (editorWidth === 0) return;
-    const caretX = editor.cursor.column * measureCharWidth();
+    const caretX = pane.cursor.column * measureCharWidth();
     const view = Math.max(40, editorWidth - 94);
     if (caretX < scrollX) scrollX = caretX;
     else if (caretX > scrollX + view) scrollX = caretX - view;
@@ -378,17 +521,17 @@
     const observer = new ResizeObserver(() => {
       editorHeight = el.clientHeight;
       editorWidth = el.clientWidth;
-      editor.setViewportLines(Math.floor(el.clientHeight / LINE_HEIGHT));
+      editor.setViewportLines(Math.floor(el.clientHeight / LINE_HEIGHT), groupId);
     });
     observer.observe(el);
     const onWheel = (event: WheelEvent): void => {
-      if (!editor.stats) return;
+      if (!pane.stats) return;
       event.preventDefault();
       if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
         const delta = event.shiftKey ? event.deltaY : event.deltaX;
         const longest = Math.max(
           0,
-          ...editor.lines.map((line) => charLength(line)),
+          ...pane.lines.map((line) => charLength(line)),
         );
         const maxX = Math.max(
           0,
@@ -397,7 +540,7 @@
         scrollX = clamp(scrollX + delta, 0, maxX);
         return;
       }
-      void editor.scrollBy(Math.sign(event.deltaY) * 3);
+      void editor.scrollBy(Math.sign(event.deltaY) * 3, groupId);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     const onMouseUp = (): void => {
@@ -407,14 +550,13 @@
     };
     const onWindowMouseMove = (event: MouseEvent): void => {
       if (scrollbarDragging) {
-        const track = document
-          .getElementById("palim-scrollbar")
-          ?.getBoundingClientRect();
-        if (track && editor.stats) {
+        const track = scrollbarEl?.getBoundingClientRect();
+        if (track && pane.stats) {
           const ratio = clamp((event.clientY - track.top) / track.height, 0, 1);
           const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
           void editor.scrollTo(
-            Math.floor(ratio * Math.max(0, editor.viewRows - visible)),
+            Math.floor(ratio * Math.max(0, pane.viewRows - visible)),
+            groupId,
           );
         }
       }
@@ -446,12 +588,25 @@
   });
 </script>
 
-<section class="editor-column">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<section
+  class="editor-column"
+  class:active-group={isActive}
+  class:inactive-group={!isActive}
+  data-group-id={groupId}
+  data-group-active={isActive}
+  onmousedowncapture={focusGroup}
+  ondragover={onSheetDragOver}
+  ondragleave={(event) => {
+    if (event.target === event.currentTarget) dropEdge = null;
+  }}
+  ondrop={onSheetDrop}
+>
   <div class="card editor-card">
     <div class="tab-row">
       <div class="tabs" role="tablist">
-        {#each editor.docs as doc (doc.id)}
-          {@const active = Boolean(editor.stats && editor.stats.id === doc.id)}
+        {#each tabs as doc (doc.id)}
+          {@const active = group.activeId === doc.id}
           <div
             class="tab"
             class:active
@@ -462,7 +617,7 @@
             aria-selected={active}
             title={doc.path ?? doc.name}
             tabindex="-1"
-            onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
+            onclick={() => void editor.activateTab(doc.id, groupId).then(focusEditor)}
             onkeydown={() => {}}
             oncontextmenu={(event) => onTabContextMenu(event, doc)}
             ondragstart={(event) => onTabDragStart(event, doc.id)}
@@ -481,7 +636,7 @@
               aria-label="Close {doc.name}"
               onclick={(event) => {
                 event.stopPropagation();
-                void editor.closeDocument(doc.id);
+                void editor.closeDocument(doc.id, groupId);
               }}
             >
               <Icon name="close" />
@@ -510,7 +665,7 @@
           class="icon-btn small"
           title="Undo ({keyBindings.hintFor('undo')})"
           aria-label="Undo"
-          disabled={!editor.stats || editor.stats.undoDepth === 0}
+          disabled={!pane.stats || pane.stats.undoDepth === 0}
           onclick={() => void editor.undo()}
         >
           <Icon name="undo" />
@@ -519,16 +674,36 @@
           class="icon-btn small"
           title="Redo ({keyBindings.hintFor('redo')})"
           aria-label="Redo"
-          disabled={!editor.stats || editor.stats.redoDepth === 0}
+          disabled={!pane.stats || pane.stats.redoDepth === 0}
           onclick={() => void editor.redo()}
         >
           <Icon name="redo" />
         </button>
         <button
           class="icon-btn small"
+          title="Split editor right ({keyBindings.hintFor('splitRight')})"
+          aria-label="Split editor right"
+          onclick={() =>
+            void editor.splitEditor("row", undefined, groupId).then(focusEditor)}
+        >
+          <Icon name="split-right" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="Split editor down ({keyBindings.hintFor('splitDown')})"
+          aria-label="Split editor down"
+          onclick={() =>
+            void editor
+              .splitEditor("column", undefined, groupId)
+              .then(focusEditor)}
+        >
+          <Icon name="split-down" />
+        </button>
+        <button
+          class="icon-btn small"
           title="Save ({keyBindings.hintFor('save')})"
           aria-label="Save"
-          disabled={!editor.stats || editor.isImage}
+          disabled={!pane.stats || pane.isImage}
           onclick={() => void editor.save()}
         >
           <Icon name="save" />
@@ -536,8 +711,8 @@
       </div>
     </div>
 
-    {#if !editor.isImage}
-      <div class="breadcrumbs" title={editor.stats?.path ?? undefined}>
+    {#if !pane.isImage}
+      <div class="breadcrumbs" title={pane.stats?.path ?? undefined}>
         {#each breadcrumbs as part, index (index)}
           {#if index > 0}<span class="sep">›</span>{/if}
           <span class="crumb">{part}</span>
@@ -545,9 +720,9 @@
       </div>
     {/if}
 
-    {#if editor.diagnostics.length > 0}
+    {#if pane.diagnostics.length > 0}
       <div class="diagnostics-bar" role="list" aria-label="Problems">
-        {#each editor.diagnostics.slice(0, 4) as diagnostic (diagnostic.start + diagnostic.message)}
+        {#each pane.diagnostics.slice(0, 4) as diagnostic (diagnostic.start + diagnostic.message)}
           <button
             type="button"
             class="diagnostic-row"
@@ -564,21 +739,21 @@
             <span class="message" title={diagnostic.message}>{diagnostic.message}</span>
           </button>
         {/each}
-        {#if editor.diagnostics.length > 4}
+        {#if pane.diagnostics.length > 4}
           <span class="diagnostics-more">
-            +{editor.diagnostics.length - 4} more
+            +{pane.diagnostics.length - 4} more
           </span>
         {/if}
       </div>
     {/if}
 
-    {#if editor.isImage}
-      <ImageViewer />
+    {#if pane.isImage}
+      <ImageViewer {pane} />
     {:else}
     <div class="editor-row">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        id={EDITOR_ID}
+        id="palim-editor-{groupId}"
         class="editor"
         bind:this={editorEl}
         tabindex="0"
@@ -590,28 +765,31 @@
         oncontextmenu={onContextMenu}
       >
         <div class="lines">
-          {#each editor.lines as text, index}
-            {@const lineNo = editor.rowLines[index] ?? editor.topLine + index}
-            <div class="line" class:current={lineNo === editor.cursor.line}>
+          {#each pane.lines as text, index}
+            {@const lineNo = pane.rowLines[index] ?? pane.topLine + index}
+            <div
+              class="line"
+              class:current={isActive && lineNo === pane.cursor.line}
+            >
               <span
                 class="gutter"
                 style:min-width="{Math.max(
                   58,
-                  String(editor.stats?.lines ?? 1).length * 8 + 22,
+                  String(pane.stats?.lines ?? 1).length * 8 + 22,
                 )}px"
               >
-                {#if editor.diagnostics.some(
+                {#if pane.diagnostics.some(
                   (d) => lineNo >= d.line && lineNo <= d.endLine,
                 )}
                   <span
                     class="diagnostic-mark"
-                    class:warning={editor.diagnostics.some(
+                    class:warning={pane.diagnostics.some(
                       (d) =>
                         d.severity === "warning" &&
                         lineNo >= d.line &&
                         lineNo <= d.endLine,
                     ) &&
-                      !editor.diagnostics.some(
+                      !pane.diagnostics.some(
                         (d) =>
                           d.severity === "error" &&
                           lineNo >= d.line &&
@@ -625,13 +803,13 @@
                 {#each buildLineSegments({
                   text,
                   lineNo,
-                  cursor: editor.cursor,
-                  selection: editor.selection,
-                  matches: editor.matches,
-                  matchQuery: editor.matchQuery,
-                  diagnostics: editor.diagnostics,
+                  cursor: isActive ? pane.cursor : { line: -1, column: 0 },
+                  selection: pane.selection,
+                  matches: pane.matches,
+                  matchQuery: pane.matchQuery,
+                  diagnostics: pane.diagnostics,
                   language:
-                    editor.stats?.path && isSettingsPath(editor.stats.path)
+                    pane.stats?.path && isSettingsPath(pane.stats.path)
                       ? "jsonc"
                       : "generic",
                   syntax: syntaxSpans?.[index],
@@ -648,7 +826,7 @@
             </div>
           {/each}
         </div>
-        {#if !editor.stats}
+        {#if !pane.stats}
           <div class="welcome">
             <div class="welcome-sheets" aria-hidden="true">
               <div class="sheet sheet-back"></div>
@@ -661,6 +839,7 @@
               <span><kbd>{keyBindings.hintFor("palette")}</kbd> commands</span>
               <span><kbd>{keyBindings.hintFor("openDirectory")}</kbd> open directory</span>
               <span><kbd>{keyBindings.hintFor("settings")}</kbd> settings</span>
+              <span><kbd>{keyBindings.hintFor("splitRight")}</kbd> split editor</span>
             </div>
           </div>
         {/if}
@@ -668,7 +847,7 @@
 
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        id="palim-scrollbar"
+        bind:this={scrollbarEl}
         class="scrollbar"
         title="Scroll"
         onmousedown={(event) => {
@@ -676,25 +855,25 @@
           scrollbarJump(event);
         }}
       >
-        {#if editor.stats}
+        {#if pane.stats}
           <div class="scroll-marks">
-            {#each sampled(editor.matches, 400) as match}
+            {#each sampled(pane.matches, 400) as match}
               <div
                 class="scroll-mark"
-                style:top="{(match.line / editor.stats.lines) * editorHeight}px"
+                style:top="{(match.line / pane.stats.lines) * editorHeight}px"
               ></div>
             {/each}
-            {#each sampled(editor.diagnostics, 400) as diagnostic}
+            {#each sampled(pane.diagnostics, 400) as diagnostic}
               <div
                 class="scroll-mark diagnostic"
                 class:warning={diagnostic.severity === "warning"}
-                style:top="{(diagnostic.line / editor.stats.lines) *
+                style:top="{(diagnostic.line / pane.stats.lines) *
                   editorHeight}px"
               ></div>
             {/each}
             <div
               class="scroll-mark cursor"
-              style:top="{(editor.cursor.line / editor.stats.lines) *
+              style:top="{(pane.cursor.line / pane.stats.lines) *
                 editorHeight}px"
             ></div>
           </div>
@@ -709,8 +888,8 @@
       </div>
     </div>
     {/if}
-    {#if editor.completion && editor.stats && !editor.isImage}
-      {@const anchor = popupAnchor(editor.completion)}
+    {#if isActive && pane.completion && pane.stats && !pane.isImage}
+      {@const anchor = popupAnchor(pane.completion)}
       <div
         class="completion-popup"
         role="listbox"
@@ -718,16 +897,16 @@
         style:top="{anchor.top}px"
         style:left="{anchor.left}px"
       >
-        {#each editor.completion.items.slice(0, 12) as item, index}
+        {#each pane.completion.items.slice(0, 12) as item, index}
           <button
             type="button"
             class="completion-row"
-            class:selected={index === editor.completion.index}
+            class:selected={index === pane.completion.index}
             role="option"
-            aria-selected={index === editor.completion.index}
+            aria-selected={index === pane.completion.index}
             onmousedown={(event) => {
               event.preventDefault();
-              if (editor.completion) editor.completion.index = index;
+              if (pane.completion) pane.completion.index = index;
               void editor.acceptCompletion().then(focusEditor);
             }}
           >
@@ -738,45 +917,45 @@
             {/if}
           </button>
         {/each}
-        {#if editor.completion.items.length > 12}
+        {#if pane.completion.items.length > 12}
           <span class="completion-more">
-            +{editor.completion.items.length - 12} more, keep typing to narrow
+            +{pane.completion.items.length - 12} more, keep typing to narrow
           </span>
         {/if}
       </div>
     {/if}
 
-    {#if editor.hover && editor.stats && !editor.completion}
-      {@const anchor = popupAnchor(editor.hover)}
+    {#if isActive && pane.hover && pane.stats && !pane.completion}
+      {@const anchor = popupAnchor(pane.hover)}
       <div
         class="hover-popup"
         role="tooltip"
         style:top="{anchor.top}px"
         style:left="{anchor.left}px"
       >
-        <pre>{editor.hover.text}</pre>
+        <pre>{pane.hover.text}</pre>
       </div>
     {/if}
 
   </div>
-    {#if editor.filterOpen && editor.stats}
+    {#if pane.filterOpen && pane.stats}
       <div class="find-bar" role="search" aria-label="Filter lines">
         <div class="find-row">
           <span class="find-spacer"></span>
           <input
-            id={FILTER_QUERY_ID}
-            class="field-input find-input"
+            id="palim-filter-query-{groupId}"
+            class="field-input find-input filter-query-input"
             type="text"
             placeholder="Filter lines containing…"
             spellcheck="false"
             aria-label="Filter lines"
-            bind:value={editor.filterQuery}
+            bind:value={pane.filterQuery}
             oninput={onFilterInput}
             onkeydown={onFilterKey}
           />
           <span class="find-count" aria-live="polite">
-            {editor.filterTotal !== null
-              ? `${editor.filterTotal.toLocaleString()} of ${editor.stats.lines.toLocaleString()}`
+            {pane.filterTotal !== null
+              ? `${pane.filterTotal.toLocaleString()} of ${pane.stats.lines.toLocaleString()}`
               : ""}
           </span>
           <button
@@ -791,54 +970,54 @@
       </div>
     {/if}
 
-    {#if editor.findOpen && editor.stats}
+    {#if pane.findOpen && pane.stats}
       <div class="find-bar" role="search" aria-label="Find in file">
         <div class="find-row">
           <button
             class="icon-btn small"
-            title={editor.findReplaceOpen ? "Hide replace" : "Show replace"}
+            title={pane.findReplaceOpen ? "Hide replace" : "Show replace"}
             aria-label="Toggle replace"
-            onclick={() => (editor.findReplaceOpen = !editor.findReplaceOpen)}
-          >{editor.findReplaceOpen ? "▾" : "▸"}</button>
+            onclick={() => (pane.findReplaceOpen = !pane.findReplaceOpen)}
+          >{pane.findReplaceOpen ? "▾" : "▸"}</button>
           <input
-            id={FIND_QUERY_ID}
-            class="field-input find-input"
+            id="palim-find-query-{groupId}"
+            class="field-input find-input find-query-input"
             type="text"
             placeholder="Find"
             spellcheck="false"
             aria-label="Find"
-            bind:value={editor.findQuery}
+            bind:value={pane.findQuery}
             oninput={onFindInput}
             onkeydown={onFindKey}
           />
           <span class="find-count" aria-live="polite">
-            {editor.findQuery
-              ? editor.matches.length === 0
+            {pane.findQuery
+              ? pane.matches.length === 0
                 ? "No results"
-                : `${editor.currentMatch + 1} of ${editor.matches.length}`
+                : `${pane.currentMatch + 1} of ${pane.matches.length}`
               : ""}
           </span>
-          <button class="icon-btn small" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled={editor.matches.length === 0} onclick={() => void editor.findStep(-1)}>↑</button>
-          <button class="icon-btn small" title="Next match (Enter)" aria-label="Next match" disabled={editor.matches.length === 0} onclick={() => void editor.findStep(1)}>↓</button>
+          <button class="icon-btn small" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled={pane.matches.length === 0} onclick={() => void editor.findStep(-1)}>↑</button>
+          <button class="icon-btn small" title="Next match (Enter)" aria-label="Next match" disabled={pane.matches.length === 0} onclick={() => void editor.findStep(1)}>↓</button>
           <button class="icon-btn small" title="Close (Esc)" aria-label="Close find" onclick={() => { editor.closeFind(); focusEditor(); }}>
             <Icon name="close" />
           </button>
         </div>
-        {#if editor.findReplaceOpen}
+        {#if pane.findReplaceOpen}
           <div class="find-row">
             <span class="find-spacer"></span>
             <input
-              id={FIND_REPLACEMENT_ID}
-              class="field-input find-input"
+              id="palim-find-replacement-{groupId}"
+              class="field-input find-input find-replacement-input"
               type="text"
               placeholder="Replace"
               spellcheck="false"
               aria-label="Replace"
-              bind:value={editor.findReplacement}
+              bind:value={pane.findReplacement}
               onkeydown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();
-                  void editor.replaceAll(editor.findQuery, editor.findReplacement);
+                  void editor.replaceAll(pane.findQuery, pane.findReplacement);
                 } else if (event.key === "Escape") {
                   event.preventDefault();
                   editor.closeFind();
@@ -848,25 +1027,25 @@
             />
             <button
               class="text-btn find-replace-all"
-              disabled={!editor.findQuery || editor.matches.length === 0}
-              onclick={() => void editor.replaceAll(editor.findQuery, editor.findReplacement)}
+              disabled={!pane.findQuery || pane.matches.length === 0}
+              onclick={() => void editor.replaceAll(pane.findQuery, pane.findReplacement)}
             >Replace all</button>
           </div>
         {/if}
       </div>
     {/if}
 
-    {#if contextMenu && editor.stats}
+    {#if contextMenu && pane.stats}
       <div
         class="context-menu"
         role="menu"
         style:left="{contextMenu.x}px"
         style:top="{contextMenu.y}px"
       >
-        <button class="menu-item" role="menuitem" disabled={!editor.selection} onclick={() => runContext(() => editor.cutSelection())}>
+        <button class="menu-item" role="menuitem" disabled={!pane.selection} onclick={() => runContext(() => editor.cutSelection())}>
           <span class="menu-label">Cut</span><span class="menu-hint">{keyBindings.hintFor("cut")}</span>
         </button>
-        <button class="menu-item" role="menuitem" disabled={!editor.selection} onclick={() => runContext(() => editor.copySelection())}>
+        <button class="menu-item" role="menuitem" disabled={!pane.selection} onclick={() => runContext(() => editor.copySelection())}>
           <span class="menu-label">Copy</span><span class="menu-hint">{keyBindings.hintFor("copy")}</span>
         </button>
         <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.paste())}>
@@ -885,7 +1064,7 @@
         <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.triggerCompletion())}>
           <span class="menu-label">Completion</span><span class="menu-hint">{keyBindings.hintFor("completion")}</span>
         </button>
-        {#if editor.selection}
+        {#if pane.selection}
           <button class="menu-item" role="menuitem" onclick={searchSelection}>
             <span class="menu-label">Search selection</span><span class="menu-hint">{keyBindings.hintFor("find")}</span>
           </button>
@@ -901,6 +1080,9 @@
         </button>
       </div>
     {/if}
+  {#if dropEdge}
+    <div class="group-drop-indicator {dropEdge}" aria-hidden="true"></div>
+  {/if}
 </section>
 
 {#if tabMenu}

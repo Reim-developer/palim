@@ -224,6 +224,48 @@
       },
       {
         kind: "command",
+        label: "Split editor right",
+        hint: hint("splitRight"),
+        refocusEditor: true,
+        run: () => editor.splitEditor("row"),
+      },
+      {
+        kind: "command",
+        label: "Split editor down",
+        hint: hint("splitDown"),
+        refocusEditor: true,
+        run: () => editor.splitEditor("column"),
+      },
+      {
+        kind: "command",
+        label: "Open to side",
+        hint: hint("openToSide"),
+        refocusEditor: true,
+        run: () => editor.openActiveToSide(),
+      },
+      {
+        kind: "command",
+        label: "Focus next editor group",
+        hint: hint("focusNextGroup"),
+        refocusEditor: true,
+        run: () => editor.focusNeighborGroup(1),
+      },
+      {
+        kind: "command",
+        label: "Focus previous editor group",
+        hint: hint("focusPreviousGroup"),
+        refocusEditor: true,
+        run: () => editor.focusNeighborGroup(-1),
+      },
+      {
+        kind: "command",
+        label: "Close editor group",
+        hint: hint("closeGroup"),
+        refocusEditor: true,
+        run: () => editor.closeGroup(),
+      },
+      {
+        kind: "command",
         label: "Toggle Focus mode",
         hint: hint("focusMode"),
         refocusEditor: true,
@@ -279,6 +321,7 @@
         "Completion",
         "Enter Normal mode",
         "Enter Insert mode",
+        "Open to side",
       ]) {
         unavailable.add(label);
       }
@@ -312,6 +355,11 @@
       }
       if (stats.undoDepth === 0) unavailable.add("Undo");
       if (stats.redoDepth === 0) unavailable.add("Redo");
+    }
+    if (editor.groups.length < 2) {
+      unavailable.add("Focus next editor group");
+      unavailable.add("Focus previous editor group");
+      unavailable.add("Close editor group");
     }
     const runnable = items.filter((item) => !unavailable.has(item.label));
     items.length = 0;

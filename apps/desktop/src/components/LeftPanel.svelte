@@ -134,6 +134,10 @@
       }
     }
     selectOnly(entry.path);
+    if (event.altKey && !entry.isDirectory) {
+      void editor.openPathToSide(entry.path).then(focusEditor);
+      return;
+    }
     void editor.openEntry(entry).then(focusEditor);
   }
 
@@ -187,11 +191,19 @@
     const createDepth = entry.isDirectory ? depth + 1 : depth;
     const items: ContextMenuItem[] = [];
     if (!entry.isDirectory && !multi) {
-      items.push({
-        label: "Open",
-        icon: "open",
-        action: () => void editor.openPath(entry.path).then(focusEditor),
-      });
+      items.push(
+        {
+          label: "Open",
+          icon: "open",
+          action: () => void editor.openPath(entry.path).then(focusEditor),
+        },
+        {
+          label: "Open to Side",
+          icon: "split-right",
+          action: () =>
+            void editor.openPathToSide(entry.path).then(focusEditor),
+        },
+      );
       items.push({ label: "", separator: true });
     }
     if (entry.isDirectory) {
@@ -347,6 +359,7 @@
   function openDocumentMenu(
     event: MouseEvent,
     doc: { id: number; path: string | null },
+    groupId: number,
   ): void {
     event.preventDefault();
     event.stopPropagation();
@@ -354,11 +367,18 @@
       {
         label: "Open",
         icon: "open",
-        action: () => void editor.activateTab(doc.id).then(focusEditor),
+        action: () =>
+          void editor.activateTab(doc.id, groupId).then(focusEditor),
       },
     ];
     if (doc.path) {
       items.push(
+        {
+          label: "Open to Side",
+          icon: "split-right",
+          action: () =>
+            void editor.openPathToSide(doc.path ?? "").then(focusEditor),
+        },
         {
           label: "Copy Path",
           icon: "copy",
@@ -376,7 +396,7 @@
       {
         label: "Close",
         icon: "close",
-        action: () => void editor.closeDocument(doc.id),
+        action: () => void editor.closeDocument(doc.id, groupId),
       },
     );
     menu = { x: event.clientX, y: event.clientY, items };
@@ -603,14 +623,26 @@
     {#if openDocuments.length > 0}
       <div class="tree-section">Open editors</div>
       <div class="tree open-documents">
-        {#each openDocuments as doc (doc.id)}
+        {#each editor.groupOrder as groupId, groupIndex (groupId)}
+          {@const group = editor.groupById(groupId)}
+          {@const groupDocs = openDocuments.filter((doc) =>
+            group?.tabIds.includes(doc.id),
+          )}
+          {#if editor.groups.length > 1 && groupDocs.length > 0}
+            <div class="tree-section tree-subsection">
+              Group {groupIndex + 1}
+            </div>
+          {/if}
+          {#each groupDocs as doc (doc.id)}
           <button
             type="button"
             class="tree-row"
-            class:selected={editor.stats?.id === doc.id}
+            class:selected={editor.activeGroupId === groupId &&
+              group?.activeId === doc.id}
             title={doc.path ?? doc.name}
-            onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
-            oncontextmenu={(event) => openDocumentMenu(event, doc)}
+            onclick={() =>
+              void editor.activateTab(doc.id, groupId).then(focusEditor)}
+            oncontextmenu={(event) => openDocumentMenu(event, doc, groupId)}
           >
             <span class="twisty"></span>
             <Icon
@@ -622,6 +654,7 @@
             <span class="tree-name">{doc.name}</span>
             {#if doc.dirty}<span class="dirty-dot" title="Unsaved"></span>{/if}
           </button>
+          {/each}
         {/each}
       </div>
     {/if}

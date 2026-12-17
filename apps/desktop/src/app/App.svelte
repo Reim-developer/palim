@@ -7,7 +7,7 @@
   import { onMount } from "svelte";
   import CommandPalette from "@/components/CommandPalette.svelte";
   import DocumentDialogs from "@/components/DocumentDialogs.svelte";
-  import EditorSurface from "@/components/EditorSurface.svelte";
+  import EditorGrid from "@/components/EditorGrid.svelte";
   import EncodingMenu from "@/components/EncodingMenu.svelte";
   import LeftPanel from "@/components/LeftPanel.svelte";
   import Notifications from "@/components/Notifications.svelte";
@@ -47,10 +47,16 @@
             event.y / ratio,
           );
           const row = target?.closest<HTMLElement>("[data-tree-path]");
+          const groupEl = target?.closest<HTMLElement>("[data-group-id]");
+          const groupId = groupEl
+            ? Number(groupEl.dataset.groupId)
+            : undefined;
           if (row?.dataset.treeDir === "true" && row.dataset.treePath) {
             void editor.copyDroppedPaths(event.paths, row.dataset.treePath);
           } else {
-            void editor.openDroppedPaths(event.paths).then(focusEditor);
+            void editor
+              .openDroppedPaths(event.paths, groupId)
+              .then(focusEditor);
           }
         }
       }).then((unlisten) => {
@@ -79,6 +85,9 @@
     dropActive = false;
     const internal = event.dataTransfer?.getData(PALIM_PATHS_TYPE);
     if (internal) {
+      /* Drops on an editor group are handled by that group
+       * (center opens there, an edge splits); anywhere else
+       * opens in the focused group. */
       event.preventDefault();
       try {
         const paths = JSON.parse(internal) as string[];
@@ -90,8 +99,11 @@
     }
     if (event.dataTransfer && event.dataTransfer.files.length > 0) {
       event.preventDefault();
+      const target = document.elementFromPoint(event.clientX, event.clientY);
+      const groupEl = target?.closest<HTMLElement>("[data-group-id]");
+      const groupId = groupEl ? Number(groupEl.dataset.groupId) : undefined;
       void collectDroppedFiles(event.dataTransfer)
-        .then((files) => editor.importDroppedFiles(null, files))
+        .then((files) => editor.importDroppedFiles(null, files, groupId))
         .then(focusEditor);
     }
   }
@@ -133,7 +145,9 @@
       hidden={!editor.leftOpen}
       onmousedown={(event) => startResize("left", event)}
     ></div>
-    <EditorSurface />
+    <div class="editor-area">
+      <EditorGrid node={editor.layout} />
+    </div>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="resizer-x"

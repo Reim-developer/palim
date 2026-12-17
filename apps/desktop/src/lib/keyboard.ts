@@ -44,6 +44,13 @@ const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
   "openFile",
   "openDirectory",
   "filterLines",
+  "splitRight",
+  "splitDown",
+  "focusNextGroup",
+  "focusPreviousGroup",
+  "focusGroup1",
+  "focusGroup2",
+  "focusGroup3",
 ]);
 
 const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
@@ -58,6 +65,15 @@ const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
   "panelSearch",
   "panelLayers",
   "panelOutline",
+  "splitRight",
+  "splitDown",
+  "focusNextGroup",
+  "focusPreviousGroup",
+  "focusGroup1",
+  "focusGroup2",
+  "focusGroup3",
+  "closeGroup",
+  "closeTab",
 ]);
 
 function dispatch(command: CommandId): void {
@@ -123,6 +139,33 @@ function dispatch(command: CommandId): void {
       break;
     case "followTail":
       editor.toggleFollowTail();
+      break;
+    case "splitRight":
+      void editor.splitEditor("row").then(focusEditor);
+      break;
+    case "splitDown":
+      void editor.splitEditor("column").then(focusEditor);
+      break;
+    case "openToSide":
+      void editor.openActiveToSide().then(focusEditor);
+      break;
+    case "focusNextGroup":
+      void editor.focusNeighborGroup(1).then(focusEditor);
+      break;
+    case "focusPreviousGroup":
+      void editor.focusNeighborGroup(-1).then(focusEditor);
+      break;
+    case "focusGroup1":
+      void editor.focusGroupAt(0).then(focusEditor);
+      break;
+    case "focusGroup2":
+      void editor.focusGroupAt(1).then(focusEditor);
+      break;
+    case "focusGroup3":
+      void editor.focusGroupAt(2).then(focusEditor);
+      break;
+    case "closeGroup":
+      void editor.closeGroup().then(focusEditor);
       break;
     case "completion":
       void editor.triggerCompletion();

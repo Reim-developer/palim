@@ -4,7 +4,9 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { editor } from "@/state/editor.svelte";
+  import type { PaneView } from "@/state/pane.svelte";
+
+  let { pane }: { pane: PaneView } = $props();
 
   /* Read-only raster view: fit by default, click toggles
    * actual size, buttons step zoom. Deep header information
@@ -19,8 +21,8 @@
   let shownFor = $state("");
   let infoOpen = $state(true);
 
-  const dataUrl = $derived(editor.imageData?.dataUrl ?? "");
-  const info = $derived(editor.imageData?.info ?? null);
+  const dataUrl = $derived(pane.imageData?.dataUrl ?? "");
+  const info = $derived(pane.imageData?.info ?? null);
 
   $effect(() => {
     if (dataUrl !== shownFor) {
@@ -38,13 +40,13 @@
 </script>
 
 <div class="image-viewer">
-  {#if editor.imageError}
-    <p class="image-note">{editor.imageError}</p>
+  {#if pane.imageError}
+    <p class="image-note">{pane.imageError}</p>
   {:else if decodeFailed}
     <p class="image-note">
-      {editor.stats?.name} could not be decoded as an image.
+      {pane.stats?.name} could not be decoded as an image.
     </p>
-  {:else if editor.imageData}
+  {:else if pane.imageData}
     <div class="image-main">
       <div class="image-scroll" class:fit={scale === null}>
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -53,7 +55,7 @@
           class="image-sheet"
           class:fit={scale === null}
           src={dataUrl}
-          alt={editor.stats?.name ?? "Image"}
+          alt={pane.stats?.name ?? "Image"}
           style:width={scale !== null && natural
             ? `${Math.round(natural.width * scale)}px`
             : undefined}

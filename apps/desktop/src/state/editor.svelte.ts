@@ -15,20 +15,15 @@ import type {
   FolderMatch,
   FolderSearchResult,
   ImageData,
-  LspCompletion,
-  LspStatus,
-  Match,
   Stats,
 } from "@palim/editor-core";
 import { isSettingsPath } from "@palim/settings";
-import type { Diagnostic } from "@palim/settings";
 import { backend, normalizeStats } from "@/lib/backend";
 import type { DocEntry, StatsView } from "@/lib/backend";
 import {
   charLength,
   clamp,
   MAX_WINDOW_LINES,
-  selectionRange,
   windowLines,
 } from "@/lib/format";
 import { hoverPlainText, stripSnippet, wordRangeAt } from "@/lib/lsp";
@@ -36,7 +31,18 @@ import { ListenerSet, SerialQueue } from "@/lib/observable";
 import { extractOutline } from "@/lib/outline";
 import { treeSitterLanguage } from "@/lib/treesitter";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
+import {
+  groupLeaf,
+  layoutGroupIds,
+  neighborGroupId,
+  removeFromLayout,
+  setLayoutRatio,
+  splitLayout,
+} from "@/lib/groups";
+import type { LayoutNode, SplitOrientation } from "@/lib/groups";
 import { NotificationCenter } from "@/state/notifications.svelte";
+import { createGroup, PaneView } from "@/state/pane.svelte";
+import type { EditorGroup } from "@/state/pane.svelte";
 import type { Notification } from "@/state/notifications.svelte";
 
 /* Editor state and every operation on it.
@@ -44,9 +50,15 @@ import type { Notification } from "@/state/notifications.svelte";
  * Components render this state and call these methods; they hold
  * no document logic. Backend operations are serialized through one
  * queue: each keystroke awaits the backend, and two handlers
- * racing on the same cursor would insert out of order. The webview
- * only ever holds the visible window of lines (`lines` at
- * `topLine`). */
+ * racing on the same cursor would insert out of order.
+ *
+ * Editor groups (split editor): the layout is a binary tree of
+ * groups, each group owns its tab order and a PaneView. Document
+ * operations act on the focused group's pane, so the pane fields
+ * below delegate to it; inactive panes keep rendering their own
+ * view and are refreshed when their document changes. A document
+ * open in several groups is one backend document with several
+ * views; it closes only when its last tab closes. */
 
 export type PanelId = "files" | "search" | "layers" | "settings";
 export type Mode = "insert" | "normal";
@@ -66,32 +78,96 @@ export type WorkspaceListener = (path: string) => void;
 const OUTLINE_LINE_LIMIT = 10000;
 
 export class EditorStore {
-  stats = $state<StatsView | null>(null);
+  /** Editor groups in creation order; the layout tree decides
+   * where each one renders. Reassigned on group changes so tab
+   * rows re-render; pane fields are rune state of their own. */
+  groups = $state.raw<EditorGroup[]>([createGroup(1)]);
+  layout = $state<LayoutNode>(groupLeaf(1));
+  activeGroupId = $state(1);
+  #nextGroupId = 2;
+  #nextSplitId = 1;
+
+  get activeGroup(): EditorGroup {
+    return (
+      this.groups.find((group) => group.id === this.activeGroupId) ??
+      (this.groups[0] as EditorGroup)
+    );
+  }
+
+  /** The focused group's pane; document operations act on it. */
+  get pane(): PaneView {
+    return this.activeGroup.pane;
+  }
+
+  groupById(id: number): EditorGroup | undefined {
+    return this.groups.find((group) => group.id === id);
+  }
+
+  /** Group ids in visual (layout) order. */
+  get groupOrder(): number[] {
+    /* Reading groups makes consumers re-render on tab changes,
+     * not only on layout changes. */
+    void this.groups;
+    return layoutGroupIds(this.layout);
+  }
+
+  get stats(): PaneView["stats"] { return this.pane.stats; }
+  set stats(value: PaneView["stats"]) { this.pane.stats = value; }
+  get topLine(): PaneView["topLine"] { return this.pane.topLine; }
+  set topLine(value: PaneView["topLine"]) { this.pane.topLine = value; }
+  get cursor(): PaneView["cursor"] { return this.pane.cursor; }
+  set cursor(value: PaneView["cursor"]) { this.pane.cursor = value; }
+  get anchor(): PaneView["anchor"] { return this.pane.anchor; }
+  set anchor(value: PaneView["anchor"]) { this.pane.anchor = value; }
+  get selecting(): PaneView["selecting"] { return this.pane.selecting; }
+  set selecting(value: PaneView["selecting"]) { this.pane.selecting = value; }
+  get lines(): PaneView["lines"] { return this.pane.lines; }
+  set lines(value: PaneView["lines"]) { this.pane.lines = value; }
+  get rowLines(): PaneView["rowLines"] { return this.pane.rowLines; }
+  set rowLines(value: PaneView["rowLines"]) { this.pane.rowLines = value; }
+  get filterOpen(): PaneView["filterOpen"] { return this.pane.filterOpen; }
+  set filterOpen(value: PaneView["filterOpen"]) { this.pane.filterOpen = value; }
+  get filterQuery(): PaneView["filterQuery"] { return this.pane.filterQuery; }
+  set filterQuery(value: PaneView["filterQuery"]) { this.pane.filterQuery = value; }
+  get filterTotal(): PaneView["filterTotal"] { return this.pane.filterTotal; }
+  set filterTotal(value: PaneView["filterTotal"]) { this.pane.filterTotal = value; }
+  get followTail(): PaneView["followTail"] { return this.pane.followTail; }
+  set followTail(value: PaneView["followTail"]) { this.pane.followTail = value; }
+  get matches(): PaneView["matches"] { return this.pane.matches; }
+  set matches(value: PaneView["matches"]) { this.pane.matches = value; }
+  get matchQuery(): PaneView["matchQuery"] { return this.pane.matchQuery; }
+  set matchQuery(value: PaneView["matchQuery"]) { this.pane.matchQuery = value; }
+  get findOpen(): PaneView["findOpen"] { return this.pane.findOpen; }
+  set findOpen(value: PaneView["findOpen"]) { this.pane.findOpen = value; }
+  get findReplaceOpen(): PaneView["findReplaceOpen"] { return this.pane.findReplaceOpen; }
+  set findReplaceOpen(value: PaneView["findReplaceOpen"]) { this.pane.findReplaceOpen = value; }
+  get findQuery(): PaneView["findQuery"] { return this.pane.findQuery; }
+  set findQuery(value: PaneView["findQuery"]) { this.pane.findQuery = value; }
+  get findReplacement(): PaneView["findReplacement"] { return this.pane.findReplacement; }
+  set findReplacement(value: PaneView["findReplacement"]) { this.pane.findReplacement = value; }
+  get currentMatch(): PaneView["currentMatch"] { return this.pane.currentMatch; }
+  set currentMatch(value: PaneView["currentMatch"]) { this.pane.currentMatch = value; }
+  get imageData(): PaneView["imageData"] { return this.pane.imageData; }
+  set imageData(value: PaneView["imageData"]) { this.pane.imageData = value; }
+  get imageError(): PaneView["imageError"] { return this.pane.imageError; }
+  set imageError(value: PaneView["imageError"]) { this.pane.imageError = value; }
+  get diagnostics(): PaneView["diagnostics"] { return this.pane.diagnostics; }
+  set diagnostics(value: PaneView["diagnostics"]) { this.pane.diagnostics = value; }
+  get lspStatus(): PaneView["lspStatus"] { return this.pane.lspStatus; }
+  set lspStatus(value: PaneView["lspStatus"]) { this.pane.lspStatus = value; }
+  get completion(): PaneView["completion"] { return this.pane.completion; }
+  set completion(value: PaneView["completion"]) { this.pane.completion = value; }
+  get hover(): PaneView["hover"] { return this.pane.hover; }
+  set hover(value: PaneView["hover"]) { this.pane.hover = value; }
+  get viewportLines(): PaneView["viewportLines"] { return this.pane.viewportLines; }
+  set viewportLines(value: PaneView["viewportLines"]) { this.pane.viewportLines = value; }
+
+  get selection(): SelectionRange | null { return this.pane.selection; }
+  get viewRows(): number { return this.pane.viewRows; }
+  get filtered(): boolean { return this.pane.filtered; }
+  get isImage(): boolean { return this.pane.isImage; }
+
   docs = $state<DocEntry[]>([]);
-  topLine = $state(0);
-  cursor = $state<Pos>({ line: 0, column: 0 });
-  anchor = $state<Pos | null>(null);
-  selecting = $state(false);
-  lines = $state<string[]>([]);
-  /** Original line number per rendered row; identity unfiltered. */
-  rowLines = $state<number[]>([]);
-  /** Log filter bar: only matching lines render, gutter keeps
-   * original numbers. The view is read-only while filtered. */
-  filterOpen = $state(false);
-  filterQuery = $state("");
-  /** Matching-line count, or null when unfiltered. */
-  filterTotal = $state<number | null>(null);
-  /** Tail following (tail -f) for the active document. */
-  followTail = $state(false);
-  matches = $state<Match[]>([]);
-  matchQuery = $state("");
-  /** In-editor find bar (Ctrl+F), not a side panel. */
-  findOpen = $state(false);
-  findReplaceOpen = $state(false);
-  findQuery = $state("");
-  findReplacement = $state("");
-  /** Index into matches, or -1 before the first jump. */
-  currentMatch = $state(-1);
   /** False when no tree-sitter grammar ships for the file type. */
   outlineSupported = $state(true);
   panel = $state<PanelId>("files");
@@ -107,39 +183,25 @@ export class EditorStore {
    * discards unsaved edits. */
   pendingEncodingReopen = $state<string | null>(null);
   outline = $state<OutlineEntry[]>([]);
-  /** Image bytes for the active image document, loaded once
-   * per document and cached across tab switches. */
-  imageData = $state<ImageData | null>(null);
-  /** Why the active image cannot be shown, when it cannot. */
-  imageError = $state("");
-  /** Diagnostics for the active document: settings schema
-   * problems, or language-server diagnostics. One list, one
-   * rendering path. */
-  diagnostics = $state<Diagnostic[]>([]);
-  /** Language-server state for the active document. */
-  lspStatus = $state<LspStatus | null>(null);
-  /** Open completion popup, anchored at the cursor it was
-   * requested for. */
-  completion = $state<{
-    items: LspCompletion[];
-    index: number;
-    line: number;
-    column: number;
-  } | null>(null);
-  /** Open hover tooltip. */
-  hover = $state<{ text: string; line: number; column: number } | null>(null);
   mode = $state<Mode>("insert");
   /** Dirty document awaiting a Save / Don't Save / Cancel choice. */
-  pendingClose = $state<{ id: number; name: string } | null>(null);
+  pendingClose = $state<{ id: number; name: string; groupId: number } | null>(
+    null,
+  );
+  /** Further dirty tabs awaiting the same choice, in order:
+   * closing a group prompts once per dirty document. */
+  #closeQueue: { id: number; groupId: number }[] = [];
+  /** Group to remove once its queued closes finish. */
+  #closeGroupAfter: number | null = null;
   /** Preview-only save-as name prompt (no native dialog there). */
   saveAsPrompt = $state<{
     id: number;
     name: string;
     closeAfter: boolean;
+    groupId: number;
   } | null>(null);
   /** Pending leader/sequence prefix, shown once in the status bar. */
   pendingKeys = $state("");
-  viewportLines = $state(40);
   /** Open workspace directory, or null before one is opened. */
   workspacePath = $state<string | null>(null);
   workspaceName = $state("");
@@ -155,18 +217,9 @@ export class EditorStore {
   searchScope = $state<string | null>(null);
   searchResult = $state<FolderSearchResult | null>(null);
   searchBusy = $state(false);
-
-  selection: SelectionRange | null = $derived(
-    selectionRange(this.anchor, this.cursor),
-  );
-
-  /** Rows in the current view: filtered count or all lines. */
-  viewRows: number = $derived(
-    this.filterTotal ?? this.stats?.lines ?? 0,
-  );
-  filtered: boolean = $derived(this.filterTotal !== null);
-  /** The active document is a read-only image view. */
-  isImage: boolean = $derived(this.stats?.kind === "image");
+  /** Subfolder paths the Search panel scope selector offers,
+   * refreshed when the panel opens. */
+  searchScopeOptions = $state<string[]>([]);
 
   #notificationCenter = new NotificationCenter();
 
@@ -182,11 +235,6 @@ export class EditorStore {
   #listeners = new ListenerSet<[string, string | null]>();
   #workspaceListeners = new ListenerSet<[string]>();
   #imageCache = new Map<number, ImageData>();
-  /** Cursor and scroll per tab, restored on switch. */
-  #viewStates = new Map<
-    number,
-    { cursor: Pos; topLine: number }
-  >();
 
   constructor() {
     this.#backend = backend;
@@ -213,19 +261,35 @@ export class EditorStore {
     return this.#backend.docs.map((doc) => ({ ...doc }));
   }
 
-  async #refresh(mode: RefreshMode = "cursor"): Promise<void> {
-    if (!this.stats || this.stats.kind === "image") {
-      this.lines = [];
-      this.rowLines = [];
+  /** Reassigns the groups array so tab rows re-render after a
+   * group mutation (tab order, active tab, membership). */
+  #touchGroups(): void {
+    this.groups = [...this.groups];
+  }
+
+  /** Groups showing a document, in visual order. */
+  #groupsShowing(id: number): EditorGroup[] {
+    return this.groupOrder
+      .map((groupId) => this.groupById(groupId))
+      .filter(
+        (group): group is EditorGroup =>
+          group !== undefined && group.tabIds.includes(id),
+      );
+  }
+
+  async #refresh(mode: RefreshMode = "cursor", pane: PaneView = this.pane): Promise<void> {
+    if (!pane.stats || pane.stats.kind === "image") {
+      pane.lines = [];
+      pane.rowLines = [];
       return;
     }
-    const count = windowLines(this.viewportLines);
-    const viewRows = Math.max(1, this.viewRows);
-    let topRow = this.topLine;
+    const count = windowLines(pane.viewportLines);
+    const viewRows = Math.max(1, pane.viewRows);
+    let topRow = pane.topLine;
     if (mode !== "scroll") {
-      const cursorRow = this.filtered
-        ? await this.#backend.rowOfLine(this.stats.id, this.cursor.line)
-        : this.cursor.line;
+      const cursorRow = pane.filtered
+        ? await this.#backend.rowOfLine(pane.stats.id, pane.cursor.line)
+        : pane.cursor.line;
       if (cursorRow !== null) {
         if (mode === "recenter") {
           topRow = cursorRow - Math.floor(count / 3);
@@ -238,30 +302,30 @@ export class EditorStore {
     topRow = clamp(topRow, 0, Math.max(0, viewRows - 1));
     let lines: string[];
     let rowLines: number[];
-    if (this.filtered) {
+    if (pane.filtered) {
       const rows = await this.#backend.getFilteredLines(
-        this.stats.id,
+        pane.stats.id,
         topRow,
         count,
       );
       lines = rows.map((row) => row.text);
       rowLines = rows.map((row) => row.line);
     } else {
-      lines = await this.#backend.getLines(this.stats.id, topRow, count);
+      lines = await this.#backend.getLines(pane.stats.id, topRow, count);
       rowLines = lines.map((_, index) => topRow + index);
     }
-    const cursorLine = clamp(this.cursor.line, 0, this.stats.lines - 1);
+    const cursorLine = clamp(pane.cursor.line, 0, pane.stats.lines - 1);
     const cursorIndex = rowLines.indexOf(cursorLine);
     const cursorText = cursorIndex === -1 ? undefined : lines[cursorIndex];
-    this.topLine = topRow;
-    this.lines = lines;
-    this.rowLines = rowLines;
-    this.cursor = {
+    pane.topLine = topRow;
+    pane.lines = lines;
+    pane.rowLines = rowLines;
+    pane.cursor = {
       line: cursorLine,
       column:
         cursorText === undefined
-          ? this.cursor.column
-          : clamp(this.cursor.column, 0, charLength(cursorText)),
+          ? pane.cursor.column
+          : clamp(pane.cursor.column, 0, charLength(cursorText)),
     };
   }
 
@@ -295,48 +359,52 @@ export class EditorStore {
   async #applyStats(
     raw: Stats,
     options: { outline?: boolean } = {},
+    pane: PaneView = this.pane,
   ): Promise<void> {
     const stats = normalizeStats(raw);
-    this.stats = stats;
+    pane.stats = stats;
     this.docs = this.#docsFromBackend();
     if (stats.kind === "image") {
-      this.outline = [];
-      this.outlineSupported = false;
-      this.diagnostics = [];
-      this.lspStatus = null;
-      this.lines = [];
-      this.rowLines = [];
-      this.imageData = this.#imageCache.get(stats.id) ?? null;
-      this.imageError = "";
-      if (!this.imageData) {
+      if (pane === this.pane) {
+        this.outline = [];
+        this.outlineSupported = false;
+      }
+      pane.diagnostics = [];
+      pane.lspStatus = null;
+      pane.lines = [];
+      pane.rowLines = [];
+      pane.imageData = this.#imageCache.get(stats.id) ?? null;
+      pane.imageError = "";
+      if (!pane.imageData) {
         try {
           const data = await this.#backend.imageData(stats.id);
           this.#imageCache.set(stats.id, data);
-          if (this.stats?.id === stats.id) this.imageData = data;
+          if (pane.stats?.id === stats.id) pane.imageData = data;
         } catch (error) {
-          if (this.stats?.id === stats.id) {
-            this.imageError = String(error).replace(/^Error:\s*/, "");
+          if (pane.stats?.id === stats.id) {
+            pane.imageError = String(error).replace(/^Error:\s*/, "");
           }
         }
       }
+      await this.#syncOtherPanes(stats, pane);
       return;
     }
-    this.imageData = null;
-    this.imageError = "";
-    if (options.outline) {
+    pane.imageData = null;
+    pane.imageError = "";
+    if (pane === this.pane && options.outline) {
       await this.#refreshOutline(stats);
-    } else if (this.rightOpen) {
+    } else if (pane === this.pane && this.rightOpen) {
       /* Outline entries must not keep pre-edit line numbers;
        * refresh shortly after typing pauses. */
       if (this.#outlineTimer) clearTimeout(this.#outlineTimer);
       this.#outlineTimer = setTimeout(() => {
         this.#outlineTimer = null;
-        if (this.stats) void this.#refreshOutline(this.stats);
+        if (pane.stats) void this.#refreshOutline(pane.stats);
       }, 300);
     }
-    await this.#refresh();
+    await this.#refresh("cursor", pane);
     if (!stats.path || !isSettingsPath(stats.path)) {
-      this.diagnostics = [];
+      pane.diagnostics = [];
     }
     if (stats.path && this.#listeners.size > 0) {
       const text = isSettingsPath(stats.path)
@@ -344,29 +412,57 @@ export class EditorStore {
         : null;
       this.#listeners.emit(stats.path, text);
     }
+    await this.#syncOtherPanes(stats, pane);
   }
 
-  #resetDocumentView(): void {
-    this.cursor = { line: 0, column: 0 };
-    this.anchor = null;
-    this.selecting = false;
-    this.topLine = 0;
-    this.matches = [];
-    this.matchQuery = "";
-    this.currentMatch = -1;
-    this.diagnostics = [];
-    this.lspStatus = null;
-    this.completion = null;
-    this.hover = null;
-    this.filterOpen = false;
-    this.filterQuery = "";
-    this.filterTotal = null;
-    this.rowLines = [];
-    this.imageData = null;
-    this.imageError = "";
-    this.findOpen = false;
-    this.findReplaceOpen = false;
-    this.#stopFollowTail();
+  /** A document edited in one group is the same document in
+   * every other group showing it: their panes get the new stats
+   * and a fresh line window, so no group renders stale text.
+   * A filtered pane re-applies its filter when focused instead,
+   * because the backend filter index belongs to one query. */
+  async #syncOtherPanes(stats: StatsView, source: PaneView): Promise<void> {
+    for (const group of this.groups) {
+      const pane = group.pane;
+      if (pane === source || pane.stats?.id !== stats.id) continue;
+      pane.stats = stats;
+      pane.diagnostics = source.diagnostics;
+      pane.lspStatus = source.lspStatus;
+      if (stats.kind === "image") {
+        pane.imageData = source.imageData;
+        pane.imageError = source.imageError;
+        pane.lines = [];
+        pane.rowLines = [];
+      } else if (!pane.filtered) {
+        pane.cursor = {
+          line: clamp(pane.cursor.line, 0, Math.max(0, stats.lines - 1)),
+          column: pane.cursor.column,
+        };
+        await this.#refresh("scroll", pane);
+      }
+    }
+  }
+
+  #resetDocumentView(pane: PaneView = this.pane): void {
+    pane.cursor = { line: 0, column: 0 };
+    pane.anchor = null;
+    pane.selecting = false;
+    pane.topLine = 0;
+    pane.matches = [];
+    pane.matchQuery = "";
+    pane.currentMatch = -1;
+    pane.diagnostics = [];
+    pane.lspStatus = null;
+    pane.completion = null;
+    pane.hover = null;
+    pane.filterOpen = false;
+    pane.filterQuery = "";
+    pane.filterTotal = null;
+    pane.rowLines = [];
+    pane.imageData = null;
+    pane.imageError = "";
+    pane.findOpen = false;
+    pane.findReplaceOpen = false;
+    this.#stopFollowTail(pane);
   }
 
   /* Edits move match positions; stale highlights would point at
@@ -401,6 +497,10 @@ export class EditorStore {
       }));
       const first = this.docs[0];
       if (first) {
+        const group = this.activeGroup;
+        group.tabIds = this.docs.map((doc) => doc.id);
+        group.activeId = first.id;
+        this.#touchGroups();
         await this.#applyStats(await this.#backend.activate(first.id), {
           outline: true,
         });
@@ -456,11 +556,16 @@ export class EditorStore {
     this.#invalidateFind();
   }
 
-  setViewportLines(count: number): void {
+  setViewportLines(count: number, groupId?: number): void {
+    const pane =
+      (groupId === undefined ? undefined : this.groupById(groupId)?.pane) ??
+      this.pane;
     const bounded = windowLines(count);
-    if (count > 0 && bounded !== this.viewportLines) {
-      this.viewportLines = bounded;
-      void this.#enqueue(() => this.#refresh("scroll"));
+    if (count > 0 && bounded !== pane.viewportLines) {
+      pane.viewportLines = bounded;
+      if (pane === this.pane) {
+        void this.#enqueue(() => this.#refresh("scroll"));
+      }
     }
   }
 
@@ -511,20 +616,32 @@ export class EditorStore {
   /* Documents                                                     */
   /* ------------------------------------------------------------ */
 
-  #saveViewState(): void {
-    if (!this.stats) return;
-    this.#viewStates.set(this.stats.id, {
-      cursor: { ...this.cursor },
-      topLine: this.topLine,
+  #saveViewState(group: EditorGroup = this.activeGroup): void {
+    const pane = group.pane;
+    if (!pane.stats) return;
+    group.viewStates.set(pane.stats.id, {
+      cursor: { ...pane.cursor },
+      topLine: pane.topLine,
     });
   }
 
-  /** Switches the view to a document the backend already opened,
-   * restoring its cursor and scroll from the last visit. */
+  /** Adds a tab to a group (once) and makes it the group's
+   * active tab. */
+  #adoptTab(group: EditorGroup, id: number): void {
+    if (!group.tabIds.includes(id)) group.tabIds = [...group.tabIds, id];
+    group.activeId = id;
+    this.#touchGroups();
+  }
+
+  /** Switches the focused group to a document the backend
+   * already opened, restoring its cursor and scroll from the
+   * last visit in this group. */
   async #switchTo(raw: Stats): Promise<void> {
-    if (this.stats && this.stats.id !== raw.id) this.#saveViewState();
+    const group = this.activeGroup;
+    if (this.stats && this.stats.id !== raw.id) this.#saveViewState(group);
+    this.#adoptTab(group, raw.id);
     this.#resetDocumentView();
-    const saved = this.#viewStates.get(raw.id);
+    const saved = group.viewStates.get(raw.id);
     if (saved) {
       this.cursor = { ...saved.cursor };
       this.topLine = saved.topLine;
@@ -536,9 +653,429 @@ export class EditorStore {
     await this.#applyStats(raw, { outline: true });
   }
 
+  /* ------------------------------------------------------------ */
+  /* Editor groups (split editor)                                  */
+  /* ------------------------------------------------------------ */
+
+  /** Focuses a group: outline, status bar, and commands follow
+   * it. A filtered pane re-applies its filter, because the
+   * backend filter index holds one query per document. */
+  focusGroup(groupId: number): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#focusGroupLocked(groupId);
+    });
+  }
+
+  async #focusGroupLocked(groupId: number): Promise<void> {
+    const group = this.groupById(groupId);
+    if (!group || groupId === this.activeGroupId) return;
+    this.pane.completion = null;
+    this.pane.hover = null;
+    this.activeGroupId = groupId;
+    const pane = group.pane;
+    if (pane.stats) {
+      if (pane.filtered && pane.filterQuery) {
+        const { total } = await this.#backend
+          .setFilter(pane.stats.id, pane.filterQuery)
+          .catch(() => ({ total: pane.filterTotal ?? 0 }));
+        pane.filterTotal = total;
+      }
+      await this.#refresh("scroll", pane);
+      await this.#refreshOutline(pane.stats);
+    } else {
+      this.outline = [];
+      this.outlineSupported = false;
+    }
+  }
+
+  focusNeighborGroup(direction: 1 | -1): Promise<void> {
+    return this.focusGroup(
+      neighborGroupId(this.layout, this.activeGroupId, direction),
+    );
+  }
+
+  /** Ctrl+1, Ctrl+2, ... focus groups in visual order. */
+  focusGroupAt(index: number): Promise<void> {
+    const groupId = this.groupOrder[index];
+    return groupId === undefined
+      ? Promise.resolve()
+      : this.focusGroup(groupId);
+  }
+
+  setSplitRatio(splitId: number, ratio: number): void {
+    this.layout = setLayoutRatio(this.layout, splitId, ratio);
+  }
+
+  /** Creates a group beside (row) or below (column) a group and
+   * focuses it. Returns the new group. */
+  #createSplit(
+    fromGroupId: number,
+    orientation: SplitOrientation,
+  ): EditorGroup {
+    const group = createGroup(this.#nextGroupId);
+    this.#nextGroupId += 1;
+    this.groups = [...this.groups, group];
+    this.layout = splitLayout(
+      this.layout,
+      fromGroupId,
+      orientation,
+      group.id,
+      this.#nextSplitId,
+    );
+    this.#nextSplitId += 1;
+    return group;
+  }
+
+  /** Copies a pane view into another group: same document, same
+   * cursor, scroll, selection, find, and filter. */
+  #copyPane(from: PaneView, to: PaneView): void {
+    to.stats = from.stats;
+    to.topLine = from.topLine;
+    to.cursor = { ...from.cursor };
+    to.anchor = from.anchor ? { ...from.anchor } : null;
+    to.selecting = from.selecting;
+    to.lines = [...from.lines];
+    to.rowLines = [...from.rowLines];
+    to.filterOpen = from.filterOpen;
+    to.filterQuery = from.filterQuery;
+    to.filterTotal = from.filterTotal;
+    to.matches = [...from.matches];
+    to.matchQuery = from.matchQuery;
+    to.findOpen = from.findOpen;
+    to.findReplaceOpen = from.findReplaceOpen;
+    to.findQuery = from.findQuery;
+    to.findReplacement = from.findReplacement;
+    to.currentMatch = from.currentMatch;
+    to.imageData = from.imageData;
+    to.imageError = from.imageError;
+    to.diagnostics = from.diagnostics;
+    to.lspStatus = from.lspStatus;
+    to.viewportLines = from.viewportLines;
+  }
+
+  /** Split editor right/down: the new group shows the same
+   * document (or a chosen tab of the source group) with its own
+   * view, and takes focus. An empty group splits into another
+   * empty group. */
+  splitEditor(
+    orientation: SplitOrientation,
+    docId?: number,
+    fromGroupId: number = this.activeGroupId,
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      const source = this.groupById(fromGroupId) ?? this.activeGroup;
+      const targetId = docId ?? source.activeId;
+      const group = this.#createSplit(source.id, orientation);
+      if (targetId !== null && targetId !== undefined) {
+        this.#adoptTab(group, targetId);
+        if (source.pane.stats?.id === targetId) {
+          this.#copyPane(source.pane, group.pane);
+        } else {
+          const saved = source.viewStates.get(targetId);
+          if (saved) {
+            group.pane.cursor = { ...saved.cursor };
+            group.pane.topLine = saved.topLine;
+          }
+          const raw = await this.#backend.activate(targetId);
+          await this.#applyStats(raw, {}, group.pane);
+        }
+      }
+      this.activeGroupId = group.id;
+      if (group.pane.stats) {
+        await this.#refresh("scroll", group.pane);
+        await this.#refreshOutline(group.pane.stats);
+      }
+    });
+  }
+
+  /** Open to the side: the document opens in the next group,
+   * splitting right first when there is only one group. The
+   * source group keeps its tab; the side group gets its own. */
+  openPathToSide(path: string): Promise<void> {
+    return this.#enqueue(async () => {
+      const raw = await this.#backend.open(path);
+      await this.#openToSideLocked(raw);
+    });
+  }
+
+  /** The active document, opened to the side. */
+  openActiveToSide(): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      const raw = await this.#backend.activate(this.stats.id);
+      await this.#openToSideLocked(raw);
+    });
+  }
+
+  async #openToSideLocked(raw: Stats): Promise<void> {
+    const order = this.groupOrder;
+    let target: EditorGroup;
+    if (order.length < 2) {
+      target = this.#createSplit(this.activeGroupId, "row");
+    } else {
+      const nextId = neighborGroupId(this.layout, this.activeGroupId, 1);
+      target = this.groupById(nextId) as EditorGroup;
+    }
+    const sourcePane = this.pane;
+    this.activeGroupId = target.id;
+    if (target.tabIds.includes(raw.id) && target.pane.stats?.id === raw.id) {
+      await this.#refresh("scroll", target.pane);
+      await this.#refreshOutline(target.pane.stats);
+      return;
+    }
+    this.#adoptTab(target, raw.id);
+    this.#resetDocumentView(target.pane);
+    if (sourcePane.stats?.id === raw.id) {
+      const cursor = { ...sourcePane.cursor };
+      const topLine = sourcePane.topLine;
+      await this.#applyStats(raw, { outline: true }, target.pane);
+      target.pane.cursor = cursor;
+      target.pane.topLine = topLine;
+      await this.#refresh("scroll", target.pane);
+    } else {
+      await this.#applyStats(raw, { outline: true }, target.pane);
+    }
+  }
+
+  /** Moves a tab to another group (or reorders within one when
+   * an index is given for the same group). The target group
+   * takes focus with the moved tab active. A source group left
+   * empty is removed, unless it is the only group. */
+  moveTab(
+    docId: number,
+    fromGroupId: number,
+    toGroupId: number,
+    index?: number,
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#moveTabLocked(docId, fromGroupId, toGroupId, index);
+    });
+  }
+
+  async #moveTabLocked(
+    docId: number,
+    fromGroupId: number,
+    toGroupId: number,
+    index?: number,
+  ): Promise<void> {
+    const from = this.groupById(fromGroupId);
+    const to = this.groupById(toGroupId);
+    if (!from || !to || !from.tabIds.includes(docId)) return;
+    if (from === to) {
+      const ids = from.tabIds.filter((id) => id !== docId);
+      const at = Math.min(index ?? ids.length, ids.length);
+      ids.splice(at, 0, docId);
+      from.tabIds = ids;
+      this.#touchGroups();
+      await this.#focusGroupLocked(to.id);
+      if (to.activeId !== docId) {
+        await this.#switchTo(await this.#backend.activate(docId));
+      }
+      return;
+    }
+    const wasActiveInFrom = from.activeId === docId;
+    const fromIndex = from.tabIds.indexOf(docId);
+    from.tabIds = from.tabIds.filter((id) => id !== docId);
+    const ids = to.tabIds.filter((id) => id !== docId);
+    const at = Math.min(index ?? ids.length, ids.length);
+    ids.splice(at, 0, docId);
+    to.tabIds = ids;
+    to.activeId = docId;
+    /* The moved tab keeps its view: copy the source pane when
+     * it was showing the document, else its saved view state. */
+    if (from.pane.stats?.id === docId) {
+      this.#copyPane(from.pane, to.pane);
+    } else {
+      const saved = from.viewStates.get(docId);
+      this.#resetDocumentView(to.pane);
+      if (saved) {
+        to.pane.cursor = { ...saved.cursor };
+        to.pane.topLine = saved.topLine;
+      }
+      await this.#applyStats(
+        await this.#backend.activate(docId),
+        {},
+        to.pane,
+      );
+    }
+    from.viewStates.delete(docId);
+    if (wasActiveInFrom) {
+      const neighbor =
+        from.tabIds[Math.min(fromIndex, from.tabIds.length - 1)];
+      if (neighbor !== undefined) {
+        from.activeId = neighbor;
+        await this.#loadGroupTab(from, neighbor);
+      } else {
+        from.activeId = null;
+        this.#clearPane(from.pane);
+      }
+    }
+    this.#touchGroups();
+    this.activeGroupId = to.id;
+    if (to.pane.stats) {
+      await this.#refresh("scroll", to.pane);
+      await this.#refreshOutline(to.pane.stats);
+    }
+    if (from.tabIds.length === 0 && this.groups.length > 1) {
+      await this.#removeGroupLocked(from.id);
+    }
+  }
+
+  /** Drops a tab on a group's edge: split that group and move
+   * the tab into the new half. Dropping a group's only tab on
+   * its own edge changes nothing. */
+  dropTabOnEdge(
+    docId: number,
+    fromGroupId: number,
+    targetGroupId: number,
+    edge: "left" | "right" | "top" | "bottom",
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      const from = this.groupById(fromGroupId);
+      const target = this.groupById(targetGroupId);
+      if (!from || !target) return;
+      if (from === target && from.tabIds.length < 2) return;
+      const orientation: SplitOrientation =
+        edge === "left" || edge === "right" ? "row" : "column";
+      const group = this.#createSplit(target.id, orientation);
+      if (edge === "left" || edge === "top") {
+        /* The new group was created second; swap the split's
+         * children so it renders first. */
+        this.layout = this.#swapSplitChildren(this.layout, group.id);
+      }
+      await this.#moveTabLocked(docId, fromGroupId, group.id);
+    });
+  }
+
+  #swapSplitChildren(node: LayoutNode, newGroupId: number): LayoutNode {
+    if (node.kind === "group") return node;
+    if (node.second.kind === "group" && node.second.groupId === newGroupId) {
+      return { ...node, first: node.second, second: node.first };
+    }
+    return {
+      ...node,
+      first: this.#swapSplitChildren(node.first, newGroupId),
+      second: this.#swapSplitChildren(node.second, newGroupId),
+    };
+  }
+
+  /** Opens a path in a chosen group, splitting it first when an
+   * edge is given (explorer drag onto a group or its edge). */
+  openPathInGroup(
+    path: string,
+    groupId: number,
+    edge?: "left" | "right" | "top" | "bottom",
+  ): Promise<void> {
+    return this.#enqueue(async () => {
+      let target = this.groupById(groupId) ?? this.activeGroup;
+      if (edge) {
+        const orientation: SplitOrientation =
+          edge === "left" || edge === "right" ? "row" : "column";
+        const group = this.#createSplit(target.id, orientation);
+        if (edge === "left" || edge === "top") {
+          this.layout = this.#swapSplitChildren(this.layout, group.id);
+        }
+        target = group;
+      }
+      this.activeGroupId = target.id;
+      await this.#switchTo(await this.#backend.open(path));
+    });
+  }
+
+  /** Loads a group's active tab into its pane without focusing
+   * the group (neighbor activation after a tab leaves). */
+  async #loadGroupTab(group: EditorGroup, id: number): Promise<void> {
+    this.#resetDocumentView(group.pane);
+    const saved = group.viewStates.get(id);
+    if (saved) {
+      group.pane.cursor = { ...saved.cursor };
+      group.pane.topLine = saved.topLine;
+    }
+    await this.#applyStats(await this.#backend.activate(id), {}, group.pane);
+  }
+
+  #clearPane(pane: PaneView): void {
+    pane.stats = null;
+    pane.imageData = null;
+    pane.imageError = "";
+    pane.diagnostics = [];
+    pane.lspStatus = null;
+    pane.lines = [];
+    pane.rowLines = [];
+    pane.anchor = null;
+    pane.selecting = false;
+    pane.filterOpen = false;
+    pane.filterTotal = null;
+    pane.completion = null;
+    pane.hover = null;
+    this.#stopFollowTail(pane);
+  }
+
+  /** Removes a group from the layout and focuses a neighbor.
+   * The last group stays, empty. Callers close or move its
+   * tabs first. */
+  async #removeGroupLocked(groupId: number): Promise<void> {
+    if (this.groups.length < 2) return;
+    const neighbor = neighborGroupId(this.layout, groupId, 1);
+    const layout = removeFromLayout(this.layout, groupId);
+    if (layout) this.layout = layout;
+    const group = this.groupById(groupId);
+    if (group) this.#stopFollowTail(group.pane);
+    this.groups = this.groups.filter((entry) => entry.id !== groupId);
+    if (this.activeGroupId === groupId) {
+      this.activeGroupId = neighbor;
+      const pane = this.pane;
+      if (pane.stats) {
+        await this.#refresh("scroll", pane);
+        await this.#refreshOutline(pane.stats);
+      } else {
+        this.outline = [];
+        this.outlineSupported = false;
+      }
+    }
+  }
+
+  /** Close editor group: its tabs close, prompting once per
+   * dirty document that no other group shows. Documents shown
+   * elsewhere only lose this group's tab. */
+  closeGroup(groupId: number = this.activeGroupId): Promise<void> {
+    return this.#enqueue(async () => {
+      const group = this.groupById(groupId);
+      if (!group) return;
+      if (this.groups.length < 2) {
+        /* The only group: close its tabs, keep the empty group. */
+        for (const id of [...group.tabIds]) {
+          await this.#closeTabLocked(id, group.id);
+          if (this.pendingClose) return;
+        }
+        return;
+      }
+      this.#closeGroupAfter = groupId;
+      for (const id of [...group.tabIds]) {
+        await this.#closeTabLocked(id, group.id);
+        if (this.pendingClose) return;
+      }
+      this.#closeGroupAfter = null;
+      await this.#removeGroupLocked(groupId);
+    });
+  }
+
   openPath(path: string): Promise<void> {
     return this.#enqueue(async () => {
-      await this.#switchTo(await this.#backend.open(path));
+      const raw = await this.#backend.open(path);
+      /* Already open in another group: focus that group instead
+       * of duplicating the tab here, as VS Code does. */
+      if (!this.activeGroup.tabIds.includes(raw.id)) {
+        const showing = this.#groupsShowing(raw.id)[0];
+        if (showing) {
+          await this.#focusGroupLocked(showing.id);
+          if (showing.activeId !== raw.id) {
+            await this.#switchTo(raw);
+          }
+          return;
+        }
+      }
+      await this.#switchTo(raw);
     });
   }
 
@@ -548,10 +1085,15 @@ export class EditorStore {
     });
   }
 
-  /** Native open-file dialog (file input in the preview). */
+  /** Native open-file dialog (file input in the preview). The
+   * picker runs outside the operation queue, synchronously in
+   * the caller's gesture: a picker held in the queue loses the
+   * browser's transient activation, and a dismissed picker
+   * would block every operation behind it. */
   openFile(): Promise<void> {
+    const picked = this.#backend.pickOpenFile();
     return this.#enqueue(async () => {
-      const stats = await this.#backend.pickOpenFile();
+      const stats = await picked;
       if (stats) await this.#switchTo(stats);
     });
   }
@@ -559,6 +1101,7 @@ export class EditorStore {
   #adoptWorkspace(listing: DirectoryListing): void {
     this.searchScope = null;
     this.searchResult = null;
+    this.searchScopeOptions = [];
     this.workspacePath = listing.path;
     this.workspaceName = listing.name;
     this.directoryEntries = { [listing.path]: listing.entries };
@@ -570,8 +1113,12 @@ export class EditorStore {
    * the workspace: the Files tree lists it and workspace
    * settings resolve from its .palim/settings.json. */
   openDirectory(): Promise<void> {
+    /* Picker outside the queue, as in openFile: opening a
+     * directory after one is already open must always reach
+     * the picker, never wait behind queued operations. */
+    const picked = this.#backend.pickOpenDirectory();
     return this.#enqueue(async () => {
-      const listing = await this.#backend.pickOpenDirectory();
+      const listing = await picked;
       if (!listing) return;
       this.#adoptWorkspace(listing);
       this.panel = "files";
@@ -696,13 +1243,27 @@ export class EditorStore {
   async #afterPathChange(from: string, to: string): Promise<void> {
     this.#rewriteTreePaths(from, to);
     this.#syncDocs();
-    if (
-      this.stats?.path &&
-      (this.stats.path === from ||
-        this.stats.path.startsWith(`${from}/`) ||
-        this.stats.path.startsWith(`${from}\\`))
-    ) {
-      await this.#applyStats(await this.#backend.activate(this.stats.id));
+    const moved = new Set<number>();
+    for (const group of this.groups) {
+      const stats = group.pane.stats;
+      if (
+        stats?.path &&
+        (stats.path === from ||
+          stats.path.startsWith(`${from}/`) ||
+          stats.path.startsWith(`${from}\\`))
+      ) {
+        moved.add(stats.id);
+      }
+    }
+    for (const id of moved) {
+      const showing = this.#groupsShowing(id)[0];
+      if (showing) {
+        await this.#applyStats(
+          await this.#backend.activate(id),
+          {},
+          showing.pane,
+        );
+      }
     }
     await this.#refreshExpanded();
   }
@@ -798,10 +1359,12 @@ export class EditorStore {
 
   #deleteNow(paths: string[]): Promise<void> {
     return this.#enqueue(async () => {
-      const activeId = this.stats?.id;
-      const activeIndex = this.docs.findIndex((doc) => doc.id === activeId);
+      const before = new Set(this.docs.map((doc) => doc.id));
       await this.#backend.deleteEntries(paths);
       this.#syncDocs();
+      const removed = new Set(
+        [...before].filter((id) => !this.docs.some((doc) => doc.id === id)),
+      );
       this.selectedPaths = this.selectedPaths.filter(
         (path) => !paths.some((target) => path.startsWith(target)),
       );
@@ -818,17 +1381,35 @@ export class EditorStore {
         this.directoryEntries = {};
         this.expandedDirectories = [];
       }
-      if (activeId !== undefined && !this.docs.some((doc) => doc.id === activeId)) {
-        const neighbor =
-          this.docs[
-            Math.min(Math.max(activeIndex, 0), this.docs.length - 1)
-          ];
-        if (neighbor) {
-          this.stats = null;
-          await this.#switchTo(await this.#backend.activate(neighbor.id));
-        } else {
-          this.#clearDocument();
+      for (const id of removed) this.#imageCache.delete(id);
+      for (const group of [...this.groups]) {
+        if (!group.tabIds.some((id) => removed.has(id))) continue;
+        const activeRemoved =
+          group.activeId !== null && removed.has(group.activeId);
+        const index = group.tabIds.findIndex((id) => removed.has(id));
+        group.tabIds = group.tabIds.filter((id) => !removed.has(id));
+        for (const id of removed) group.viewStates.delete(id);
+        if (activeRemoved) {
+          const neighbor =
+            group.tabIds[Math.min(Math.max(index, 0), group.tabIds.length - 1)];
+          if (neighbor !== undefined) {
+            group.activeId = neighbor;
+            await this.#loadGroupTab(group, neighbor);
+          } else {
+            group.activeId = null;
+            this.#clearPane(group.pane);
+          }
         }
+      }
+      this.#touchGroups();
+      for (const group of [...this.groups]) {
+        if (group.tabIds.length === 0 && this.groups.length > 1) {
+          await this.#removeGroupLocked(group.id);
+        }
+      }
+      if (!this.stats) {
+        this.outline = [];
+        this.outlineSupported = false;
       }
       await this.#refreshExpanded();
     });
@@ -853,40 +1434,57 @@ export class EditorStore {
       });
   }
 
-  reorderTabs(ids: number[]): Promise<void> {
-    return this.#enqueue(async () => {
-      this.docs = (await this.#backend.reorderDocuments(ids)).map((doc) => ({
-        ...doc,
-      }));
-    });
+  /** Tab order is per group; the backend document order is
+   * creation order and does not change. */
+  reorderTabs(ids: number[], groupId: number = this.activeGroupId): void {
+    const group = this.groupById(groupId);
+    if (!group) return;
+    group.tabIds = ids.filter((id) => group.tabIds.includes(id));
+    this.#touchGroups();
   }
 
-  closeOthers(id: number): Promise<void> {
+  /** Close other tabs in a group. Dirty documents shown only
+   * here stay; dirty documents shown in another group only
+   * lose this group's tab. */
+  closeOthers(id: number, groupId: number = this.activeGroupId): Promise<void> {
     return this.#enqueue(async () => {
-      for (const doc of [...this.docs]) {
-        if (doc.id !== id && !doc.dirty) await this.#closeNow(doc.id, false);
+      const group = this.groupById(groupId);
+      if (!group) return;
+      let kept = 0;
+      for (const tabId of [...group.tabIds]) {
+        if (tabId === id) continue;
+        const doc = this.docs.find((entry) => entry.id === tabId);
+        if (doc?.dirty && this.#groupsShowing(tabId).length < 2) {
+          kept += 1;
+          continue;
+        }
+        await this.#closeTabLocked(tabId, group.id);
       }
-      const dirty = this.docs.filter((doc) => doc.id !== id && doc.dirty);
-      if (dirty.length > 0) {
+      if (kept > 0) {
         this.notify(
-          `${dirty.length} unsaved tab${dirty.length === 1 ? "" : "s"} kept open`,
+          `${kept} unsaved tab${kept === 1 ? "" : "s"} kept open`,
         );
       }
     });
   }
 
-  closeSaved(): Promise<void> {
+  /** Close saved tabs in a group. */
+  closeSaved(groupId: number = this.activeGroupId): Promise<void> {
     return this.#enqueue(async () => {
-      for (const doc of [...this.docs]) {
-        if (!doc.dirty) await this.#closeNow(doc.id, false);
+      const group = this.groupById(groupId);
+      if (!group) return;
+      for (const tabId of [...group.tabIds]) {
+        const doc = this.docs.find((entry) => entry.id === tabId);
+        if (doc && !doc.dirty) await this.#closeTabLocked(tabId, group.id);
       }
     });
   }
 
   /** OS-dropped paths on the desktop: folders become the
-   * workspace, files open. */
-  openDroppedPaths(paths: string[]): Promise<void> {
+   * workspace, files open in the group they were dropped on. */
+  openDroppedPaths(paths: string[], groupId?: number): Promise<void> {
     return this.#enqueue(async () => {
+      if (groupId !== undefined) await this.#focusGroupLocked(groupId);
       for (const path of paths) {
         const listing = await this.#backend
           .listDirectory(path)
@@ -914,104 +1512,179 @@ export class EditorStore {
   importDroppedFiles(
     directory: string | null,
     files: { path: string; file: File }[],
+    groupId?: number,
   ): Promise<void> {
     return this.#enqueue(async () => {
+      if (groupId !== undefined) await this.#focusGroupLocked(groupId);
       const opened = await this.#backend.importFiles(directory, files);
       this.#syncDocs();
+      for (const stats of opened) this.#adoptTab(this.activeGroup, stats.id);
       const last = opened[opened.length - 1];
       if (last) await this.#switchTo(last);
       await this.#refreshExpanded();
     });
   }
 
-  activateTab(id: number): Promise<void> {
+  /** Activates a tab, focusing its group. Without a group, the
+   * first group showing the document takes focus. */
+  activateTab(id: number, groupId?: number): Promise<void> {
     return this.#enqueue(async () => {
-      if (this.stats && this.stats.id === id) return;
+      const group =
+        (groupId === undefined ? undefined : this.groupById(groupId)) ??
+        this.#groupsShowing(id)[0] ??
+        this.activeGroup;
+      await this.#focusGroupLocked(group.id);
+      if (group.activeId === id && group.pane.stats?.id === id) return;
       await this.#switchTo(await this.#backend.activate(id));
     });
   }
 
-  /** Closes a tab. A dirty document asks first: Save, Don't Save,
-   * or Cancel, through `pendingClose`. */
-  closeDocument(id: number): Promise<void> {
+  /** Closes a tab in a group. The document itself closes only
+   * when no group shows it; a dirty document then asks first:
+   * Save, Don't Save, or Cancel, through `pendingClose`. */
+  closeDocument(id: number, groupId: number = this.activeGroupId): Promise<void> {
     return this.#enqueue(async () => {
-      const doc = this.docs.find((entry) => entry.id === id);
-      if (!doc) return;
-      if (doc.dirty) {
-        this.pendingClose = { id: doc.id, name: doc.name };
-        return;
-      }
-      await this.#closeNow(id, false);
+      await this.#closeTabLocked(id, groupId);
     });
   }
 
+  async #closeTabLocked(id: number, groupId: number): Promise<void> {
+    const group = this.groupById(groupId);
+    const doc = this.docs.find((entry) => entry.id === id);
+    if (!group || !doc || !group.tabIds.includes(id)) return;
+    if (this.#groupsShowing(id).length > 1) {
+      await this.#removeTabLocked(group, id);
+      return;
+    }
+    if (doc.dirty) {
+      if (this.pendingClose) {
+        this.#closeQueue.push({ id, groupId });
+      } else {
+        this.pendingClose = { id: doc.id, name: doc.name, groupId };
+      }
+      return;
+    }
+    await this.#closeDocumentLocked(id, false);
+  }
+
+  /** Removes one tab from a group without closing the document,
+   * activating a neighbor tab in that group. An emptied group
+   * is removed unless it is the only group. */
+  async #removeTabLocked(group: EditorGroup, id: number): Promise<void> {
+    const index = group.tabIds.indexOf(id);
+    const wasActive = group.activeId === id;
+    group.tabIds = group.tabIds.filter((tabId) => tabId !== id);
+    group.viewStates.delete(id);
+    if (wasActive) {
+      const neighbor =
+        group.tabIds[Math.min(Math.max(index, 0), group.tabIds.length - 1)];
+      if (neighbor !== undefined) {
+        group.activeId = neighbor;
+        if (group.id === this.activeGroupId) {
+          group.pane.stats = null;
+          await this.#switchTo(await this.#backend.activate(neighbor));
+        } else {
+          await this.#loadGroupTab(group, neighbor);
+        }
+      } else {
+        group.activeId = null;
+        this.#clearPane(group.pane);
+        if (group.id === this.activeGroupId) {
+          this.outline = [];
+          this.outlineSupported = false;
+        }
+      }
+    }
+    this.#touchGroups();
+    if (group.tabIds.length === 0 && this.groups.length > 1) {
+      await this.#removeGroupLocked(group.id);
+    }
+  }
+
   closeActiveTab(): Promise<void> {
-    return this.stats ? this.closeDocument(this.stats.id) : Promise.resolve();
+    if (this.stats) return this.closeDocument(this.stats.id);
+    /* Ctrl+W on an empty group closes the group. */
+    return this.groups.length > 1
+      ? this.closeGroup(this.activeGroupId)
+      : Promise.resolve();
   }
 
   confirmClose(action: "save" | "discard" | "cancel"): Promise<void> {
     const pending = this.pendingClose;
     this.pendingClose = null;
-    if (!pending || action === "cancel") return Promise.resolve();
+    if (!pending) return Promise.resolve();
+    if (action === "cancel") {
+      /* Cancelling stops the whole close sequence. */
+      this.#closeQueue = [];
+      this.#closeGroupAfter = null;
+      return Promise.resolve();
+    }
+    const doc = this.docs.find((entry) => entry.id === pending.id);
+    const picked =
+      action === "save" && doc && doc.path === null
+        ? this.#pickSavePath(pending.id)
+        : null;
     return this.#enqueue(async () => {
       if (action === "discard") {
-        await this.#closeNow(pending.id, true);
-        return;
+        await this.#closeDocumentLocked(pending.id, true);
+      } else if (picked) {
+        /* Untitled: saving means choosing a path first, then
+         * the close completes. Cancelling the picker cancels
+         * both, and the queued closes behind it. */
+        await this.#saveAsLocked(
+          pending.id,
+          true,
+          pending.groupId,
+          await picked,
+        );
+        if (this.saveAsPrompt) return;
+      } else {
+        await this.#backend.save(pending.id);
+        await this.#closeDocumentLocked(pending.id, false);
       }
-      const doc = this.docs.find((entry) => entry.id === pending.id);
-      if (doc && doc.path === null) {
-        /* Untitled: saving means choosing a path first, then the
-         * close completes. Cancelling the picker cancels both. */
-        await this.#saveAsLocked(pending.id, true);
-        return;
-      }
-      await this.#backend.save(pending.id);
-      await this.#closeNow(pending.id, false);
+      await this.#continueCloseQueue();
     });
   }
 
-  async #closeNow(id: number, discard: boolean): Promise<void> {
-    this.#imageCache.delete(id);
-    const wasActive = Boolean(this.stats && this.stats.id === id);
-    const index = this.docs.findIndex((entry) => entry.id === id);
-    this.#viewStates.delete(id);
-    this.docs = (await this.#backend.close(id, discard)).map((doc) => ({
-      ...doc,
-    }));
-    if (!wasActive) return;
-    const neighbor =
-      this.docs[Math.min(Math.max(index, 0), this.docs.length - 1)];
-    if (neighbor) {
-      this.stats = null;
-      await this.#switchTo(await this.#backend.activate(neighbor.id));
-    } else {
-      this.#clearDocument();
+  /** After a prompted close resolves, prompt for the next dirty
+   * tab in the sequence, then remove the group if that was the
+   * point of the sequence. */
+  async #continueCloseQueue(): Promise<void> {
+    while (this.#closeQueue.length > 0) {
+      const next = this.#closeQueue.shift() as { id: number; groupId: number };
+      await this.#closeTabLocked(next.id, next.groupId);
+      if (this.pendingClose) return;
+    }
+    if (this.#closeGroupAfter !== null) {
+      const groupId = this.#closeGroupAfter;
+      this.#closeGroupAfter = null;
+      const group = this.groupById(groupId);
+      if (group && group.tabIds.length === 0) {
+        await this.#removeGroupLocked(groupId);
+      }
     }
   }
 
-  #clearDocument(): void {
-    this.stats = null;
-    this.imageData = null;
-    this.imageError = "";
-    this.diagnostics = [];
-    this.lines = [];
-    this.docs = this.#docsFromBackend();
-    this.outline = [];
-    this.anchor = null;
-    this.selecting = false;
-    this.filterOpen = false;
-    this.filterTotal = null;
-    this.rowLines = [];
-    this.#stopFollowTail();
+  /** Closes a document in the backend and removes its tab from
+   * every group, activating neighbor tabs where it was active. */
+  async #closeDocumentLocked(id: number, discard: boolean): Promise<void> {
+    this.#imageCache.delete(id);
+    this.docs = (await this.#backend.close(id, discard)).map((doc) => ({
+      ...doc,
+    }));
+    for (const group of [...this.groups]) {
+      if (group.tabIds.includes(id)) {
+        await this.#removeTabLocked(group, id);
+      }
+    }
   }
 
   save(): Promise<void> {
+    if (this.stats && !this.isImage && this.stats.path === null) {
+      return this.saveAs();
+    }
     return this.#enqueue(async () => {
       if (!this.stats || this.isImage) return;
-      if (this.stats.path === null) {
-        await this.#saveAsLocked(this.stats.id, false);
-        return;
-      }
       const stats = await this.#backend.save(this.stats.id);
       this.#setMessage("");
       await this.#applyStats(stats);
@@ -1024,33 +1697,53 @@ export class EditorStore {
     return this.#enqueue(async () => {
       const stats = await this.#backend.save(id);
       this.docs = this.#docsFromBackend();
-      if (this.stats && this.stats.id === id) {
-        await this.#applyStats(stats);
+      const showing = this.#groupsShowing(id)[0];
+      if (showing) {
+        await this.#applyStats(stats, {}, showing.pane);
       }
     });
   }
 
   saveAs(): Promise<void> {
+    if (!this.stats || this.isImage) return Promise.resolve();
+    const id = this.stats.id;
+    const groupId = this.activeGroupId;
+    const picked = this.#pickSavePath(id);
     return this.#enqueue(async () => {
-      if (this.stats && !this.isImage) {
-        await this.#saveAsLocked(this.stats.id, false);
-      }
+      await this.#saveAsLocked(id, false, groupId, await picked);
     });
   }
 
-  async #saveAsLocked(id: number, closeAfter: boolean): Promise<void> {
+  /** Save-file picker, started outside the queue in the
+   * caller's gesture like the open pickers. */
+  #pickSavePath(id: number): Promise<string | null> {
+    const doc = this.docs.find((entry) => entry.id === id);
+    return doc
+      ? this.#backend.pickSaveFile(doc.name)
+      : Promise.resolve(null);
+  }
+
+  async #saveAsLocked(
+    id: number,
+    closeAfter: boolean,
+    groupId: number = this.activeGroupId,
+    pickedPath?: string | null,
+  ): Promise<void> {
     const doc = this.docs.find((entry) => entry.id === id);
     if (!doc) return;
-    const path = await this.#backend.pickSaveFile(doc.name);
+    const path =
+      pickedPath === undefined
+        ? await this.#backend.pickSaveFile(doc.name)
+        : pickedPath;
     if (path === null) {
       if (this.#backend.kind === "memory") {
         /* No native dialog in the preview: ask for a name in the
          * page, then download the file under it. */
-        this.saveAsPrompt = { id, name: doc.name, closeAfter };
+        this.saveAsPrompt = { id, name: doc.name, closeAfter, groupId };
       }
       return;
     }
-    await this.#finishSaveAs(id, path, closeAfter);
+    await this.#finishSaveAs(id, path, closeAfter, groupId);
   }
 
   confirmSaveAs(name: string): Promise<void> {
@@ -1059,25 +1752,35 @@ export class EditorStore {
     if (!prompt || !trimmed) return Promise.resolve();
     this.saveAsPrompt = null;
     return this.#enqueue(async () => {
-      await this.#finishSaveAs(prompt.id, trimmed, prompt.closeAfter);
+      await this.#finishSaveAs(
+        prompt.id,
+        trimmed,
+        prompt.closeAfter,
+        prompt.groupId,
+      );
+      await this.#continueCloseQueue();
       await this.#download(prompt.id);
     });
   }
 
   cancelSaveAs(): void {
     this.saveAsPrompt = null;
+    this.#closeQueue = [];
+    this.#closeGroupAfter = null;
   }
 
   async #finishSaveAs(
     id: number,
     path: string,
     closeAfter: boolean,
+    groupId: number = this.activeGroupId,
   ): Promise<void> {
     const stats = await this.#backend.saveAs(id, path);
     this.docs = this.#docsFromBackend();
-    if (this.stats && this.stats.id === id) {
+    const showing = this.#groupsShowing(id)[0];
+    if (showing) {
       this.#setMessage("");
-      await this.#applyStats(stats, { outline: true });
+      await this.#applyStats(stats, { outline: true }, showing.pane);
     }
     /* A save-as into the workspace tree appears in Files
      * without reopening the directory: refresh every ancestor
@@ -1103,7 +1806,7 @@ export class EditorStore {
         ...new Set([...this.expandedDirectories, ...ancestors]),
       ];
     }
-    if (closeAfter) await this.#closeNow(id, false);
+    if (closeAfter) await this.#closeTabLocked(id, groupId);
   }
 
   /** Preview save: hand the text to the browser as a download. */
@@ -1154,9 +1857,11 @@ export class EditorStore {
         ? await this.#backend.insert(targetId, 0, 0, text)
         : deleted;
       this.docs = this.#docsFromBackend();
-      if (this.stats && this.stats.id === targetId) {
-        await this.#applyStats(stats, { outline: true });
-      } else if (stats.path && this.#listeners.size > 0) {
+      const showing = this.#groupsShowing(targetId)[0];
+      if (showing) {
+        await this.#applyStats(stats, { outline: true }, showing.pane);
+      }
+      if (stats.path && this.#listeners.size > 0) {
         const fullText = isSettingsPath(stats.path) ? text : null;
         this.#listeners.emit(stats.path, fullText);
       }
@@ -1520,28 +2225,35 @@ export class EditorStore {
     if (this.anchor && !this.selection) this.anchor = null;
   }
 
-  scrollBy(deltaLines: number): Promise<void> {
+  scrollBy(deltaLines: number, groupId?: number): Promise<void> {
     return this.#enqueue(async () => {
-      if (this.isImage) return;
-      if (!this.stats) return;
-      if (deltaLines < 0) this.#stopFollowTail();
-      this.topLine = clamp(
-        this.topLine + deltaLines,
+      const pane =
+        (groupId === undefined
+          ? undefined
+          : this.groupById(groupId)?.pane) ?? this.pane;
+      if (pane.isImage || !pane.stats) return;
+      if (deltaLines < 0) this.#stopFollowTail(pane);
+      pane.topLine = clamp(
+        pane.topLine + deltaLines,
         0,
-        Math.max(0, this.viewRows - 1),
+        Math.max(0, pane.viewRows - 1),
       );
-      await this.#refresh("scroll");
+      await this.#refresh("scroll", pane);
     });
   }
 
-  scrollTo(topLine: number): Promise<void> {
+  scrollTo(topLine: number, groupId?: number): Promise<void> {
     return this.#enqueue(async () => {
-      if (this.isImage) return;
-      if (topLine < this.viewRows - this.viewportLines) {
-        this.#stopFollowTail();
+      const pane =
+        (groupId === undefined
+          ? undefined
+          : this.groupById(groupId)?.pane) ?? this.pane;
+      if (pane.isImage) return;
+      if (topLine < pane.viewRows - pane.viewportLines) {
+        this.#stopFollowTail(pane);
       }
-      this.topLine = topLine;
-      await this.#refresh("scroll");
+      pane.topLine = topLine;
+      await this.#refresh("scroll", pane);
     });
   }
 
@@ -1601,71 +2313,75 @@ export class EditorStore {
     });
   }
 
-  #tailTimer: ReturnType<typeof setInterval> | null = null;
-  #tailPollQueued = false;
+  #tailTimers = new Map<PaneView, ReturnType<typeof setInterval>>();
+  #tailPollQueued = new Set<PaneView>();
 
-  #stopFollowTail(): void {
-    this.followTail = false;
-    if (this.#tailTimer) clearInterval(this.#tailTimer);
-    this.#tailTimer = null;
+  #stopFollowTail(pane: PaneView = this.pane): void {
+    pane.followTail = false;
+    const timer = this.#tailTimers.get(pane);
+    if (timer) clearInterval(timer);
+    this.#tailTimers.delete(pane);
   }
 
   toggleFollowTail(): void {
     if (this.isImage) return;
-    if (this.followTail) {
-      this.#stopFollowTail();
+    const pane = this.pane;
+    if (pane.followTail) {
+      this.#stopFollowTail(pane);
       return;
     }
-    if (!this.stats) return;
-    if (this.backendKind !== "tauri" || this.stats.path === null) {
+    if (!pane.stats) return;
+    if (this.backendKind !== "tauri" || pane.stats.path === null) {
       this.#setMessage("Follow tail needs a file on disk");
       return;
     }
-    if (this.stats.dirty) {
+    if (pane.stats.dirty) {
       this.#setMessage("Save before following the tail");
       return;
     }
-    if (this.stats.encoding !== "UTF-8") {
+    if (pane.stats.encoding !== "UTF-8") {
       this.#setMessage("Follow tail needs plain UTF-8");
       return;
     }
-    this.followTail = true;
-    this.#tailTimer = setInterval(() => {
-      if (this.#tailPollQueued || document.hidden) return;
-      this.#tailPollQueued = true;
+    pane.followTail = true;
+    const timer = setInterval(() => {
+      if (this.#tailPollQueued.has(pane) || document.hidden) return;
+      this.#tailPollQueued.add(pane);
       void this.#enqueue(async () => {
-        this.#tailPollQueued = false;
-        await this.#pollTailLocked();
+        this.#tailPollQueued.delete(pane);
+        await this.#pollTailLocked(pane);
       });
     }, 750);
+    this.#tailTimers.set(pane, timer);
     void this.#enqueue(async () => {
-      await this.#pollTailLocked(true);
+      await this.#pollTailLocked(pane, true);
     });
   }
 
-  async #pollTailLocked(pin = false): Promise<void> {
-    if (!this.stats || !this.followTail) return;
-    const id = this.stats.id;
-    const wasAtLastLine = this.cursor.line >= this.stats.lines - 1;
+  async #pollTailLocked(pane: PaneView, pin = false): Promise<void> {
+    if (!pane.stats || !pane.followTail) return;
+    const id = pane.stats.id;
+    const wasAtLastLine = pane.cursor.line >= pane.stats.lines - 1;
     const result = await this.#backend.pollTail(id);
-    if (!this.stats || this.stats.id !== id) return;
+    if (!pane.stats || pane.stats.id !== id) return;
     if (result.outcome === "unchanged" && !pin) return;
     if (result.outcome === "changed") {
-      this.#stopFollowTail();
+      this.#stopFollowTail(pane);
       this.#setMessage(
         "File changed on disk in a way that is not an append; reopen to continue",
         true,
       );
       return;
     }
-    this.stats = normalizeStats(result.stats);
+    pane.stats = normalizeStats(result.stats);
     this.docs = this.#docsFromBackend();
-    if (result.filterTotal !== null) this.filterTotal = result.filterTotal;
+    if (result.filterTotal !== null) pane.filterTotal = result.filterTotal;
     if (wasAtLastLine) {
-      this.cursor = { line: this.stats.lines - 1, column: 0 };
+      pane.cursor = { line: pane.stats.lines - 1, column: 0 };
     }
-    this.topLine = Math.max(0, this.viewRows - this.viewportLines);
-    await this.#refresh("scroll");
+    pane.topLine = Math.max(0, pane.viewRows - pane.viewportLines);
+    await this.#refresh("scroll", pane);
+    await this.#syncOtherPanes(pane.stats, pane);
   }
 
 
@@ -1684,6 +2400,7 @@ export class EditorStore {
     this.focusMode = false;
     if (scope !== undefined) this.searchScope = scope;
     this.showPanel("search");
+    void this.refreshSearchScopes();
     return this.#enqueue(async () => {
       const selected = await this.#selectedText();
       if (selected && !selected.includes("\n")) {
@@ -1744,8 +2461,43 @@ export class EditorStore {
   }
 
   clearSearchScope(): void {
-    this.searchScope = null;
+    this.setSearchScope(null);
+  }
+
+  /** Scopes the folder search to a subfolder, or to the whole
+   * workspace with null, and searches again. */
+  setSearchScope(scope: string | null): void {
+    this.searchScope = scope;
     void this.runFolderSearch();
+  }
+
+  /** Lists the workspace subfolders for the scope selector:
+   * a bounded walk over backend listings, skipping repository
+   * internals. Runs off the operation queue; a stale walk for
+   * a previous workspace never overwrites the current one. */
+  async refreshSearchScopes(): Promise<void> {
+    const root = this.workspacePath;
+    if (!root) {
+      this.searchScopeOptions = [];
+      return;
+    }
+    const found: string[] = [];
+    const queue = [root];
+    while (queue.length > 0 && found.length < 500) {
+      const directory = queue.shift() as string;
+      const listing = await this.#backend
+        .listDirectory(directory)
+        .catch(() => null);
+      if (!listing) continue;
+      for (const entry of listing.entries) {
+        if (!entry.isDirectory || entry.name === ".git") continue;
+        found.push(entry.path);
+        queue.push(entry.path);
+      }
+    }
+    if (this.workspacePath !== root) return;
+    found.sort((a, b) => a.localeCompare(b));
+    this.searchScopeOptions = found;
   }
 
   /** Opens a search match and selects it in the editor. */
@@ -1771,34 +2523,38 @@ export class EditorStore {
   #startLspPoll(): void {
     if (this.backendKind !== "tauri" || this.#lspTimer) return;
     this.#lspTimer = setInterval(() => {
-      if (document.hidden || !this.stats?.path || this.isImage) return;
-      if (isSettingsPath(this.stats.path)) return;
-      const id = this.stats.id;
-      void (async () => {
-        try {
-          const [status, diagnostics] = await Promise.all([
-            this.#backend.lspStatus(id),
-            this.#backend.lspDiagnostics(id),
-          ]);
-          if (!this.stats || this.stats.id !== id) return;
-          this.lspStatus = status.state === "unsupported" ? null : status;
-          this.diagnostics = diagnostics.map((diagnostic) => ({
-            severity: diagnostic.severity,
-            message: diagnostic.source
-              ? `${diagnostic.message} [${diagnostic.source}]`
-              : diagnostic.message,
-            start: diagnostic.line * 100000 + diagnostic.column,
-            end: diagnostic.endLine * 100000 + diagnostic.endColumn,
-            line: diagnostic.line,
-            column: diagnostic.column,
-            endLine: diagnostic.endLine,
-            endColumn: diagnostic.endColumn,
-          }));
-        } catch {
-          /* A poll failure is not an edit failure; the next
-           * tick retries and status reports the server. */
-        }
-      })();
+      if (document.hidden) return;
+      for (const group of this.groups) {
+        const pane = group.pane;
+        if (!pane.stats?.path || pane.isImage) continue;
+        if (isSettingsPath(pane.stats.path)) continue;
+        const id = pane.stats.id;
+        void (async () => {
+          try {
+            const [status, diagnostics] = await Promise.all([
+              this.#backend.lspStatus(id),
+              this.#backend.lspDiagnostics(id),
+            ]);
+            if (!pane.stats || pane.stats.id !== id) return;
+            pane.lspStatus = status.state === "unsupported" ? null : status;
+            pane.diagnostics = diagnostics.map((diagnostic) => ({
+              severity: diagnostic.severity,
+              message: diagnostic.source
+                ? `${diagnostic.message} [${diagnostic.source}]`
+                : diagnostic.message,
+              start: diagnostic.line * 100000 + diagnostic.column,
+              end: diagnostic.endLine * 100000 + diagnostic.endColumn,
+              line: diagnostic.line,
+              column: diagnostic.column,
+              endLine: diagnostic.endLine,
+              endColumn: diagnostic.endColumn,
+            }));
+          } catch {
+            /* A poll failure is not an edit failure; the next
+             * tick retries and status reports the server. */
+          }
+        })();
+      }
     }, 900);
   }
 

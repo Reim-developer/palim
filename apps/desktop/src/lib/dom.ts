@@ -5,9 +5,11 @@
  */
 
 /* Focus helpers for the few surfaces other components must summon:
- * the editor surface and the find fields. The
- * panels stay mounted while hidden, so these elements always exist;
- * focusing is deferred a tick so a just-unhidden panel is visible. */
+ * the focused editor group's surface and its find fields. Each
+ * group renders its own surface and find bar; the focused group
+ * is marked data-group-active, and these helpers target it.
+ * Focusing is deferred a tick so a just-unhidden panel or a
+ * just-created group is in the DOM. */
 
 export const EDITOR_ID = "palim-editor";
 export const FIND_QUERY_ID = "palim-find-query";
@@ -15,36 +17,42 @@ export const FIND_REPLACEMENT_ID = "palim-find-replacement";
 export const FILTER_QUERY_ID = "palim-filter-query";
 export const SEARCH_QUERY_ID = "palim-search-query";
 
-function focusById(id: string, select: boolean): void {
+function focusElement(el: Element | null, select: boolean): void {
   window.setTimeout(() => {
-    const el = document.getElementById(id);
     if (el instanceof HTMLInputElement) {
       el.focus();
       if (select) el.select();
-    } else {
-      el?.focus();
+    } else if (el instanceof HTMLElement) {
+      el.focus();
     }
   }, 0);
 }
 
+function activeGroupElement(selector: string): Element | null {
+  return document.querySelector(
+    `[data-group-active="true"] ${selector}`,
+  );
+}
+
 export function focusEditor(): void {
-  focusById(EDITOR_ID, false);
+  focusElement(activeGroupElement(".editor"), false);
 }
 
 export function focusFindQuery(): void {
-  focusById(FIND_QUERY_ID, true);
+  focusElement(activeGroupElement(".find-query-input"), true);
 }
 
 export function focusFilterQuery(): void {
-  focusById(FILTER_QUERY_ID, true);
+  focusElement(activeGroupElement(".filter-query-input"), true);
 }
 
 export function focusSearchQuery(): void {
-  focusById(SEARCH_QUERY_ID, true);
+  const el = document.getElementById(SEARCH_QUERY_ID);
+  focusElement(el, true);
 }
 
 export function focusReplacement(): void {
-  focusById(FIND_REPLACEMENT_ID, true);
+  focusElement(activeGroupElement(".find-replacement-input"), true);
 }
 
 export function isEditableTarget(target: EventTarget | null): boolean {

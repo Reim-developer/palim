@@ -48,6 +48,15 @@ export type CommandId =
   | "hover"
   | "goToDefinition"
   | "followTail"
+  | "splitRight"
+  | "splitDown"
+  | "openToSide"
+  | "focusNextGroup"
+  | "focusPreviousGroup"
+  | "focusGroup1"
+  | "focusGroup2"
+  | "focusGroup3"
+  | "closeGroup"
   | "settings"
   | "panelFiles"
   | "panelSearch"
@@ -120,6 +129,15 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "hover",
   "goToDefinition",
   "followTail",
+  "splitRight",
+  "splitDown",
+  "openToSide",
+  "focusNextGroup",
+  "focusPreviousGroup",
+  "focusGroup1",
+  "focusGroup2",
+  "focusGroup3",
+  "closeGroup",
   "settings",
   "panelFiles",
   "panelSearch",
@@ -170,6 +188,15 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "completion", label: "Completion", keys: "ctrl+space", scope: "global" },
   { command: "hover", label: "Hover", keys: "ctrl+shift+h", scope: "global" },
   { command: "goToDefinition", label: "Go to definition", keys: "f12", scope: "global" },
+  { command: "splitRight", label: "Split editor right", keys: "ctrl+\\", scope: "global" },
+  { command: "splitDown", label: "Split editor down", keys: "ctrl+alt+\\", scope: "global" },
+  { command: "openToSide", label: "Open to side", keys: "ctrl+alt+o", scope: "global" },
+  { command: "focusNextGroup", label: "Focus next editor group", keys: "ctrl+alt+arrowright", scope: "global" },
+  { command: "focusPreviousGroup", label: "Focus previous editor group", keys: "ctrl+alt+arrowleft", scope: "global" },
+  { command: "focusGroup1", label: "Focus editor group 1", keys: "ctrl+1", scope: "global" },
+  { command: "focusGroup2", label: "Focus editor group 2", keys: "ctrl+2", scope: "global" },
+  { command: "focusGroup3", label: "Focus editor group 3", keys: "ctrl+3", scope: "global" },
+  { command: "closeGroup", label: "Close editor group", keys: "ctrl+alt+w", scope: "global" },
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
