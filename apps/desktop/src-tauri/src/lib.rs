@@ -19,9 +19,22 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
+/// A raster image opened read-only. The file is never decoded
+/// as text and never journaled; its bytes are read on demand
+/// for the viewer, so opening one costs no copy in Rust.
+struct ImageDocument {
+    path: PathBuf,
+    mime: &'static str,
+    bytes: u64,
+}
+
 /// One open document and, while it is untitled, its display name.
+/// For an image, `document` is an unused untitled placeholder and
+/// `image` carries the real identity; every text command refuses
+/// image documents through `ensure_text`.
 struct OpenDocument {
     document: Document,
+    image: Option<ImageDocument>,
     untitled_name: Option<String>,
     /// Cached line filter: query plus matching line numbers.
     /// Kept in Rust so a broad filter over millions of lines
@@ -30,8 +43,15 @@ struct OpenDocument {
 }
 
 impl OpenDocument {
+    fn path(&self) -> Option<&Path> {
+        self.image
+            .as_ref()
+            .map(|image| image.path.as_path())
+            .or_else(|| self.document.path())
+    }
+
     fn name(&self) -> String {
-        self.document.path().map_or_else(
+        self.path().map_or_else(
             || {
                 self.untitled_name
                     .clone()
@@ -64,7 +84,24 @@ impl Documents {
             id,
             OpenDocument {
                 document,
+                image: None,
                 untitled_name,
+                filter: None,
+            },
+        );
+        self.order.push(id);
+        id
+    }
+
+    fn insert_image(&mut self, image: ImageDocument) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.by_id.insert(
+            id,
+            OpenDocument {
+                document: Document::untitled(),
+                image: Some(image),
+                untitled_name: None,
                 filter: None,
             },
         );
@@ -79,7 +116,7 @@ impl Documents {
         self.order.iter().copied().find(|id| {
             self.by_id
                 .get(id)
-                .and_then(|open| open.document.path())
+                .and_then(|open| open.path())
                 .is_some_and(|open_path| same_path(open_path, path))
         })
     }
@@ -103,6 +140,8 @@ pub struct EditorState {
 #[allow(clippy::struct_excessive_bools)] // Serialized DTO, not state machine.
 pub struct Stats {
     id: u64,
+    kind: String,
+    image_mime: Option<String>,
     name: String,
     path: Option<String>,
     bytes: usize,
@@ -125,6 +164,7 @@ pub struct Stats {
 #[derive(Serialize)]
 pub struct DocumentSummary {
     id: u64,
+    kind: String,
     name: String,
     path: Option<String>,
     dirty: bool,
@@ -132,9 +172,34 @@ pub struct DocumentSummary {
 
 fn stats(id: u64, open: &mut OpenDocument) -> Stats {
     let name = open.name();
+    if let Some(image) = &open.image {
+        return Stats {
+            id,
+            kind: "image".to_owned(),
+            image_mime: Some(image.mime.to_owned()),
+            name,
+            path: Some(image.path.display().to_string()),
+            bytes: usize::try_from(image.bytes).unwrap_or(usize::MAX),
+            lines: 0,
+            dirty: false,
+            journaled: false,
+            recovered_transactions: 0,
+            torn_tail: false,
+            recovery_conflict: false,
+            exists: image.path.exists(),
+            undo_depth: 0,
+            redo_depth: 0,
+            encoding: String::new(),
+            detection: String::new(),
+            decode_errors: false,
+            line_ending: String::new(),
+        };
+    }
     let document = &mut open.document;
     Stats {
         id,
+        kind: "text".to_owned(),
+        image_mime: None,
         name,
         path: document.path().map(|path| path.display().to_string()),
         bytes: document.len(),
@@ -161,9 +226,14 @@ fn summaries(documents: &Documents) -> Vec<DocumentSummary> {
         .filter_map(|id| {
             documents.by_id.get(id).map(|open| DocumentSummary {
                 id: *id,
+                kind: if open.image.is_some() {
+                    "image".to_owned()
+                } else {
+                    "text".to_owned()
+                },
                 name: open.name(),
-                path: open.document.path().map(|path| path.display().to_string()),
-                dirty: open.document.is_dirty(),
+                path: open.path().map(|path| path.display().to_string()),
+                dirty: open.image.is_none() && open.document.is_dirty(),
             })
         })
         .collect()
@@ -189,11 +259,46 @@ fn with_document<T>(
     result
 }
 
+/// Refuses a text operation on an image document. The UI
+/// disables those commands for images; this is the backstop so
+/// no path can edit the placeholder document behind an image.
+fn ensure_text(open: &OpenDocument) -> Result<(), String> {
+    if open.image.is_some() {
+        return Err(format!("{} is an image and cannot be edited", open.name()));
+    }
+    Ok(())
+}
+
+/// MIME type for a raster image path the webview can decode,
+/// or `None` for a text document. Mirrors the frontend list in
+/// `packages/editor-core/src/image.ts`; SVG stays text because
+/// it is editable XML, and TIFF/HEIC stay text because the
+/// webview cannot decode them.
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" | "apng" => Some("image/png"),
+        "jpg" | "jpeg" | "jfif" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+/// Largest image handed to the webview as a data URL.
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Snapshot of a document for the language server, or `None`
 /// while it is untitled (no path, no language).
 fn lsp_snapshot(state: &State<'_, EditorState>, id: u64) -> Option<lsp::Snapshot> {
     let mut documents = lock(state).ok()?;
     let snapshot = documents.by_id.get_mut(&id).and_then(|open| {
+        if open.image.is_some() {
+            return None;
+        }
         let path = open.document.path()?.to_path_buf();
         let text = open.document.table().text().ok()?;
         Some(lsp::Snapshot { path, text })
@@ -244,6 +349,19 @@ fn open_document(state: State<'_, EditorState>, path: &str) -> Result<Stats, Str
         lsp_sync_async(&state, id);
         return Ok(result);
     }
+    if let Some(mime) = image_mime_for_path(path) {
+        let metadata =
+            std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a file", path.display()));
+        }
+        let id = documents.insert_image(ImageDocument {
+            path: path.to_path_buf(),
+            mime,
+            bytes: metadata.len(),
+        });
+        return Ok(stats(id, documents.get_mut(id)?));
+    }
     let document = Document::open(path).map_err(|error| error.to_string())?;
     let id = documents.insert(document, None);
     let result = stats(id, documents.get_mut(id)?);
@@ -290,7 +408,7 @@ fn close_document(
     discard: bool,
 ) -> Result<Vec<DocumentSummary>, String> {
     let mut documents = lock(&state)?;
-    if discard {
+    if discard && documents.get_mut(id)?.image.is_none() {
         documents
             .get_mut(id)?
             .document
@@ -300,7 +418,7 @@ fn close_document(
     let closed_path = documents
         .by_id
         .get(&id)
-        .and_then(|open| open.document.path().map(Path::to_path_buf));
+        .and_then(|open| open.path().map(Path::to_path_buf));
     documents.by_id.remove(&id);
     documents.order.retain(|open_id| *open_id != id);
     let result = summaries(&documents);
@@ -320,11 +438,89 @@ fn get_lines(
     count: usize,
 ) -> Result<Vec<String>, String> {
     with_document(&state, id, |open| {
+        if open.image.is_some() {
+            return Ok(Vec::new());
+        }
         open.document
             .table()
             .lines_text(start, count)
             .map_err(|error| error.to_string())
     })
+}
+
+/// Image bytes for the viewer, as a data URL.
+#[derive(Serialize)]
+pub struct ImageDataDto {
+    mime: String,
+    data_url: String,
+    bytes: usize,
+}
+
+/// Reads an image document's bytes and returns them as a data
+/// URL the webview renders without network or filesystem
+/// access. Refused past the size cap: the viewer reports the
+/// size instead of holding the file plus its base64 form.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn get_image_data(state: State<'_, EditorState>, id: u64) -> Result<ImageDataDto, String> {
+    let (path, mime) = {
+        let documents = lock(&state)?;
+        let open = documents
+            .by_id
+            .get(&id)
+            .ok_or_else(|| format!("document {id} is not open"))?;
+        let image = open
+            .image
+            .as_ref()
+            .ok_or_else(|| format!("{} is not an image document", open.name()))?;
+        let found = (image.path.clone(), image.mime);
+        drop(documents);
+        found
+    };
+    let metadata =
+        std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if metadata.len() > MAX_IMAGE_BYTES {
+        let tenths = metadata.len() * 10 / 1024 / 1024;
+        return Err(format!(
+            "{} is {}.{} MiB; images over {} MiB are not previewed",
+            path.display(),
+            tenths / 10,
+            tenths % 10,
+            MAX_IMAGE_BYTES / 1024 / 1024
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(ImageDataDto {
+        mime: mime.to_owned(),
+        data_url: format!("data:{mime};base64,{}", base64_encode(&bytes)),
+        bytes: bytes.len(),
+    })
+}
+
+/// Standard base64 with padding, for image data URLs. Written
+/// here rather than pulled in as a dependency for one caller.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = u32::from(*chunk.get(1).unwrap_or(&0));
+        let third = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[tauri::command]
@@ -337,6 +533,7 @@ fn insert_text(
     text: &str,
 ) -> Result<Stats, String> {
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         let offset = offset_of(&mut open.document, line, column)?;
         open.filter = None;
         open.document
@@ -361,6 +558,7 @@ fn delete_range(
     end_column: usize,
 ) -> Result<Stats, String> {
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         let start = offset_of(&mut open.document, start_line, start_column)?;
         let end = offset_of(&mut open.document, end_line, end_column)?;
         open.filter = None;
@@ -379,6 +577,7 @@ fn delete_range(
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn undo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         open.filter = None;
         open.document.undo().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
@@ -393,6 +592,7 @@ fn undo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn redo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         open.filter = None;
         open.document.redo().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
@@ -407,6 +607,7 @@ fn redo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn save(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         open.document.save().map_err(|error| error.to_string())?;
         Ok(stats(id, open))
     });
@@ -432,6 +633,7 @@ fn save_as(state: State<'_, EditorState>, id: u64, path: &str) -> Result<Stats, 
         }
     }
     let open = documents.get_mut(id)?;
+    ensure_text(open)?;
     open.document
         .save_as(path)
         .map_err(|error| error.to_string())?;
@@ -464,6 +666,7 @@ pub struct FindResult {
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<FindResult, String> {
     with_document(&state, id, |open| {
+        ensure_text(open)?;
         let document = &mut open.document;
         let offsets = document.table().find_all(query);
         let total = offsets.len();
@@ -499,6 +702,7 @@ fn set_encoding(
     let encoding =
         TextEncoding::from_label(encoding).ok_or_else(|| format!("unknown encoding {encoding}"))?;
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         match mode {
             "convert" => open.document.set_encoding(encoding),
             "reopen" => open
@@ -526,6 +730,7 @@ fn set_line_ending(
     let line_ending = LineEnding::from_label(line_ending)
         .ok_or_else(|| format!("unknown line ending {line_ending}"))?;
     with_document(&state, id, |open| {
+        ensure_text(open)?;
         open.document.set_line_ending(line_ending);
         Ok(stats(id, open))
     })
@@ -548,6 +753,7 @@ fn replace_all(
     replacement: &str,
 ) -> Result<ReplaceResult, String> {
     let result = with_document(&state, id, |open| {
+        ensure_text(open)?;
         open.filter = None;
         let replaced = open
             .document
@@ -591,10 +797,15 @@ fn set_filter(
             None => {
                 open.filter = None;
                 Ok(FilterResult {
-                    total: open.document.table().line_count(),
+                    total: if open.image.is_some() {
+                        0
+                    } else {
+                        open.document.table().line_count()
+                    },
                 })
             }
             Some(query) => {
+                ensure_text(open)?;
                 let lines = open.document.table().matching_lines(&query);
                 let total = lines.len();
                 open.filter = Some((query, lines));
@@ -615,6 +826,7 @@ fn get_filtered_lines(
     count: usize,
 ) -> Result<Vec<FilteredLine>, String> {
     with_document(&state, id, |open| {
+        ensure_text(open)?;
         let Some((_, lines)) = &open.filter else {
             return Ok(Vec::new());
         };
@@ -649,9 +861,12 @@ fn row_of_line(
     line: usize,
 ) -> Result<Option<usize>, String> {
     with_document(&state, id, |open| {
+        ensure_text(open)?;
         Ok(match &open.filter {
             None => Some(line),
-            Some((_, lines)) => u32::try_from(line).ok().and_then(|line| lines.binary_search(&line).ok()),
+            Some((_, lines)) => u32::try_from(line)
+                .ok()
+                .and_then(|line| lines.binary_search(&line).ok()),
         })
     })
 }
@@ -671,6 +886,7 @@ pub struct TailPollDto {
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn poll_tail(state: State<'_, EditorState>, id: u64) -> Result<TailPollDto, String> {
     with_document(&state, id, |open| {
+        ensure_text(open)?;
         let old_lines = open.document.table().line_count();
         let poll = open
             .document
@@ -793,9 +1009,7 @@ fn list_directory_at(path: &Path, limit: usize) -> Result<DirectoryListingDto, S
             skipped = true;
             continue;
         };
-        let is_symlink = entry
-            .file_type()
-            .is_ok_and(|kind| kind.is_symlink());
+        let is_symlink = entry.file_type().is_ok_and(|kind| kind.is_symlink());
         entries.push(DirectoryEntryDto {
             name,
             is_directory: entry_path.is_dir(),
@@ -968,17 +1182,19 @@ fn ensure_settings(
         .map_err(|error| error.to_string())
 }
 
-
 /// Language-server state for a document (status bar).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn lsp_status(state: State<'_, EditorState>, id: u64) -> Result<lsp::LspStatus, String> {
     let path = {
         let documents = lock(&state)?;
-        documents
-            .by_id
-            .get(&id)
-            .and_then(|open| open.document.path().map(Path::to_path_buf))
+        documents.by_id.get(&id).and_then(|open| {
+            if open.image.is_some() {
+                None
+            } else {
+                open.document.path().map(Path::to_path_buf)
+            }
+        })
     };
     Ok(state.lsp.status(path.as_deref()))
 }
@@ -1261,6 +1477,7 @@ pub fn run() {
             list_documents,
             close_document,
             get_lines,
+            get_image_data,
             insert_text,
             delete_range,
             undo,
@@ -1361,6 +1578,44 @@ mod tests {
         assert!(capped.truncated);
         assert!(list_directory_at(&root.join("README.md"), 2000).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_documents_are_read_only_views() {
+        assert_eq!(
+            image_mime_for_path(Path::new("photo.WEBP")),
+            Some("image/webp")
+        );
+        assert_eq!(
+            image_mime_for_path(Path::new("photo.avif")),
+            Some("image/avif")
+        );
+        assert_eq!(image_mime_for_path(Path::new("logo.svg")), None);
+        assert_eq!(image_mime_for_path(Path::new("notes.md")), None);
+        assert_eq!(base64_encode(&[0x89, 0x50, 0x4e, 0x47]), "iVBORw==");
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+
+        let mut documents = Documents::default();
+        let id = documents.insert_image(ImageDocument {
+            path: PathBuf::from("/tmp/photo.png"),
+            mime: "image/png",
+            bytes: 1234,
+        });
+        assert_eq!(documents.id_for_path(Path::new("/tmp/photo.png")), Some(id));
+        let open = documents.get_mut(id).unwrap();
+        assert!(ensure_text(open).is_err());
+        let summary = &summaries(&documents)[0];
+        assert_eq!(summary.kind, "image");
+        assert_eq!(summary.name, "photo.png");
+        assert!(!summary.dirty);
+        let stats = stats(id, documents.get_mut(id).unwrap());
+        assert_eq!(stats.kind, "image");
+        assert_eq!(stats.image_mime.as_deref(), Some("image/png"));
+        assert_eq!(stats.bytes, 1234);
+        assert_eq!(stats.lines, 0);
     }
 
     #[test]

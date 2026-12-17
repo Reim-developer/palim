@@ -16,12 +16,14 @@ export type {
   Backend,
   DirectoryEntry,
   DirectoryListing,
+  DocumentKind,
   DocumentSummary,
   Encoding,
   EncodingMode,
   FindMatch,
   FilteredLine,
   FindResult,
+  ImageData,
   LineEnding,
   LspCompletion,
   LspDiagnostic,
@@ -51,6 +53,7 @@ export {
   encodeText,
 } from "./encoding";
 export { KEYWORDS, tokenize } from "./tokenize";
+export { MAX_IMAGE_BYTES, imageDataUrl, imageMimeForName } from "./image";
 export type { Token, TokenClass, TokenizeLanguage } from "./tokenize";
 
 /** The real core under Tauri, the in-memory preview anywhere else. */

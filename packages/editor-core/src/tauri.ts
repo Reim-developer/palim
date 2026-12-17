@@ -18,6 +18,7 @@ import type {
   EncodingMode,
   FilteredLine,
   FindResult,
+  ImageData,
   LspCompletion,
   LspDiagnostic,
   LspHover,
@@ -97,6 +98,7 @@ export function createTauriBackend(): TauriBackend {
   const upsert = (stats: Stats): Stats => {
     const summary: DocumentSummary = {
       id: stats.id,
+      kind: stats.kind,
       name: stats.name,
       path: stats.path,
       dirty: stats.dirty,
@@ -131,6 +133,13 @@ export function createTauriBackend(): TauriBackend {
     },
     getLines: (id: number, start: number, count: number) =>
       invoke<string[]>("get_lines", { id, start, count }),
+    async imageData(id: number): Promise<ImageData> {
+      const raw = await invoke<{ mime: string; data_url: string; bytes: number }>(
+        "get_image_data",
+        { id },
+      );
+      return { mime: raw.mime, dataUrl: raw.data_url, bytes: raw.bytes };
+    },
     insert: (id: number, line: number, column: number, text: string) =>
       tracked(invoke<Stats>("insert_text", { id, line, column, text })),
     deleteRange: (

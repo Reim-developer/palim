@@ -304,3 +304,28 @@ describe("tokenize", () => {
     );
   });
 });
+
+describe("memory backend images", () => {
+  it("opens raster bytes as a read-only image document", async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const backend = createMemoryBackend([
+      { name: "photo.webp", path: "palim/photo.webp", text: "", bytes: png },
+    ]);
+    const stats = await backend.open("palim/photo.webp");
+    expect(stats.kind).toBe("image");
+    expect(stats.image_mime).toBe("image/webp");
+    expect(stats.lines).toBe(0);
+    expect(stats.bytes).toBe(png.length);
+    expect(stats.dirty).toBe(false);
+    expect(await backend.getLines(stats.id, 0, 10)).toEqual([]);
+    const data = await backend.imageData(stats.id);
+    expect(data.mime).toBe("image/webp");
+    expect(data.dataUrl).toBe("data:image/webp;base64,iVBORw0K");
+    await expect(backend.insert(stats.id, 0, 0, "x")).rejects.toThrow(
+      "cannot be edited",
+    );
+    await expect(backend.save(stats.id)).rejects.toThrow("cannot be edited");
+    const listed = await backend.listDocuments();
+    expect(listed[0]?.kind).toBe("image");
+  });
+});

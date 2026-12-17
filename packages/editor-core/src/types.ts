@@ -15,16 +15,25 @@
  * never hidden: journaled, exists, and recovery fields say what
  * each backend can actually promise. */
 
+/** Text documents are editable; image documents are read-only
+ * views of a raster file and carry no lines, encoding, or undo. */
+export type DocumentKind = "text" | "image";
+
 export interface Stats {
   id: number;
+  kind: DocumentKind;
+  /** MIME type for image documents, null for text. */
+  image_mime: string | null;
   name: string;
   /** Null while the document is untitled. */
   path: string | null;
-  /** UTF-8 bytes of the decoded text, not the file size. */
+  /** UTF-8 bytes of the decoded text; for an image, the file
+   * size in bytes. */
   bytes: number;
-  /** At least 1: an empty document is one empty line, and a
-   * trailing newline adds a final empty line. Both backends
-   * report the same count for the same text. */
+  /** At least 1 for text: an empty document is one empty line,
+   * and a trailing newline adds a final empty line. Both
+   * backends report the same count for the same text. Zero
+   * for an image document. */
   lines: number;
   dirty: boolean;
   /** Unsaved edits are in the journal (desktop only). */
@@ -89,17 +98,29 @@ export interface SeedDoc {
   name: string;
   path: string;
   text: string;
+  /** Raw file bytes; when present they are opened as a picked
+   * file would be, so an image seed stays an image. */
+  bytes?: Uint8Array;
 }
 
 /** What the tab strip and file panel need to know about a document. */
 export interface DocumentSummary {
   id: number;
+  kind: DocumentKind;
   name: string;
   path: string | null;
   dirty: boolean;
 }
 
 export type EncodingMode = "reopen" | "convert";
+
+/** Image bytes for the viewer, as a data URL the webview can
+ * render without network or filesystem access. */
+export interface ImageData {
+  mime: string;
+  dataUrl: string;
+  bytes: number;
+}
 
 /** Settings scope: user (~/.palim) or workspace (<root>/.palim). */
 export type SettingsScope = "user" | "workspace";
@@ -219,6 +240,9 @@ export interface Backend {
    * document's journal stays and reopening recovers the edits. */
   close(id: number, discard: boolean): Promise<DocumentSummary[]>;
   getLines(id: number, start: number, count: number): Promise<string[]>;
+  /** Image data for an image document. Throws for text
+   * documents and for images past the size cap. */
+  imageData(id: number): Promise<ImageData>;
   insert(id: number, line: number, column: number, text: string): Promise<Stats>;
   deleteRange(
     id: number,

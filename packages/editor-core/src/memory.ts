@@ -23,6 +23,7 @@ import {
   detectLineEnding,
   encodeText,
 } from "./encoding";
+import { MAX_IMAGE_BYTES, imageDataUrl, imageMimeForName } from "./image";
 import { ENCODINGS, FIND_LIMIT } from "./types";
 import type { Detection } from "./encoding";
 import type {
@@ -35,6 +36,7 @@ import type {
   LineEnding,
   FilteredLine,
   FindResult,
+  ImageData,
   Match,
   ReplaceResult,
   SeedDoc,
@@ -98,6 +100,8 @@ export interface UndoEntry {
 }
 
 export interface MemoryDocument extends DocumentSummary {
+  /** MIME type for image documents, null for text. */
+  imageMime: string | null;
   lines: string[];
   /** UTF-8 byte length of the LF-joined text, maintained
    * incrementally so stats never re-encodes the document. */
@@ -120,6 +124,7 @@ export interface MemoryBackend extends Backend {
 }
 
 interface DocumentInit {
+  imageMime?: string;
   encoding?: Encoding;
   detection?: Detection;
   decodeErrors?: boolean;
@@ -215,6 +220,12 @@ export function createMemoryBackend(
     return doc;
   };
 
+  const assertText = (doc: MemoryDocument): void => {
+    if (doc.kind === "image") {
+      throw new Error(`${doc.name} is an image and cannot be edited`);
+    }
+  };
+
   /* Unsaved settings edits persist like a journal: reloading
    * the preview reapplies them, as journal recovery does on the
    * desktop. Persisting happens on edit, not on stats reads. */
@@ -229,10 +240,12 @@ export function createMemoryBackend(
   const stats = (doc: MemoryDocument): Stats => {
     return {
       id: doc.id,
+      kind: doc.kind,
+      image_mime: doc.imageMime,
       name: doc.name,
       path: doc.path,
-      bytes: doc.bytes,
-      lines: doc.lines.length,
+      bytes: doc.kind === "image" ? doc.savedBytes.length : doc.bytes,
+      lines: doc.kind === "image" ? 0 : doc.lines.length,
       dirty: doc.dirty,
       journaled: false,
       recovered_transactions: 0,
@@ -241,10 +254,10 @@ export function createMemoryBackend(
       exists: doc.path !== null,
       undo_depth: doc.undoStack.length,
       redo_depth: doc.redoStack.length,
-      encoding: doc.encoding,
-      detection: doc.detection,
+      encoding: doc.kind === "image" ? "" : doc.encoding,
+      detection: doc.kind === "image" ? "" : doc.detection,
       decode_errors: doc.decodeErrors,
-      line_ending: doc.lineEnding,
+      line_ending: doc.kind === "image" ? "" : doc.lineEnding,
     };
   };
   const record = (doc: MemoryDocument, entry: UndoEntry): void => {
@@ -323,12 +336,15 @@ export function createMemoryBackend(
   ): MemoryDocument => {
     const lineEnding = init.lineEnding ?? detectLineEnding(text);
     const normalized = applyLineEnding(text, "LF");
+    const imageMime = init.imageMime ?? null;
     const doc: MemoryDocument = {
       id: ++nextId,
+      kind: imageMime === null ? "text" : "image",
+      imageMime,
       name,
       path,
-      lines: normalized.split("\n"),
-      bytes: utf8Length(normalized),
+      lines: imageMime === null ? normalized.split("\n") : [],
+      bytes: imageMime === null ? utf8Length(normalized) : 0,
       undoStack: [],
       redoStack: [],
       dirty: false,
@@ -353,6 +369,11 @@ export function createMemoryBackend(
     path: string,
     bytes: Uint8Array,
   ): MemoryDocument => {
+    const imageMime = imageMimeForName(name);
+    if (imageMime !== null) {
+      /* Raster bytes are never decoded as text. */
+      return addDocument(name, path, "", { imageMime, savedBytes: bytes });
+    }
     const { encoding, detection } = detectEncodingInfo(bytes);
     const { text, decodeErrors } = decodeBytes(bytes, encoding);
     return addDocument(name, path, text, {
@@ -364,7 +385,8 @@ export function createMemoryBackend(
   };
 
   for (const seed of seedDocs) {
-    addDocument(seed.name, seed.path, seed.text);
+    if (seed.bytes) addBytesDocument(seed.name, seed.path, seed.bytes);
+    else addDocument(seed.name, seed.path, seed.text);
   }
 
   /* Encodes the document as it would be written; throws on
@@ -433,6 +455,7 @@ export function createMemoryBackend(
     async listDocuments(): Promise<DocumentSummary[]> {
       return docs.map((doc) => ({
         id: doc.id,
+        kind: doc.kind,
         name: doc.name,
         path: doc.path,
         dirty: doc.dirty,
@@ -446,6 +469,22 @@ export function createMemoryBackend(
     async getLines(id: number, start: number, count: number): Promise<string[]> {
       return byId(id).lines.slice(start, start + count);
     },
+    async imageData(id: number): Promise<ImageData> {
+      const doc = byId(id);
+      if (doc.kind !== "image" || doc.imageMime === null) {
+        throw new Error(`${doc.name} is not an image document`);
+      }
+      if (doc.savedBytes.length > MAX_IMAGE_BYTES) {
+        throw new Error(
+          `${doc.name} is ${(doc.savedBytes.length / 1024 / 1024).toFixed(1)} MiB; images over ${MAX_IMAGE_BYTES / 1024 / 1024} MiB are not previewed`,
+        );
+      }
+      return {
+        mime: doc.imageMime,
+        dataUrl: imageDataUrl(doc.imageMime, doc.savedBytes),
+        bytes: doc.savedBytes.length,
+      };
+    },
     async insert(
       id: number,
       line: number,
@@ -453,6 +492,7 @@ export function createMemoryBackend(
       text: string,
     ): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       if (!text) return stats(doc);
       const end = insertEnd(line, column, text);
       record(doc, {
@@ -472,6 +512,7 @@ export function createMemoryBackend(
       endColumn: number,
     ): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       if (startLine === endLine && startColumn === endColumn) {
         return stats(doc);
       }
@@ -492,6 +533,7 @@ export function createMemoryBackend(
     },
     async undo(id: number): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       const entry = doc.undoStack.pop();
       if (entry) {
         entry.undo(doc);
@@ -504,6 +546,7 @@ export function createMemoryBackend(
     },
     async redo(id: number): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       const entry = doc.redoStack.pop();
       if (entry) {
         entry.redo(doc);
@@ -516,6 +559,7 @@ export function createMemoryBackend(
     },
     async save(id: number): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       if (doc.path === null) {
         throw new Error("document is untitled; save it under a path first");
       }
@@ -524,6 +568,7 @@ export function createMemoryBackend(
     },
     async saveAs(id: number, rawPath: string): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       /* A bare name saved while a directory is open belongs to
        * that workspace, so the new file appears in its tree
        * instead of vanishing from Files. */
@@ -561,6 +606,7 @@ export function createMemoryBackend(
       mode: EncodingMode,
     ): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       if (!(ENCODINGS as readonly string[]).includes(encoding)) {
         throw new Error(`unsupported encoding ${encoding}`);
       }
@@ -589,6 +635,7 @@ export function createMemoryBackend(
     },
     async setLineEnding(id: number, lineEnding: string): Promise<Stats> {
       const doc = byId(id);
+      assertText(doc);
       if (lineEnding !== "LF" && lineEnding !== "CRLF") {
         throw new Error(`unsupported line ending ${lineEnding}`);
       }
@@ -604,6 +651,7 @@ export function createMemoryBackend(
       replacement: string,
     ): Promise<ReplaceResult> {
       const doc = byId(id);
+      assertText(doc);
       if (!query || query === replacement) {
         return { stats: stats(doc), replaced: 0 };
       }
@@ -640,6 +688,7 @@ export function createMemoryBackend(
     },
     async find(id: number, query: string): Promise<FindResult> {
       const doc = byId(id);
+      assertText(doc);
       const matches: Match[] = [];
       let total = 0;
       if (!query) return { matches, total };
@@ -671,6 +720,7 @@ export function createMemoryBackend(
       query: string | null,
     ): Promise<{ total: number }> {
       const doc = byId(id);
+      assertText(doc);
       if (query === null || query === "") {
         doc.filter = null;
         return { total: doc.lines.length };
@@ -711,6 +761,7 @@ export function createMemoryBackend(
       return null;
     },
     async pollTail(id: number): Promise<TailPollResult> {
+      assertText(byId(id));
       /* No file exists behind a preview document; following is
        * honestly unavailable, never simulated. */
       const doc = byId(id);
