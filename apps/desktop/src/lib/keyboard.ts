@@ -120,6 +120,15 @@ function dispatch(command: CommandId): void {
     case "followTail":
       editor.toggleFollowTail();
       break;
+    case "completion":
+      void editor.triggerCompletion();
+      break;
+    case "hover":
+      void editor.showHover();
+      break;
+    case "goToDefinition":
+      void editor.goToDefinition();
+      break;
     case "focusMode":
       editor.toggleFocusMode();
       focusEditor();
@@ -289,6 +298,35 @@ export function attachKeyboard(): () => void {
     ) {
       event.preventDefault();
       setPending(chord);
+      return;
+    }
+
+    /* The completion popup owns navigation keys while open. */
+    if (editor.completion) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        editor.moveCompletion(1);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        editor.moveCompletion(-1);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        void editor.acceptCompletion().then(focusEditor);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        editor.closeCompletion();
+        return;
+      }
+    }
+    if (editor.hover && event.key === "Escape") {
+      event.preventDefault();
+      editor.closeHover();
       return;
     }
 

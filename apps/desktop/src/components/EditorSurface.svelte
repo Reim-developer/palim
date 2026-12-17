@@ -123,15 +123,43 @@
     if (event.button !== 0) return;
     const pos = positionFromEvent(event);
     if (!pos) return;
+    if (event.ctrlKey || event.metaKey) {
+      void editor.goToDefinition(pos).then(focusEditor);
+      return;
+    }
     dragging = true;
     void editor.mouseDown(pos, event.shiftKey);
     focusEditor();
   }
 
+  /* Hover dwell: resting the mouse on a word asks the language
+   * server; moving or dragging dismisses it. */
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverPos: Pos | null = null;
+
   function onMouseMove(event: MouseEvent): void {
-    if (!dragging) return;
+    if (dragging) {
+      const pos = positionFromEvent(event);
+      if (pos) void editor.mouseDrag(pos);
+      return;
+    }
+    if (editor.completion) return;
     const pos = positionFromEvent(event);
-    if (pos) void editor.mouseDrag(pos);
+    if (!pos) return;
+    if (
+      hoverPos &&
+      hoverPos.line === pos.line &&
+      hoverPos.column === pos.column
+    ) {
+      return;
+    }
+    hoverPos = pos;
+    editor.closeHover();
+    if (hoverTimer) clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      void editor.showHover(pos);
+    }, 550);
   }
 
   /* Right-click menu in the text: clipboard, select all, and
@@ -170,6 +198,24 @@
   function searchSelection(): void {
     contextMenu = null;
     void editor.openFind().then(focusFindQuery);
+  }
+
+  /* Popup anchor for a document position, in editor-card
+   * coordinates: below the line, at its column. */
+  function popupAnchor(pos: Pos): { top: number; left: number } {
+    const row = editor.rowLines.indexOf(pos.line);
+    const gutter = Math.max(
+      58,
+      String(editor.stats?.lines ?? 1).length * 8 + 22,
+    );
+    return {
+      top: 74 + (row === -1 ? 0 : (row + 1) * LINE_HEIGHT),
+      left: clamp(
+        gutter + pos.column * measureCharWidth() - scrollX,
+        8,
+        Math.max(8, editorWidth - 340),
+      ),
+    };
   }
 
   function onFindInput(): void {
@@ -407,6 +453,7 @@
             type="button"
             class="diagnostic-row"
             class:warning={diagnostic.severity === "warning"}
+            class:info={diagnostic.severity === "info"}
             onclick={() =>
               void editor
                 .goTo(diagnostic.line, diagnostic.column)
@@ -657,6 +704,55 @@
       </div>
     {/if}
 
+    {#if editor.completion && editor.stats}
+      {@const anchor = popupAnchor(editor.completion)}
+      <div
+        class="completion-popup"
+        role="listbox"
+        aria-label="Completions"
+        style:top="{anchor.top}px"
+        style:left="{anchor.left}px"
+      >
+        {#each editor.completion.items.slice(0, 12) as item, index}
+          <button
+            type="button"
+            class="completion-row"
+            class:selected={index === editor.completion.index}
+            role="option"
+            aria-selected={index === editor.completion.index}
+            onmousedown={(event) => {
+              event.preventDefault();
+              if (editor.completion) editor.completion.index = index;
+              void editor.acceptCompletion().then(focusEditor);
+            }}
+          >
+            <span class="completion-label">{item.label}</span>
+            {#if item.kind}<span class="completion-kind">{item.kind}</span>{/if}
+            {#if item.detail}
+              <span class="completion-detail" title={item.detail}>{item.detail}</span>
+            {/if}
+          </button>
+        {/each}
+        {#if editor.completion.items.length > 12}
+          <span class="completion-more">
+            +{editor.completion.items.length - 12} more, keep typing to narrow
+          </span>
+        {/if}
+      </div>
+    {/if}
+
+    {#if editor.hover && editor.stats && !editor.completion}
+      {@const anchor = popupAnchor(editor.hover)}
+      <div
+        class="hover-popup"
+        role="tooltip"
+        style:top="{anchor.top}px"
+        style:left="{anchor.left}px"
+      >
+        <pre>{editor.hover.text}</pre>
+      </div>
+    {/if}
+
     {#if contextMenu && editor.stats}
       <div
         class="context-menu"
@@ -677,6 +773,15 @@
           <span class="menu-label">Select All</span><span class="menu-hint">{keyBindings.hintFor("selectAll")}</span>
         </button>
         <div class="menu-separator"></div>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.goToDefinition())}>
+          <span class="menu-label">Go to definition</span><span class="menu-hint">{keyBindings.hintFor("goToDefinition")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.showHover())}>
+          <span class="menu-label">Hover</span><span class="menu-hint">{keyBindings.hintFor("hover")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.triggerCompletion())}>
+          <span class="menu-label">Completion</span><span class="menu-hint">{keyBindings.hintFor("completion")}</span>
+        </button>
         {#if editor.selection}
           <button class="menu-item" role="menuitem" onclick={searchSelection}>
             <span class="menu-label">Search selection</span><span class="menu-hint">{keyBindings.hintFor("find")}</span>

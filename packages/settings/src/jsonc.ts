@@ -14,7 +14,7 @@
  * the file or dropping the user's comments.
  */
 
-export type DiagnosticSeverity = "error" | "warning";
+export type DiagnosticSeverity = "error" | "warning" | "info";
 
 export interface Diagnostic {
   severity: DiagnosticSeverity;

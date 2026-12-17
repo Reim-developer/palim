@@ -160,6 +160,48 @@ export type Encoding = (typeof ENCODINGS)[number];
 /** Find results are capped here; the UI reports truncation. */
 export const FIND_LIMIT = 1000;
 
+/** Language-server state for one document. `unsupported` means
+ * no server owns this file type; `unavailable` carries the
+ * install hint in `message`. */
+export interface LspStatus {
+  state: "ready" | "starting" | "unavailable" | "unsupported";
+  server: string | null;
+  language: string | null;
+  message: string;
+}
+
+/** One published diagnostic, in editor columns. */
+export interface LspDiagnostic {
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  severity: "error" | "warning" | "info";
+  message: string;
+  source: string | null;
+}
+
+/** One completion candidate. `range` is the span the insert
+ * text replaces when the server gave a text edit. */
+export interface LspCompletion {
+  label: string;
+  detail: string | null;
+  kind: string | null;
+  insertText: string;
+  range: { line: number; startColumn: number; endColumn: number } | null;
+}
+
+export interface LspHover {
+  /** Markdown as the server sent it. */
+  text: string;
+}
+
+export interface LspLocation {
+  path: string;
+  line: number;
+  column: number;
+}
+
 export interface Backend {
   kind: "tauri" | "memory";
   /** Open documents in tab order, kept current by every call. */
@@ -242,4 +284,19 @@ export interface Backend {
     scope: SettingsScope,
     workspaceHint?: string,
   ): Promise<SettingsFile>;
+  /** Language-server state for a document. The preview has no
+   * subprocesses and reports `unsupported` honestly. */
+  lspStatus(id: number): Promise<LspStatus>;
+  lspDiagnostics(id: number): Promise<LspDiagnostic[]>;
+  lspCompletion(
+    id: number,
+    line: number,
+    column: number,
+  ): Promise<LspCompletion[]>;
+  lspHover(id: number, line: number, column: number): Promise<LspHover | null>;
+  lspDefinition(
+    id: number,
+    line: number,
+    column: number,
+  ): Promise<LspLocation[]>;
 }

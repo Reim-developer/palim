@@ -181,6 +181,27 @@
       },
       {
         kind: "command",
+        label: "Go to definition",
+        hint: hint("goToDefinition"),
+        refocusEditor: true,
+        run: () => editor.goToDefinition(),
+      },
+      {
+        kind: "command",
+        label: "Hover",
+        hint: hint("hover"),
+        refocusEditor: true,
+        run: () => editor.showHover(),
+      },
+      {
+        kind: "command",
+        label: "Completion",
+        hint: hint("completion"),
+        refocusEditor: true,
+        run: () => editor.triggerCompletion(),
+      },
+      {
+        kind: "command",
         label: "Follow tail",
         hint: hint("followTail"),
         refocusEditor: true,
@@ -238,12 +259,20 @@
         "Go to bottom",
         "Filter lines",
         "Follow tail",
+        "Go to definition",
+        "Hover",
+        "Completion",
         "Enter Normal mode",
         "Enter Insert mode",
       ]) {
         unavailable.add(label);
       }
     } else {
+      if (!editor.lspStatus) {
+        unavailable.add("Go to definition");
+        unavailable.add("Hover");
+        unavailable.add("Completion");
+      }
       if (stats.undoDepth === 0) unavailable.add("Undo");
       if (stats.redoDepth === 0) unavailable.add("Redo");
     }

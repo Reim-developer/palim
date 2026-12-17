@@ -12,6 +12,8 @@ import type {
   Backend,
   DirectoryEntry,
   DirectoryListing,
+  LspCompletion,
+  LspStatus,
   Match,
   Stats,
 } from "@palim/editor-core";
@@ -26,6 +28,7 @@ import {
   selectionRange,
   windowLines,
 } from "@/lib/format";
+import { hoverPlainText, stripSnippet, wordRangeAt } from "@/lib/lsp";
 import { extractOutline } from "@/lib/outline";
 import { treeSitterLanguage } from "@/lib/treesitter";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
@@ -95,8 +98,22 @@ export class EditorStore {
   encodingMenu = $state<EncodingMenuFocus | null>(null);
   message = $state("");
   outline = $state<OutlineEntry[]>([]);
-  /** Schema/syntax diagnostics for the active settings document. */
+  /** Diagnostics for the active document: settings schema
+   * problems, or language-server diagnostics. One list, one
+   * rendering path. */
   diagnostics = $state<Diagnostic[]>([]);
+  /** Language-server state for the active document. */
+  lspStatus = $state<LspStatus | null>(null);
+  /** Open completion popup, anchored at the cursor it was
+   * requested for. */
+  completion = $state<{
+    items: LspCompletion[];
+    index: number;
+    line: number;
+    column: number;
+  } | null>(null);
+  /** Open hover tooltip. */
+  hover = $state<{ text: string; line: number; column: number } | null>(null);
   mode = $state<Mode>("insert");
   /** Dirty document awaiting a Save / Don't Save / Cancel choice. */
   pendingClose = $state<{ id: number; name: string } | null>(null);
@@ -292,6 +309,9 @@ export class EditorStore {
     this.matchQuery = "";
     this.currentMatch = -1;
     this.diagnostics = [];
+    this.lspStatus = null;
+    this.completion = null;
+    this.hover = null;
     this.filterOpen = false;
     this.filterQuery = "";
     this.filterTotal = null;
@@ -322,6 +342,7 @@ export class EditorStore {
   boot(): Promise<void> {
     if (this.#booted) return Promise.resolve();
     this.#booted = true;
+    this.#startLspPoll();
     return this.#enqueue(async () => {
       const workspace = await this.#backend.workspace();
       if (workspace) this.#adoptWorkspace(workspace);
@@ -813,6 +834,8 @@ export class EditorStore {
   }
 
   insertText(text: string): Promise<void> {
+    this.completion = null;
+    this.hover = null;
     return this.#enqueue(async () => {
       if (!this.stats || this.#blockedByFilter()) return;
       this.#stopFollowTail();
@@ -838,6 +861,7 @@ export class EditorStore {
           ? { line: line + parts.length - 1, column: charLength(last) }
           : { line, column: column + charLength(text) };
       await this.#applyStats(stats);
+      if (text === ".") void this.triggerCompletion();
     });
   }
 
@@ -1247,6 +1271,207 @@ export class EditorStore {
     }
     this.topLine = Math.max(0, this.viewRows - this.viewportLines);
     await this.#refresh("scroll");
+  }
+
+
+  /* ------------------------------------------------------------ */
+  /* Language server                                               */
+  /* ------------------------------------------------------------ */
+
+  #lspTimer: ReturnType<typeof setInterval> | null = null;
+
+  /* Diagnostics publish asynchronously after edits; poll the
+   * backend while a supported document is active. The IPC is
+   * two small calls, and only on desktop. */
+  #startLspPoll(): void {
+    if (this.backendKind !== "tauri" || this.#lspTimer) return;
+    this.#lspTimer = setInterval(() => {
+      if (document.hidden || !this.stats?.path) return;
+      if (isSettingsPath(this.stats.path)) return;
+      const id = this.stats.id;
+      void (async () => {
+        try {
+          const [status, diagnostics] = await Promise.all([
+            this.#backend.lspStatus(id),
+            this.#backend.lspDiagnostics(id),
+          ]);
+          if (!this.stats || this.stats.id !== id) return;
+          this.lspStatus = status.state === "unsupported" ? null : status;
+          this.diagnostics = diagnostics.map((diagnostic) => ({
+            severity: diagnostic.severity,
+            message: diagnostic.source
+              ? `${diagnostic.message} [${diagnostic.source}]`
+              : diagnostic.message,
+            start: diagnostic.line * 100000 + diagnostic.column,
+            end: diagnostic.endLine * 100000 + diagnostic.endColumn,
+            line: diagnostic.line,
+            column: diagnostic.column,
+            endLine: diagnostic.endLine,
+            endColumn: diagnostic.endColumn,
+          }));
+        } catch {
+          /* A poll failure is not an edit failure; the next
+           * tick retries and status reports the server. */
+        }
+      })();
+    }, 900);
+  }
+
+  /** Completion at the cursor (Ctrl+Space, or after a dot). */
+  triggerCompletion(): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats || this.filtered) return;
+      const { line, column } = this.cursor;
+      try {
+        const items = await this.#backend.lspCompletion(
+          this.stats.id,
+          line,
+          column,
+        );
+        if (items.length === 0) {
+          this.completion = null;
+          const status = await this.#backend.lspStatus(this.stats.id);
+          if (status.state === "unavailable") {
+            this.#setMessage(status.message, true);
+          }
+          return;
+        }
+        this.hover = null;
+        this.completion = { items, index: 0, line, column };
+      } catch (error) {
+        this.#setMessage(String(error), true);
+      }
+    });
+  }
+
+  moveCompletion(delta: 1 | -1): void {
+    if (!this.completion) return;
+    const count = this.completion.items.length;
+    this.completion = {
+      ...this.completion,
+      index: (this.completion.index + delta + count) % count,
+    };
+  }
+
+  closeCompletion(): void {
+    this.completion = null;
+  }
+
+  /** Inserts the selected completion, replacing the server's
+   * text-edit range or the word at the cursor. */
+  acceptCompletion(): Promise<void> {
+    const completion = this.completion;
+    this.completion = null;
+    if (!completion) return Promise.resolve();
+    const item = completion.items[completion.index];
+    if (!item) return Promise.resolve();
+    return this.#enqueue(async () => {
+      if (!this.stats || this.#blockedByFilter()) return;
+      const lineText =
+        this.lines[this.rowLines.indexOf(completion.line)] ?? "";
+      const range = item.range
+        ? {
+            start: item.range.startColumn,
+            end: item.range.endColumn,
+          }
+        : wordRangeAt(lineText, completion.column);
+      if (range.end > range.start) {
+        await this.#backend.deleteRange(
+          this.stats.id,
+          completion.line,
+          range.start,
+          completion.line,
+          range.end,
+        );
+      }
+      const text = stripSnippet(item.insertText);
+      const stats = await this.#backend.insert(
+        this.stats.id,
+        completion.line,
+        range.start,
+        text,
+      );
+      this.cursor = {
+        line: completion.line,
+        column: range.start + charLength(text),
+      };
+      this.anchor = null;
+      this.selecting = false;
+      this.#invalidateFind();
+      await this.#applyStats(stats);
+    });
+  }
+
+  /** Hover at a position (default: the cursor). */
+  showHover(pos?: Pos): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      const target = pos ?? this.cursor;
+      try {
+        const hover = await this.#backend.lspHover(
+          this.stats.id,
+          target.line,
+          target.column,
+        );
+        this.hover = hover
+          ? {
+              text: hoverPlainText(hover.text),
+              line: target.line,
+              column: target.column,
+            }
+          : null;
+        if (!hover) {
+          const status = await this.#backend.lspStatus(this.stats.id);
+          if (status.state === "unavailable") {
+            this.#setMessage(status.message, true);
+          }
+        }
+      } catch (error) {
+        this.#setMessage(String(error), true);
+      }
+    });
+  }
+
+  closeHover(): void {
+    this.hover = null;
+  }
+
+  /** Go to definition at a position (default: the cursor).
+   * Opens the target file in a tab when it is another file. */
+  goToDefinition(pos?: Pos): Promise<void> {
+    return this.#enqueue(async () => {
+      if (!this.stats) return;
+      const target = pos ?? this.cursor;
+      try {
+        const locations = await this.#backend.lspDefinition(
+          this.stats.id,
+          target.line,
+          target.column,
+        );
+        const location = locations[0];
+        if (!location) {
+          const status = await this.#backend.lspStatus(this.stats.id);
+          this.#setMessage(
+            status.state === "unavailable"
+              ? status.message
+              : "No definition found",
+            status.state === "unavailable",
+          );
+          return;
+        }
+        this.hover = null;
+        this.completion = null;
+        if (location.path !== this.stats.path) {
+          await this.#switchTo(await this.#backend.open(location.path));
+        }
+        this.cursor = { line: location.line, column: location.column };
+        this.anchor = null;
+        this.selecting = false;
+        await this.#refresh("recenter");
+      } catch (error) {
+        this.#setMessage(String(error), true);
+      }
+    });
   }
 
   /* ------------------------------------------------------------ */

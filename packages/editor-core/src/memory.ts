@@ -804,6 +804,28 @@ export function createMemoryBackend(
       }
       return settingsFile(scope);
     },
+    /* No subprocesses in a browser tab: language servers are a
+     * desktop capability, reported as such. */
+    async lspStatus() {
+      return {
+        state: "unsupported" as const,
+        server: null,
+        language: null,
+        message: "",
+      };
+    },
+    async lspDiagnostics() {
+      return [];
+    },
+    async lspCompletion() {
+      return [];
+    },
+    async lspHover() {
+      return null;
+    },
+    async lspDefinition() {
+      return [];
+    },
   };
   return backend;
 }

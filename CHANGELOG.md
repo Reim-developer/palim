@@ -51,6 +51,14 @@
   simulates on a shared-buffer clone instead of copying the
   document. The preview backend records inverse edits for
   undo instead of line-array snapshots.
+- Language servers: Pyright for Python and vtsls for
+  JavaScript/TypeScript, spawned by the Rust backend over
+  stdio JSON-RPC. Diagnostics, completion (Ctrl+Space or after
+  a dot), hover (Ctrl+Shift+H or mouse dwell), and go to
+  definition (F12 or Ctrl+click). Servers are discovered from
+  environment overrides, project `node_modules/.bin`, or
+  `PATH`; a missing server is reported with its install
+  command, never downloaded silently.
 - Lazy line window bounded to 25-50 lines: the webview fetches
   and renders only that window however tall it is, outline
   fetches its head in window-sized batches, and find no longer

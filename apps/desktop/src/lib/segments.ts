@@ -86,7 +86,11 @@ export function buildLineSegments(input: LineBodyInput): LineSegment[] {
     const diagnostic = diagnosticAt(col);
     if (diagnostic) {
       classes.push(
-        diagnostic.severity === "warning" ? "diag-warning" : "diag-error",
+        diagnostic.severity === "warning"
+          ? "diag-warning"
+          : diagnostic.severity === "info"
+            ? "diag-info"
+            : "diag-error",
       );
     }
     return classes;

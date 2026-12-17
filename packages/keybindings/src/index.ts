@@ -43,6 +43,9 @@ export type CommandId =
   | "findPrevious"
   | "focusMode"
   | "filterLines"
+  | "completion"
+  | "hover"
+  | "goToDefinition"
   | "followTail"
   | "settings"
   | "panelFiles"
@@ -110,6 +113,9 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "findPrevious",
   "focusMode",
   "filterLines",
+  "completion",
+  "hover",
+  "goToDefinition",
   "followTail",
   "settings",
   "panelFiles",
@@ -156,6 +162,9 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "findPrevious", label: "Find previous", keys: "ctrl+shift+g", scope: "global" },
   { command: "focusMode", label: "Focus mode", keys: "ctrl+shift+f", scope: "global" },
   { command: "filterLines", label: "Filter lines", keys: "ctrl+shift+l", scope: "global" },
+  { command: "completion", label: "Completion", keys: "ctrl+space", scope: "global" },
+  { command: "hover", label: "Hover", keys: "ctrl+shift+h", scope: "global" },
+  { command: "goToDefinition", label: "Go to definition", keys: "f12", scope: "global" },
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },

@@ -20,6 +20,7 @@ checkpoints the journal.
 | Rendering | Virtualized line window; the webview never holds the whole document |
 | Huge logs | Sparse line index (a checkpoint every 64 KiB, updated incrementally by edits), in-place `memmem` search, a line filter whose index stays in Rust (Ctrl+Shift+L), and tail following that reads only appended bytes (View menu, or Space T in Normal mode) |
 | Settings | JSONC documents (comments, trailing commas): user `~/.palim/settings.json`, workspace `<workspace>/.palim/settings.json` overriding user; schema diagnostics underline typos with suggestions |
+| Language servers | Pyright (Python) and vtsls (JavaScript/TypeScript) run as subprocesses of the Rust backend over stdio; the webview never does networking. Diagnostics underline in place, completion opens with Ctrl+Space or after a dot, hover with Ctrl+Shift+H or mouse dwell, definition with F12 or Ctrl+click. Servers are discovered via `PALIM_PYRIGHT_LANGSERVER` / `PALIM_VTSLS`, project `node_modules/.bin`, then `PATH`, and are never downloaded silently: a missing server reports its install command in the status bar (`npm install -g pyright`, `npm install -g @vtsls/language-server`) |
 | Encoding | Detected on open (byte order mark, valid UTF-8, or a stated heuristic); UTF-8/16/32, Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR. Non-UTF-8 files transcode to UTF-8 in memory and encode back on save; unmappable characters fail the save instead of being substituted |
 
 ## Layout

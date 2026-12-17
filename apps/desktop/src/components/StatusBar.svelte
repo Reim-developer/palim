@@ -92,6 +92,19 @@
       {#if editor.followTail}
         <span class="status-item">following tail</span>
       {/if}
+      {#if editor.lspStatus}
+        <span
+          class="status-item"
+          class:warn={editor.lspStatus.state === "unavailable"}
+          title={editor.lspStatus.message || editor.lspStatus.server}
+        >
+          {editor.lspStatus.state === "ready"
+            ? editor.lspStatus.server
+            : editor.lspStatus.state === "starting"
+              ? `${editor.lspStatus.server} starting`
+              : `${editor.lspStatus.server} unavailable`}
+        </span>
+      {/if}
       <span class="status-item">
         {#if editor.filterTotal !== null}
           {editor.filterTotal.toLocaleString()} of {editor.stats.lines.toLocaleString()} lines
