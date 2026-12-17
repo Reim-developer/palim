@@ -22,7 +22,15 @@ checkpoints the journal.
 ## Layout
 
 - `crates/palim-core` - the engine: piece table, journal, document.
-- `apps/desktop` - the Tauri desktop application.
+- `packages/editor-core` - the frontend document interface: Tauri
+  backend, in-memory preview backend, syntax tinting.
+- `packages/keybindings` - key binding definitions, chord parsing,
+  conflict detection.
+- `apps/desktop` - the Tauri desktop application. The interface is
+  Svelte 5 with runes: state lives in `src/state` rune stores,
+  components in `src/components` render chrome only, and the
+  virtualized line surface updates imperatively. Imports use the
+  `@/` alias and `@palim/*` package names.
 
 ## Usage
 
@@ -36,12 +44,23 @@ cargo run -p palim-core --example edit_and_recover
 Run the desktop application:
 
 ```sh
+pnpm install
+pnpm build
 cargo run -p palim-desktop
+```
+
+Check the frontend:
+
+```sh
+pnpm typecheck
+pnpm test
 ```
 
 Enter a file path and choose Open. Editing keys follow the usual
 conventions: Ctrl+S saves, Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y
-redoes. Unsaved edits are journaled beside the file as
+redoes. Key bindings are customizable in Settings (Ctrl+,):
+select a binding, press the new keys, and the change applies
+immediately and persists. Conflicting bindings are marked. Unsaved edits are journaled beside the file as
 `<name>.palim-journal` and recovered on the next open. The status bar
 shows the detected encoding and line ending next to the cursor
 position; clicking either reopens the file under another encoding,
