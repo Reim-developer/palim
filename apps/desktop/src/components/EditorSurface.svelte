@@ -27,7 +27,7 @@
   let charWidth = 7.8;
 
   const breadcrumbs = $derived(
-    editor.stats
+    editor.stats?.path
       ? editor.stats.path.split(/[\\/]/).filter(Boolean).slice(0, -1)
       : [],
   );
@@ -142,40 +142,53 @@
   <div class="card editor-card">
     <div class="tab-row">
       <div class="tabs" role="tablist">
-        {#each editor.docs as doc (doc.path)}
-          {@const active = Boolean(
-            editor.stats && editor.stats.path === doc.path,
-          )}
+        {#each editor.docs as doc (doc.id)}
+          {@const active = Boolean(editor.stats && editor.stats.id === doc.id)}
           <div
             class="tab"
             class:active
             role="tab"
             aria-selected={active}
             tabindex="-1"
-            onclick={() => void editor.activateTab(doc.path).then(focusEditor)}
+            onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
             onkeydown={() => {}}
           >
             <Icon name="file" class="tab-icon" />
             <span>{doc.name}</span>
-            {#if active && editor.stats?.dirty}
+            {#if doc.dirty}
               <span class="dirty-dot"></span>
-            {:else}
-              <button
-                class="tab-close"
-                title="Close"
-                aria-label="Close {doc.name}"
-                onclick={(event) => {
-                  event.stopPropagation();
-                  void editor.closeDocument(doc.path);
-                }}
-              >
-                <Icon name="close" />
-              </button>
             {/if}
+            <button
+              class="tab-close"
+              title="Close ({keyBindings.hintFor('closeTab')})"
+              aria-label="Close {doc.name}"
+              onclick={(event) => {
+                event.stopPropagation();
+                void editor.closeDocument(doc.id);
+              }}
+            >
+              <Icon name="close" />
+            </button>
           </div>
         {/each}
       </div>
       <div class="tab-actions">
+        <button
+          class="icon-btn small"
+          title="New file ({keyBindings.hintFor('newFile')})"
+          aria-label="New file"
+          onclick={() => void editor.newDocument().then(focusEditor)}
+        >
+          <Icon name="plus" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="Open file ({keyBindings.hintFor('openFile')})"
+          aria-label="Open file"
+          onclick={() => void editor.openFile().then(focusEditor)}
+        >
+          <Icon name="open" />
+        </button>
         <button
           class="icon-btn small"
           title="Undo ({keyBindings.hintFor('undo')})"
@@ -290,7 +303,7 @@
                   matchQuery: editor.matchQuery,
                   diagnostics: editor.diagnostics,
                   language:
-                    editor.stats && isSettingsPath(editor.stats.path)
+                    editor.stats?.path && isSettingsPath(editor.stats.path)
                       ? "jsonc"
                       : "generic",
                 }) as segment}
@@ -315,6 +328,8 @@
             </div>
             <p class="welcome-tag">Text that is never lost.</p>
             <div class="welcome-keys">
+              <span><kbd>{keyBindings.hintFor("openFile")}</kbd> open file</span>
+              <span><kbd>{keyBindings.hintFor("newFile")}</kbd> new file</span>
               <span><kbd>{keyBindings.hintFor("palette")}</kbd> commands</span>
               <span><kbd>{keyBindings.hintFor("normalMode")}</kbd> normal mode</span>
               <span><kbd>{keyBindings.hintFor("leader")}</kbd> leader keys</span>

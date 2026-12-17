@@ -264,7 +264,7 @@ kbd {
 }
 .tab .tab-close svg { width: 11px; height: 11px; }
 .tab .tab-close:hover { background: var(--sheet-hover); color: var(--ink); }
-.tab .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--yellow); flex: none; }
+.tab .dirty-dot, .tree-row .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--yellow); flex: none; }
 .tab-actions { display: flex; gap: 2px; flex: none; }
 .breadcrumbs {
   height: 25px; flex: none; display: flex; align-items: center; gap: 5px;
@@ -435,6 +435,21 @@ kbd {
   color: var(--ink-faint); font-size: 11px;
 }
 .palette-foot span { display: inline-flex; gap: 5px; align-items: center; }
+
+/* ---------- document dialogs ---------- */
+.dialog-card {
+  width: min(420px, 92vw); background: var(--sheet-raised);
+  border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .55); padding: 18px;
+}
+.dialog-text { margin: 0 0 14px; color: var(--ink); font-size: 13.5px; }
+.dialog-input { margin-bottom: 14px; }
+.dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.dialog-quiet { background: var(--sheet-hover); color: var(--ink-soft); }
+.dialog-quiet:hover { background: var(--accent-wash); color: var(--ink); }
+.file-actions { display: flex; gap: 6px; padding: 4px 2px 8px; }
+.file-actions .text-btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.file-actions svg { width: 13px; height: 13px; }
 
 /* ---------- focus mode ---------- */
 .app.focus .rail, .app.focus .side-panel, .app.focus .resizer-x,

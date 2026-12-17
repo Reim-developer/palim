@@ -6,6 +6,7 @@
    */
   import { onMount } from "svelte";
   import CommandPalette from "@/components/CommandPalette.svelte";
+  import DocumentDialogs from "@/components/DocumentDialogs.svelte";
   import EditorSurface from "@/components/EditorSurface.svelte";
   import EncodingMenu from "@/components/EncodingMenu.svelte";
   import LeftPanel from "@/components/LeftPanel.svelte";
@@ -26,7 +27,7 @@
     const detach = attachKeyboard();
     void editor
       .boot()
-      .then(() => settings.load(editor.stats?.path))
+      .then(() => settings.load(editor.stats?.path ?? undefined))
       .then(focusEditor);
     return detach;
   });
@@ -74,4 +75,5 @@
   <StatusBar />
   <EncodingMenu />
   <CommandPalette />
+  <DocumentDialogs />
 </div>

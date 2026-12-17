@@ -18,7 +18,11 @@
   <span class="status-group">
     {#if editor.stats}
       <span class="status-item">
-        {editor.stats.dirty ? "● unsaved, journaled" : "saved"}
+        {editor.stats.dirty
+          ? editor.backendKind === "tauri" && editor.stats.path
+            ? "● unsaved, journaled"
+            : "● unsaved"
+          : "saved"}
       </span>
       {#if editor.stats.recoveredTransactions > 0}
         <span class="status-item warn">

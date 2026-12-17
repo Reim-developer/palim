@@ -36,6 +36,20 @@
     const items: PaletteItem[] = [
       {
         kind: "command",
+        label: "New file",
+        hint: hint("newFile"),
+        refocusEditor: true,
+        run: () => editor.newDocument(),
+      },
+      {
+        kind: "command",
+        label: "Open file",
+        hint: hint("openFile"),
+        refocusEditor: true,
+        run: () => editor.openFile(),
+      },
+      {
+        kind: "command",
         label: "Open file by path",
         hint: "Files panel",
         refocusEditor: false,
@@ -50,6 +64,20 @@
         hint: hint("save"),
         refocusEditor: true,
         run: () => editor.save(),
+      },
+      {
+        kind: "command",
+        label: "Save as",
+        hint: hint("saveAs"),
+        refocusEditor: true,
+        run: () => editor.saveAs(),
+      },
+      {
+        kind: "command",
+        label: "Close tab",
+        hint: hint("closeTab"),
+        refocusEditor: true,
+        run: () => editor.closeActiveTab(),
       },
       {
         kind: "command",
@@ -181,16 +209,14 @@
             : undefined,
       },
     ];
-    if (editor.backendKind === "memory") {
-      for (const doc of editor.docs) {
-        items.push({
-          kind: "file",
-          label: doc.name,
-          hint: doc.path,
-          refocusEditor: true,
-          run: () => editor.activateTab(doc.path),
-        });
-      }
+    for (const doc of editor.docs) {
+      items.push({
+        kind: "file",
+        label: doc.name,
+        hint: doc.path ?? "untitled",
+        refocusEditor: true,
+        run: () => editor.activateTab(doc.id),
+      });
     }
     for (const entry of editor.outline) {
       items.push({

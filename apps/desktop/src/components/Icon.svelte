@@ -17,7 +17,9 @@
     | "redo"
     | "save"
     | "file"
-    | "folder";
+    | "folder"
+    | "plus"
+    | "open";
 
   let { name, class: className = "" }: { name: IconName; class?: string } =
     $props();
@@ -57,6 +59,10 @@
       <path d="m9.5 3.5 3.5 3.5-3.5 3.5M13 7H7a4 4 0 0 0 0 8h2" />
     {:else if name === "save"}
       <path d="M3 2.5h8L13.5 5v8.5h-11Z M5 2.5v4h6v-4M5 13.5v-4h6v4" />
+    {:else if name === "plus"}
+      <path d="M8 3v10M3 8h10" />
+    {:else if name === "open"}
+      <path d="M1.5 13.5v-9a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1v1.5M3.5 13.5 5 8h9.5l-1.5 5.5Z" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}

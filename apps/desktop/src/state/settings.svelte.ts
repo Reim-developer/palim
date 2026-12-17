@@ -272,9 +272,10 @@ export class SettingsStore {
     const state = this.stateFor(scope);
     const base = state.text.trim() ? state.text : SETTINGS_TEMPLATE;
     const text = transform(base);
-    if (editor.stats && editor.stats.path === state.path) {
-      await editor.replaceWholeText(text);
-      await editor.save();
+    const open = editor.docs.find((doc) => doc.path === state.path);
+    if (open) {
+      await editor.replaceWholeText(text, open.id);
+      await editor.saveDocument(open.id);
       return;
     }
     const written = await backend.writeSettings(
@@ -343,7 +344,11 @@ export class SettingsStore {
   async openSettings(scope: SettingsScope): Promise<void> {
     this.selectedScope = scope;
     const state = this.stateFor(scope);
-    if (editor.stats && editor.stats.path === state.path) return;
+    const open = editor.docs.find((doc) => doc.path === state.path);
+    if (open) {
+      await editor.activateTab(open.id);
+      return;
+    }
     try {
       const file = await backend.ensureSettings(scope, this.#workspaceHint);
       this.#adopt(scope, file.path, file.text, file.exists);

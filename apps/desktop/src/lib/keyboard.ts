@@ -32,9 +32,13 @@ const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
   "focusMode",
   "settings",
   "save",
+  "newFile",
+  "openFile",
 ]);
 
 const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
+  "newFile",
+  "openFile",
   "palette",
   "focusMode",
   "settings",
@@ -51,8 +55,20 @@ function dispatch(command: CommandId): void {
     case "palette":
       editor.paletteOpen = !editor.paletteOpen;
       break;
+    case "newFile":
+      void editor.newDocument().then(focusEditor);
+      break;
+    case "openFile":
+      void editor.openFile().then(focusEditor);
+      break;
     case "save":
       void editor.save();
+      break;
+    case "saveAs":
+      void editor.saveAs();
+      break;
+    case "closeTab":
+      void editor.closeActiveTab();
       break;
     case "undo":
     case "undoNormal":
@@ -143,6 +159,22 @@ export function attachKeyboard(): () => void {
 
   const onKeyDown = (event: KeyboardEvent): void => {
     if (keyBindings.capturing) return; // Settings capture owns keys.
+    if (editor.pendingClose) {
+      /* The dialog owns keys; Escape cancels the close. */
+      event.preventDefault();
+      if (event.key === "Escape") {
+        void editor.confirmClose("cancel").then(focusEditor);
+      }
+      return;
+    }
+    if (editor.saveAsPrompt && !isEditableTarget(event.target)) {
+      event.preventDefault();
+      if (event.key === "Escape") {
+        editor.cancelSaveAs();
+        focusEditor();
+      }
+      return;
+    }
     const chord = eventToKeys(event);
     const mod = event.ctrlKey || event.metaKey;
 

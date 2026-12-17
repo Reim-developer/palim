@@ -56,6 +56,20 @@
   </div>
 
   <section class="panel-body" hidden={editor.panel !== "files"}>
+    <div class="file-actions">
+      <button
+        class="text-btn"
+        onclick={() => void editor.newDocument().then(focusEditor)}
+      >
+        <Icon name="plus" /> New file
+      </button>
+      <button
+        class="text-btn"
+        onclick={() => void editor.openFile().then(focusEditor)}
+      >
+        <Icon name="open" /> Open file
+      </button>
+    </div>
     <div class="open-box">
       <input
         id={PATH_INPUT_ID}
@@ -79,19 +93,18 @@
         <span>palim</span>
       </div>
       {#if editor.docs.length > 0}
-        {#each editor.docs as doc (doc.path)}
+        {#each editor.docs as doc (doc.id)}
           <button
             type="button"
             class="tree-row"
-            class:selected={Boolean(
-              editor.stats && editor.stats.path === doc.path,
-            )}
+            class:selected={Boolean(editor.stats && editor.stats.id === doc.id)}
             style:padding-left="20px"
-            onclick={() => void editor.activateTab(doc.path).then(focusEditor)}
+            onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
           >
             <span class="twisty"></span>
             <Icon name="file" class="node-icon file" />
             <span>{doc.name}</span>
+            {#if doc.dirty}<span class="dirty-dot"></span>{/if}
           </button>
         {/each}
       {:else}

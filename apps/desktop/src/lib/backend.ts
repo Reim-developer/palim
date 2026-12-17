@@ -3,7 +3,7 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import { ENCODINGS, SAMPLE_DOCS, createBackend } from "@palim/editor-core";
+import { ENCODINGS, createBackend } from "@palim/editor-core";
 import type { Backend, DocumentSummary, Stats } from "@palim/editor-core";
 
 /* View shape for backend stats.
@@ -19,7 +19,9 @@ import type { Backend, DocumentSummary, Stats } from "@palim/editor-core";
  * normalized once here so components only see camelCase. */
 
 export interface StatsView {
-  path: string;
+  id: number;
+  name: string;
+  path: string | null;
   bytes: number;
   lines: number;
   dirty: boolean;
@@ -37,6 +39,8 @@ export type DocEntry = DocumentSummary;
 
 export function normalizeStats(stats: Stats): StatsView {
   return {
+    id: stats.id,
+    name: stats.name,
     path: stats.path,
     bytes: stats.bytes,
     lines: stats.lines,
@@ -53,11 +57,6 @@ export function normalizeStats(stats: Stats): StatsView {
 }
 
 export const ENCODING_NAMES: readonly string[] = ENCODINGS;
-
-export const SAMPLE_DOC_ENTRIES: DocEntry[] = SAMPLE_DOCS.map((doc) => ({
-  name: doc.name,
-  path: doc.path,
-}));
 
 /** The one backend instance: editor and settings share it, so the
  * preview's in-memory documents are the same documents. */

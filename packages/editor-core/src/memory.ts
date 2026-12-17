@@ -42,6 +42,8 @@ export const SAMPLE_DOCS: SampleDoc[] = [
       "- Click anywhere and type. The status bar tracks",
       "  unsaved state, encoding, and line ending; Layers",
       "  draws history as strata, one sheet per edit layer.",
+      "- Ctrl+N new file, Ctrl+O open, Ctrl+W close tab;",
+      "  closing a dirty tab asks before discarding.",
       "- Ctrl+K opens the command palette: every action,",
       "  file, and heading in one place.",
       "- Esc enters Normal mode (hjkl, w, b, gg, G, v, x, u).",

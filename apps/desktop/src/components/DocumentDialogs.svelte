@@ -1,0 +1,125 @@
+<script lang="ts">
+  /**
+   * @license
+   * Copyright 2026 Scheherazade
+   * SPDX-License-Identifier: Apache-2.0
+   */
+  import { focusEditor } from "@/lib/dom";
+  import { editor } from "@/state/editor.svelte";
+
+  /* Modal choices the editor store cannot make alone: closing a
+   * dirty tab (Save / Don't Save / Cancel) and, in the preview
+   * where no native save dialog exists, naming the file to save
+   * as. Escape cancels either. */
+
+  let saveAsName = $state("");
+  let saveAsInput: HTMLInputElement | undefined = $state(undefined);
+  let saveButton: HTMLButtonElement | undefined = $state(undefined);
+
+  $effect(() => {
+    if (editor.saveAsPrompt) {
+      saveAsName = editor.saveAsPrompt.name;
+      saveAsInput?.focus();
+      saveAsInput?.select();
+    }
+  });
+
+  $effect(() => {
+    if (editor.pendingClose) saveButton?.focus();
+  });
+
+  function confirmClose(action: "save" | "discard" | "cancel"): void {
+    void editor.confirmClose(action).then(focusEditor);
+  }
+
+  function confirmSaveAs(): void {
+    void editor.confirmSaveAs(saveAsName).then(focusEditor);
+  }
+
+  function cancelSaveAs(): void {
+    editor.cancelSaveAs();
+    focusEditor();
+  }
+</script>
+
+{#if editor.pendingClose}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="palette"
+    onmousedown={(event) => {
+      if (event.target === event.currentTarget) confirmClose("cancel");
+    }}
+  >
+    <div class="dialog-card" role="alertdialog" aria-label="Close document">
+      <p class="dialog-text">
+        Save changes to <strong>{editor.pendingClose.name}</strong>?
+      </p>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="text-btn dialog-primary"
+          bind:this={saveButton}
+          onclick={() => confirmClose("save")}
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          class="text-btn dialog-quiet"
+          onclick={() => confirmClose("discard")}
+        >
+          Don't Save
+        </button>
+        <button
+          type="button"
+          class="text-btn dialog-quiet"
+          onclick={() => confirmClose("cancel")}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if editor.saveAsPrompt}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="palette"
+    onmousedown={(event) => {
+      if (event.target === event.currentTarget) cancelSaveAs();
+    }}
+  >
+    <div class="dialog-card" role="dialog" aria-label="Save as">
+      <p class="dialog-text">Save as</p>
+      <input
+        class="field-input dialog-input"
+        type="text"
+        spellcheck="false"
+        aria-label="File name"
+        bind:this={saveAsInput}
+        bind:value={saveAsName}
+        onkeydown={(event) => {
+          if (event.key === "Enter") confirmSaveAs();
+          if (event.key === "Escape") cancelSaveAs();
+        }}
+      />
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="text-btn dialog-primary"
+          onclick={confirmSaveAs}
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          class="text-btn dialog-quiet"
+          onclick={cancelSaveAs}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}

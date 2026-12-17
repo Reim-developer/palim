@@ -7,13 +7,12 @@ import { FIND_LIMIT } from "@palim/editor-core";
 import type { Backend, Match, Stats } from "@palim/editor-core";
 import { isSettingsPath } from "@palim/settings";
 import type { Diagnostic } from "@palim/settings";
-import { SAMPLE_DOC_ENTRIES, backend, normalizeStats } from "@/lib/backend";
+import { backend, normalizeStats } from "@/lib/backend";
 import type { DocEntry, StatsView } from "@/lib/backend";
 import {
   charLength,
   clamp,
   extractOutline,
-  fileName,
   selectionRange,
 } from "@/lib/format";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
@@ -70,6 +69,14 @@ export class EditorStore {
   /** Schema/syntax diagnostics for the active settings document. */
   diagnostics = $state<Diagnostic[]>([]);
   mode = $state<Mode>("insert");
+  /** Dirty document awaiting a Save / Don't Save / Cancel choice. */
+  pendingClose = $state<{ id: number; name: string } | null>(null);
+  /** Preview-only save-as name prompt (no native dialog there). */
+  saveAsPrompt = $state<{
+    id: number;
+    name: string;
+    closeAfter: boolean;
+  } | null>(null);
   /** Pending leader/sequence prefix, shown once in the status bar. */
   pendingKeys = $state("");
   viewportLines = $state(40);
@@ -83,6 +90,11 @@ export class EditorStore {
   #queue: Promise<void> = Promise.resolve();
   #booted = false;
   #listeners = new Set<DocumentListener>();
+  /** Cursor, scroll, and change marks per tab, restored on switch. */
+  #viewStates = new Map<
+    number,
+    { cursor: Pos; topLine: number; changedLines: number[] }
+  >();
 
   constructor() {
     this.#backend = backend;
@@ -110,10 +122,8 @@ export class EditorStore {
     return this.#queue;
   }
 
-  #docsFromBackend(stats: StatsView | null): DocEntry[] {
-    const docs = this.#backend.docs ?? [];
-    if (docs.length > 0) return docs.map((doc) => ({ ...doc }));
-    return stats ? [{ name: fileName(stats.path), path: stats.path }] : [];
+  #docsFromBackend(): DocEntry[] {
+    return this.#backend.docs.map((doc) => ({ ...doc }));
   }
 
   async #refresh(mode: RefreshMode = "cursor"): Promise<void> {
@@ -132,7 +142,7 @@ export class EditorStore {
       }
     }
     topLine = clamp(topLine, 0, Math.max(0, this.stats.lines - 1));
-    const lines = await this.#backend.getLines(topLine, count);
+    const lines = await this.#backend.getLines(this.stats.id, topLine, count);
     const cursorLine = clamp(this.cursor.line, 0, this.stats.lines - 1);
     const cursorText = lines[cursorLine - topLine];
     this.topLine = topLine;
@@ -147,7 +157,7 @@ export class EditorStore {
   }
 
   async #refreshOutline(stats: StatsView): Promise<void> {
-    const head = await this.#backend.getLines(0, Math.min(1000, stats.lines));
+    const head = await this.#backend.getLines(stats.id, 0, Math.min(1000, stats.lines));
     this.outline = extractOutline(head);
   }
 
@@ -157,12 +167,15 @@ export class EditorStore {
   ): Promise<void> {
     const stats = normalizeStats(raw);
     this.stats = stats;
-    this.docs = this.#docsFromBackend(stats);
+    this.docs = this.#docsFromBackend();
     if (options.outline) await this.#refreshOutline(stats);
     await this.#refresh();
-    if (this.#listeners.size > 0) {
+    if (!stats.path || !isSettingsPath(stats.path)) {
+      this.diagnostics = [];
+    }
+    if (stats.path && this.#listeners.size > 0) {
       const text = isSettingsPath(stats.path)
-        ? (await this.#backend.getLines(0, stats.lines)).join("\n")
+        ? (await this.#backend.getLines(stats.id, 0, stats.lines)).join("\n")
         : null;
       for (const listener of this.#listeners) listener(stats.path, text);
     }
@@ -185,21 +198,22 @@ export class EditorStore {
     if (!this.changedLines.includes(line)) this.changedLines.push(line);
   }
 
-  /* Boot: the memory backend opens the welcome sample; under Tauri
-   * no document is open until the user opens one (welcome sheet). */
+  /* Boot: the memory backend seeds the sample documents; under
+   * Tauri no document is open until the user opens one (welcome
+   * sheet). Either way the first open document becomes active. */
   boot(): Promise<void> {
     if (this.#booted) return Promise.resolve();
     this.#booted = true;
     return this.#enqueue(async () => {
-      this.docs = this.#docsFromBackend(null);
-      if (this.#backend.kind === "memory" && this.#backend.activate) {
-        const first = this.#backend.docs?.[0] ?? SAMPLE_DOC_ENTRIES[0];
-        if (first) {
-          await this.#applyStats(this.#backend.activate(first.name), {
-            outline: true,
-          });
-          return;
-        }
+      this.docs = (await this.#backend.listDocuments()).map((doc) => ({
+        ...doc,
+      }));
+      const first = this.docs[0];
+      if (first) {
+        await this.#applyStats(await this.#backend.activate(first.id), {
+          outline: true,
+        });
+        return;
       }
       await this.#refresh();
     });
@@ -264,54 +278,119 @@ export class EditorStore {
   /* Documents                                                     */
   /* ------------------------------------------------------------ */
 
+  #saveViewState(): void {
+    if (!this.stats) return;
+    this.#viewStates.set(this.stats.id, {
+      cursor: { ...this.cursor },
+      topLine: this.topLine,
+      changedLines: [...this.changedLines],
+    });
+  }
+
+  /** Switches the view to a document the backend already opened,
+   * restoring its cursor and scroll from the last visit. */
+  async #switchTo(raw: Stats): Promise<void> {
+    if (this.stats && this.stats.id !== raw.id) this.#saveViewState();
+    this.#resetDocumentView();
+    const saved = this.#viewStates.get(raw.id);
+    if (saved) {
+      this.cursor = { ...saved.cursor };
+      this.topLine = saved.topLine;
+      this.changedLines = [...saved.changedLines];
+    }
+    this.message = "";
+    await this.#applyStats(raw, { outline: true });
+  }
+
   openPath(path: string): Promise<void> {
     return this.#enqueue(async () => {
-      this.#resetDocumentView();
-      const stats = await this.#backend.open(path);
-      this.message = "";
-      await this.#applyStats(stats, { outline: true });
+      await this.#switchTo(await this.#backend.open(path));
     });
   }
 
-  activateTab(path: string): Promise<void> {
+  newDocument(): Promise<void> {
     return this.#enqueue(async () => {
-      if (this.#backend.kind !== "memory" || !this.#backend.activate) return;
-      if (this.stats && this.stats.path === path) return;
-      this.#resetDocumentView();
-      await this.#applyStats(this.#backend.activate(path), { outline: true });
+      await this.#switchTo(await this.#backend.newDocument());
     });
   }
 
-  closeDocument(path: string): Promise<void> {
+  /** Native open-file dialog (file input in the preview). */
+  openFile(): Promise<void> {
     return this.#enqueue(async () => {
-      const docs = this.#backend.docs;
-      if (this.#backend.kind !== "memory" || !docs || !this.#backend.activate) {
-        this.#clearDocument();
-        return;
-      }
-      const wasActive = Boolean(this.stats && this.stats.path === path);
-      const index = docs.findIndex((doc) => doc.path === path);
-      if (index !== -1) docs.splice(index, 1);
-      if (docs.length === 0) {
-        this.#clearDocument();
-        return;
-      }
-      if (wasActive && docs[0]) {
-        this.#resetDocumentView();
-        await this.#applyStats(this.#backend.activate(docs[0].path), {
-          outline: true,
-        });
-      } else {
-        this.docs = this.#docsFromBackend(this.stats);
-      }
+      const stats = await this.#backend.pickOpenFile();
+      if (stats) await this.#switchTo(stats);
     });
+  }
+
+  activateTab(id: number): Promise<void> {
+    return this.#enqueue(async () => {
+      if (this.stats && this.stats.id === id) return;
+      await this.#switchTo(await this.#backend.activate(id));
+    });
+  }
+
+  /** Closes a tab. A dirty document asks first: Save, Don't Save,
+   * or Cancel, through `pendingClose`. */
+  closeDocument(id: number): Promise<void> {
+    return this.#enqueue(async () => {
+      const doc = this.docs.find((entry) => entry.id === id);
+      if (!doc) return;
+      if (doc.dirty) {
+        this.pendingClose = { id: doc.id, name: doc.name };
+        return;
+      }
+      await this.#closeNow(id, false);
+    });
+  }
+
+  closeActiveTab(): Promise<void> {
+    return this.stats ? this.closeDocument(this.stats.id) : Promise.resolve();
+  }
+
+  confirmClose(action: "save" | "discard" | "cancel"): Promise<void> {
+    const pending = this.pendingClose;
+    this.pendingClose = null;
+    if (!pending || action === "cancel") return Promise.resolve();
+    return this.#enqueue(async () => {
+      if (action === "discard") {
+        await this.#closeNow(pending.id, true);
+        return;
+      }
+      const doc = this.docs.find((entry) => entry.id === pending.id);
+      if (doc && doc.path === null) {
+        /* Untitled: saving means choosing a path first, then the
+         * close completes. Cancelling the picker cancels both. */
+        await this.#saveAsLocked(pending.id, true);
+        return;
+      }
+      await this.#backend.save(pending.id);
+      await this.#closeNow(pending.id, false);
+    });
+  }
+
+  async #closeNow(id: number, discard: boolean): Promise<void> {
+    const wasActive = Boolean(this.stats && this.stats.id === id);
+    const index = this.docs.findIndex((entry) => entry.id === id);
+    this.#viewStates.delete(id);
+    this.docs = (await this.#backend.close(id, discard)).map((doc) => ({
+      ...doc,
+    }));
+    if (!wasActive) return;
+    const neighbor =
+      this.docs[Math.min(Math.max(index, 0), this.docs.length - 1)];
+    if (neighbor) {
+      this.stats = null;
+      await this.#switchTo(await this.#backend.activate(neighbor.id));
+    } else {
+      this.#clearDocument();
+    }
   }
 
   #clearDocument(): void {
     this.stats = null;
     this.diagnostics = [];
     this.lines = [];
-    this.docs = [];
+    this.docs = this.#docsFromBackend();
     this.outline = [];
     this.anchor = null;
     this.selecting = false;
@@ -320,31 +399,129 @@ export class EditorStore {
   save(): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
-      const stats = await this.#backend.save();
+      if (this.stats.path === null) {
+        await this.#saveAsLocked(this.stats.id, false);
+        return;
+      }
+      const stats = await this.#backend.save(this.stats.id);
       this.changedLines = [];
       this.message = "";
       await this.#applyStats(stats);
     });
   }
 
-  /** Replaces the whole document as one visible change. Used by
-   * the Settings UI when the settings document is open, so the
-   * edit goes through the journal like any other. */
-  replaceWholeText(text: string): Promise<void> {
+  /** Saves a document by id without switching tabs. Used by the
+   * Settings UI for a settings document open in another tab. */
+  saveDocument(id: number): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
-      const lastLine = this.stats.lines - 1;
-      const tail = await this.#backend.getLines(lastLine, 1);
+      const stats = await this.#backend.save(id);
+      this.docs = this.#docsFromBackend();
+      if (this.stats && this.stats.id === id) {
+        this.changedLines = [];
+        await this.#applyStats(stats);
+      }
+    });
+  }
+
+  saveAs(): Promise<void> {
+    return this.#enqueue(async () => {
+      if (this.stats) await this.#saveAsLocked(this.stats.id, false);
+    });
+  }
+
+  async #saveAsLocked(id: number, closeAfter: boolean): Promise<void> {
+    const doc = this.docs.find((entry) => entry.id === id);
+    if (!doc) return;
+    const path = await this.#backend.pickSaveFile(doc.name);
+    if (path === null) {
+      if (this.#backend.kind === "memory") {
+        /* No native dialog in the preview: ask for a name in the
+         * page, then download the file under it. */
+        this.saveAsPrompt = { id, name: doc.name, closeAfter };
+      }
+      return;
+    }
+    await this.#finishSaveAs(id, path, closeAfter);
+  }
+
+  confirmSaveAs(name: string): Promise<void> {
+    const prompt = this.saveAsPrompt;
+    this.saveAsPrompt = null;
+    const trimmed = name.trim();
+    if (!prompt || !trimmed) return Promise.resolve();
+    return this.#enqueue(async () => {
+      await this.#finishSaveAs(prompt.id, trimmed, prompt.closeAfter);
+      await this.#download(prompt.id);
+    });
+  }
+
+  cancelSaveAs(): void {
+    this.saveAsPrompt = null;
+  }
+
+  async #finishSaveAs(
+    id: number,
+    path: string,
+    closeAfter: boolean,
+  ): Promise<void> {
+    const stats = await this.#backend.saveAs(id, path);
+    this.docs = this.#docsFromBackend();
+    if (this.stats && this.stats.id === id) {
+      this.changedLines = [];
+      this.message = "";
+      await this.#applyStats(stats, { outline: true });
+    }
+    if (closeAfter) await this.#closeNow(id, false);
+  }
+
+  /** Preview save: hand the text to the browser as a download. */
+  async #download(id: number): Promise<void> {
+    const doc = this.docs.find((entry) => entry.id === id);
+    if (!doc) return;
+    const lines = await this.#backend.getLines(
+      id,
+      0,
+      Number.MAX_SAFE_INTEGER,
+    );
+    const blob = new Blob([lines.join("\n")], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = doc.name;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
+  /** Replaces a whole document as one visible change. Used by
+   * the Settings UI when the settings document is open, so the
+   * edit goes through the journal like any other. The document
+   * need not be the active tab. */
+  replaceWholeText(text: string, id?: number): Promise<void> {
+    return this.#enqueue(async () => {
+      const targetId = id ?? this.stats?.id;
+      if (targetId === undefined) return;
+      const current = await this.#backend.activate(targetId);
+      const lastLine = current.lines - 1;
+      const tail = await this.#backend.getLines(targetId, lastLine, 1);
       const deleted = await this.#backend.deleteRange(
+        targetId,
         0,
         0,
         lastLine,
         charLength(tail[0] ?? ""),
       );
       const stats = text
-        ? await this.#backend.insert(0, 0, text)
+        ? await this.#backend.insert(targetId, 0, 0, text)
         : deleted;
-      await this.#applyStats(stats, { outline: true });
+      this.docs = this.#docsFromBackend();
+      if (this.stats && this.stats.id === targetId) {
+        await this.#applyStats(stats, { outline: true });
+      } else if (stats.path && this.#listeners.size > 0) {
+        const fullText = isSettingsPath(stats.path) ? text : null;
+        for (const listener of this.#listeners) {
+          listener(stats.path, fullText);
+        }
+      }
     });
   }
 
@@ -353,7 +530,7 @@ export class EditorStore {
       if (!this.stats) return;
       this.anchor = null;
       this.selecting = false;
-      await this.#applyStats(await this.#backend.undo());
+      await this.#applyStats(await this.#backend.undo(this.stats.id));
     });
   }
 
@@ -362,7 +539,7 @@ export class EditorStore {
       if (!this.stats) return;
       this.anchor = null;
       this.selecting = false;
-      await this.#applyStats(await this.#backend.redo());
+      await this.#applyStats(await this.#backend.redo(this.stats.id));
     });
   }
 
@@ -372,8 +549,8 @@ export class EditorStore {
 
   async #deleteSelection(): Promise<boolean> {
     const sel = this.selection;
-    if (!sel) return false;
-    const stats = await this.#backend.deleteRange(
+    if (!sel || !this.stats) return false;
+    const stats = await this.#backend.deleteRange(this.stats.id, 
       sel.start.line,
       sel.start.column,
       sel.end.line,
@@ -391,7 +568,7 @@ export class EditorStore {
       if (!this.stats) return;
       const sel = this.selection;
       if (sel) {
-        await this.#backend.deleteRange(
+        await this.#backend.deleteRange(this.stats.id, 
           sel.start.line,
           sel.start.column,
           sel.end.line,
@@ -402,7 +579,7 @@ export class EditorStore {
         this.selecting = false;
       }
       const { line, column } = this.cursor;
-      const stats = await this.#backend.insert(line, column, text);
+      const stats = await this.#backend.insert(this.stats.id, line, column, text);
       this.#markChanged(line);
       const parts = text.split("\n");
       const last = parts[parts.length - 1] ?? "";
@@ -420,7 +597,7 @@ export class EditorStore {
       if (await this.#deleteSelection()) return;
       const { line, column } = this.cursor;
       if (column > 0) {
-        const stats = await this.#backend.deleteRange(
+        const stats = await this.#backend.deleteRange(this.stats.id, 
           line,
           column - 1,
           line,
@@ -430,9 +607,9 @@ export class EditorStore {
         this.#markChanged(line);
         await this.#applyStats(stats);
       } else if (line > 0) {
-        const previous = await this.#backend.getLines(line - 1, 1);
+        const previous = await this.#backend.getLines(this.stats.id, line - 1, 1);
         const previousLength = charLength(previous[0] ?? "");
-        const stats = await this.#backend.deleteRange(
+        const stats = await this.#backend.deleteRange(this.stats.id, 
           line - 1,
           previousLength,
           line,
@@ -451,7 +628,7 @@ export class EditorStore {
       const { line, column } = this.cursor;
       const current = this.lines[line - this.topLine] ?? "";
       if (column < charLength(current)) {
-        const stats = await this.#backend.deleteRange(
+        const stats = await this.#backend.deleteRange(this.stats.id, 
           line,
           column,
           line,
@@ -460,7 +637,7 @@ export class EditorStore {
         this.#markChanged(line);
         await this.#applyStats(stats);
       } else if (line + 1 < this.stats.lines) {
-        const stats = await this.#backend.deleteRange(line, column, line + 1, 0);
+        const stats = await this.#backend.deleteRange(this.stats.id, line, column, line + 1, 0);
         await this.#applyStats(stats);
       }
     });
@@ -490,7 +667,7 @@ export class EditorStore {
   wordMove(direction: 1 | -1): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
-      const lines = await this.#backend.getLines(0, this.stats.lines);
+      const lines = await this.#backend.getLines(this.stats.id, 0, this.stats.lines);
       const flat: { line: number; column: number; ch: string }[] = [];
       lines.forEach((text, line) => {
         Array.from(text).forEach((ch, column) =>
@@ -544,7 +721,7 @@ export class EditorStore {
   selectAll(): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats) return;
-      const last = await this.#backend.getLines(this.stats.lines - 1, 1);
+      const last = await this.#backend.getLines(this.stats.id, this.stats.lines - 1, 1);
       this.anchor = { line: 0, column: 0 };
       this.cursor = {
         line: this.stats.lines - 1,
@@ -556,8 +733,8 @@ export class EditorStore {
 
   async #selectedText(): Promise<string> {
     const sel = this.selection;
-    if (!sel) return "";
-    const lines = await this.#backend.getLines(
+    if (!sel || !this.stats) return "";
+    const lines = await this.#backend.getLines(this.stats.id, 
       sel.start.line,
       sel.end.line - sel.start.line + 1,
     );
@@ -655,12 +832,12 @@ export class EditorStore {
         this.findSummary = "Type and press Enter.";
         return;
       }
-      const matches = await this.#backend.find(query);
+      const matches = await this.#backend.find(this.stats.id, query);
       const previews = new Map<number, string>();
       const results: FindResult[] = [];
       for (const match of matches.slice(0, FIND_RESULT_LIMIT)) {
         if (!previews.has(match.line)) {
-          const lines = await this.#backend.getLines(match.line, 1);
+          const lines = await this.#backend.getLines(this.stats.id, match.line, 1);
           previews.set(match.line, lines[0] ?? "");
         }
         results.push({
@@ -682,7 +859,7 @@ export class EditorStore {
   replaceAll(query: string, replacement: string): Promise<void> {
     return this.#enqueue(async () => {
       if (!this.stats || !query) return;
-      const result = await this.#backend.replaceAll(query, replacement);
+      const result = await this.#backend.replaceAll(this.stats.id, query, replacement);
       await this.#applyStats(result.stats);
       this.message =
         result.replaced === 0
@@ -705,14 +882,20 @@ export class EditorStore {
         );
         if (!proceed) return;
       }
-      await this.#applyStats(await this.#backend.setEncoding(encoding, mode));
+      if (!this.stats) return;
+      await this.#applyStats(
+        await this.#backend.setEncoding(this.stats.id, encoding, mode),
+      );
     });
   }
 
   applyLineEnding(lineEnding: string): Promise<void> {
     return this.#enqueue(async () => {
       this.encodingMenu = null;
-      await this.#applyStats(await this.#backend.setLineEnding(lineEnding));
+      if (!this.stats) return;
+      await this.#applyStats(
+        await this.#backend.setLineEnding(this.stats.id, lineEnding),
+      );
     });
   }
 }
