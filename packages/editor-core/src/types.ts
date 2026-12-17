@@ -50,6 +50,22 @@ export interface DocumentSummary {
 
 export type EncodingMode = "reopen" | "convert";
 
+/** Settings scope: user (~/.palim) or workspace (<root>/.palim). */
+export type SettingsScope = "user" | "workspace";
+
+/** One settings document as loaded. Missing files load empty. */
+export interface SettingsFile {
+  scope: SettingsScope;
+  path: string;
+  text: string;
+  exists: boolean;
+}
+
+export interface SettingsFiles {
+  user: SettingsFile;
+  workspace: SettingsFile;
+}
+
 export type LineEnding = "LF" | "CRLF";
 
 export const ENCODINGS = [
@@ -94,4 +110,21 @@ export interface Backend {
   setEncoding(encoding: string, mode: EncodingMode): Promise<Stats>;
   setLineEnding(lineEnding: string): Promise<Stats>;
   replaceAll(query: string, replacement: string): Promise<ReplaceResult>;
+  /** Both settings documents. The hint is the open document path,
+   * used to find the workspace root; nothing is created. */
+  loadSettings(workspaceHint?: string): Promise<SettingsFiles>;
+  /** Atomically replaces one settings document, creating
+   * directories. Refused when that document is open in the
+   * editor, where edits go through the journal instead. */
+  writeSettings(
+    scope: SettingsScope,
+    text: string,
+    workspaceHint?: string,
+  ): Promise<SettingsFile>;
+  /** Creates the settings template when missing; returns the
+   * current document either way. */
+  ensureSettings(
+    scope: SettingsScope,
+    workspaceHint?: string,
+  ): Promise<SettingsFile>;
 }

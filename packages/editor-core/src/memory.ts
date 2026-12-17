@@ -11,6 +11,9 @@ import type {
   Match,
   ReplaceResult,
   SampleDoc,
+  SettingsFile,
+  SettingsFiles,
+  SettingsScope,
   Stats,
 } from "./types";
 
@@ -86,6 +89,71 @@ export const SAMPLE_DOCS: SampleDoc[] = [
   },
 ];
 
+/* Settings in the preview: two virtual documents mirroring
+ * ~/.palim/settings.json and <workspace>/.palim/settings.json,
+ * persisted to localStorage so a reload keeps them. The seeded
+ * texts show the JSONC shape; the desktop build reads real
+ * files through the Rust core instead. */
+
+export const USER_SETTINGS_PATH = "~/.palim/settings.json";
+
+const SETTINGS_TEMPLATE = `{
+    // Palim settings (JSONC: comments and trailing commas allowed).
+    // Workspace settings override user settings.
+    "editor": {
+        "tabSize": 4,
+        "insertSpaces": true,
+    },
+    "keyBindings": [
+        // { "command": "palette", "keys": "ctrl+k" },
+    ],
+}
+`;
+
+const WORKSPACE_SETTINGS_SEED = `{
+    // Workspace settings: these override ~/.palim/settings.json
+    // for this project only.
+    "keyBindings": [],
+}
+`;
+
+const SETTINGS_STORAGE_KEYS: Record<SettingsScope, string> = {
+  user: "palim.settings.user.v1",
+  workspace: "palim.settings.workspace.v1",
+};
+
+function storedSettings(scope: SettingsScope): string | null {
+  try {
+    return window.localStorage.getItem(SETTINGS_STORAGE_KEYS[scope]);
+  } catch {
+    return null;
+  }
+}
+
+function storeSettings(scope: SettingsScope, text: string): void {
+  try {
+    window.localStorage.setItem(SETTINGS_STORAGE_KEYS[scope], text);
+  } catch {
+    /* Storage unavailable: settings still apply this session. */
+  }
+}
+
+function workspaceSettingsPath(hint?: string): string {
+  if (!hint) return "palim/.palim/settings.json";
+  const normalized = hint.replace(/\\/g, "/");
+  if (normalized.endsWith("/.palim/settings.json")) return normalized;
+  const slash = normalized.lastIndexOf("/");
+  const directory = slash === -1 ? "palim" : normalized.slice(0, slash);
+  return `${directory}/.palim/settings.json`;
+}
+
+function settingsScopeOf(path: string): SettingsScope | null {
+  const normalized = path.replace(/\\/g, "/");
+  if (normalized === USER_SETTINGS_PATH) return "user";
+  if (normalized.endsWith("/.palim/settings.json")) return "workspace";
+  return null;
+}
+
 /** One open document in the preview, with its own undo history. */
 export interface MemoryDocument extends DocumentSummary {
   lines: string[];
@@ -123,6 +191,31 @@ export function createMemoryBackend(
   }
   let active: MemoryDocument = first;
 
+  const settingsText: Record<SettingsScope, string> = {
+    user: storedSettings("user") ?? SETTINGS_TEMPLATE,
+    workspace: storedSettings("workspace") ?? WORKSPACE_SETTINGS_SEED,
+  };
+  const settingsPath = (scope: SettingsScope, hint?: string): string =>
+    scope === "user" ? USER_SETTINGS_PATH : workspaceSettingsPath(hint);
+  const settingsFile = (scope: SettingsScope, hint?: string): SettingsFile => ({
+    scope,
+    path: settingsPath(scope, hint),
+    text: settingsText[scope],
+    exists: true,
+  });
+  const applySettingsText = (scope: SettingsScope, text: string): void => {
+    settingsText[scope] = text;
+    storeSettings(scope, text);
+    const path = settingsPath(scope);
+    const doc = docs.find(
+      (entry) => entry.path === path || settingsScopeOf(entry.path) === scope,
+    );
+    if (doc) {
+      doc.lines = text.split("\n");
+      doc.dirty = false;
+    }
+  };
+
   const stats = (): Stats => ({
     path: active.path,
     bytes: active.lines.join("\n").length,
@@ -150,18 +243,24 @@ export function createMemoryBackend(
     kind: "memory",
     docs,
     activate(name: string): Stats {
-      const found = docs.find((doc) => doc.name === name);
+      /* Path first: two settings documents share a file name. */
+      const found =
+        docs.find((doc) => doc.path === name) ??
+        docs.find((doc) => doc.name === name);
       if (found) active = found;
       return stats();
     },
     async open(path: string): Promise<Stats> {
-      const name = path.split(/[\\/]/).pop() || path;
+      const scope = settingsScopeOf(path);
+      const name = scope
+        ? `settings.json (${scope === "user" ? "User" : "Workspace"})`
+        : path.split(/[\\/]/).pop() || path;
       let doc = docs.find((entry) => entry.path === path);
       if (!doc) {
         doc = {
           name,
           path,
-          lines: [""],
+          lines: scope ? settingsText[scope].split("\n") : [""],
           undoStack: [],
           redoStack: [],
           dirty: false,
@@ -227,6 +326,11 @@ export function createMemoryBackend(
     },
     async save(): Promise<Stats> {
       active.dirty = false;
+      const scope = settingsScopeOf(active.path);
+      if (scope) {
+        settingsText[scope] = active.lines.join("\n");
+        storeSettings(scope, settingsText[scope]);
+      }
       return stats();
     },
     async setEncoding(encoding: string, mode: EncodingMode): Promise<Stats> {
@@ -277,6 +381,32 @@ export function createMemoryBackend(
         }
       });
       return matches;
+    },
+    async loadSettings(workspaceHint?: string): Promise<SettingsFiles> {
+      return {
+        user: settingsFile("user", workspaceHint),
+        workspace: settingsFile("workspace", workspaceHint),
+      };
+    },
+    async writeSettings(
+      scope: SettingsScope,
+      text: string,
+      workspaceHint?: string,
+    ): Promise<SettingsFile> {
+      applySettingsText(scope, text);
+      return settingsFile(scope, workspaceHint);
+    },
+    async ensureSettings(
+      scope: SettingsScope,
+      workspaceHint?: string,
+    ): Promise<SettingsFile> {
+      if (!settingsText[scope]) {
+        applySettingsText(
+          scope,
+          scope === "user" ? SETTINGS_TEMPLATE : WORKSPACE_SETTINGS_SEED,
+        );
+      }
+      return settingsFile(scope, workspaceHint);
     },
   };
 }

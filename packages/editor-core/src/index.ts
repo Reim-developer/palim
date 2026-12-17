@@ -17,6 +17,9 @@ export type {
   Match,
   ReplaceResult,
   SampleDoc,
+  SettingsFile,
+  SettingsFiles,
+  SettingsScope,
   Stats,
 } from "./types";
 export { SAMPLE_DOCS, createMemoryBackend } from "./memory";

@@ -5,10 +5,10 @@
 //! as (line, column) operations; the document, journal, and undo
 //! history live here in Rust, so the GUI never holds the whole file.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use palim_core::{Document, LineEnding, TextEncoding};
+use palim_core::{Document, LineEnding, SettingsFile, SettingsScope, TextEncoding};
 use serde::Serialize;
 use tauri::State;
 
@@ -290,6 +290,130 @@ fn replace_all(
     })
 }
 
+/// One settings document for the frontend.
+#[derive(Serialize)]
+pub struct SettingsFileDto {
+    scope: String,
+    path: String,
+    text: String,
+    exists: bool,
+}
+
+/// Both settings documents for the frontend.
+#[derive(Serialize)]
+pub struct SettingsFilesDto {
+    user: SettingsFileDto,
+    workspace: SettingsFileDto,
+}
+
+impl From<SettingsFile> for SettingsFileDto {
+    fn from(file: SettingsFile) -> Self {
+        Self {
+            scope: file.scope.label().to_owned(),
+            path: file.path.display().to_string(),
+            text: file.text,
+            exists: file.exists,
+        }
+    }
+}
+
+fn parse_scope(scope: &str) -> Result<SettingsScope, String> {
+    SettingsScope::from_label(scope).ok_or_else(|| format!("unknown settings scope {scope}"))
+}
+
+/// True when two paths name the same file, resolving symlinks
+/// and relative spellings where the filesystem allows.
+fn same_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Refuses a direct settings write over the open document: that
+/// document's journal owns its text, and an external replacement
+/// would strand unsaved edits. The frontend edits the open
+/// settings document through the editor instead.
+fn refuse_if_open(state: &State<'_, EditorState>, target: &Path) -> Result<(), String> {
+    let guard = state
+        .document
+        .lock()
+        .map_err(|_| "editor state lock poisoned".to_owned())?;
+    if let Some(document) = guard.as_ref() {
+        if same_path(document.path(), target) {
+            return Err("settings document is open; edit it in the editor".to_owned());
+        }
+    }
+    drop(guard);
+    Ok(())
+}
+
+/// Loads user and workspace settings. The hint is the open
+/// document path, used to find the workspace root. Missing files
+/// load empty; nothing is created.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn load_settings(
+    _state: State<'_, EditorState>,
+    workspace_hint: Option<String>,
+) -> Result<SettingsFilesDto, String> {
+    let hint = workspace_hint.as_deref().map(Path::new);
+    let files = palim_core::load_settings(hint).map_err(|error| error.to_string())?;
+    Ok(SettingsFilesDto {
+        user: files.user.into(),
+        workspace: files.workspace.into(),
+    })
+}
+
+/// Atomically replaces one settings document.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn write_settings(
+    state: State<'_, EditorState>,
+    scope: &str,
+    text: &str,
+    workspace_hint: Option<String>,
+) -> Result<SettingsFileDto, String> {
+    let scope = parse_scope(scope)?;
+    let hint = workspace_hint.as_deref().map(Path::new);
+    let target: PathBuf = match scope {
+        SettingsScope::User => {
+            palim_core::user_settings_path().map_err(|error| error.to_string())?
+        }
+        SettingsScope::Workspace => palim_core::workspace_settings_path(hint),
+    };
+    refuse_if_open(&state, &target)?;
+    palim_core::write_settings(scope, text, hint)
+        .map(SettingsFileDto::from)
+        .map_err(|error| error.to_string())
+}
+
+/// Creates the settings template when missing, so the frontend
+/// can open the document for editing.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn ensure_settings(
+    state: State<'_, EditorState>,
+    scope: &str,
+    workspace_hint: Option<String>,
+) -> Result<SettingsFileDto, String> {
+    let scope = parse_scope(scope)?;
+    let hint = workspace_hint.as_deref().map(Path::new);
+    let target: PathBuf = match scope {
+        SettingsScope::User => {
+            palim_core::user_settings_path().map_err(|error| error.to_string())?
+        }
+        SettingsScope::Workspace => palim_core::workspace_settings_path(hint),
+    };
+    refuse_if_open(&state, &target)?;
+    palim_core::ensure_settings(scope, hint)
+        .map(SettingsFileDto::from)
+        .map_err(|error| error.to_string())
+}
+
 /// Runs the Palim desktop application.
 ///
 /// # Panics
@@ -309,7 +433,10 @@ pub fn run() {
             find,
             set_encoding,
             set_line_ending,
-            replace_all
+            replace_all,
+            load_settings,
+            write_settings,
+            ensure_settings
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Palim");

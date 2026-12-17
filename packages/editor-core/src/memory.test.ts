@@ -116,6 +116,37 @@ describe("memory backend", () => {
     expect(stats.dirty).toBe(true);
   });
 
+  it("loads user and workspace settings documents", async () => {
+    const backend = createMemoryBackend();
+    const files = await backend.loadSettings("palim/welcome.md");
+    expect(files.user.path).toBe("~/.palim/settings.json");
+    expect(files.workspace.path).toBe("palim/.palim/settings.json");
+    expect(files.user.text).toContain('"keyBindings"');
+    expect(files.workspace.text).toContain("override");
+  });
+
+  it("writes settings and opens them as scoped documents", async () => {
+    const backend = createMemoryBackend();
+    const written = await backend.writeSettings(
+      "workspace",
+      '{ "keyBindings": [{ "command": "save", "keys": "ctrl+w" }] }',
+      "palim/welcome.md",
+    );
+    expect(written.exists).toBe(true);
+    const opened = await backend.open(written.path);
+    expect(opened.path).toBe("palim/.palim/settings.json");
+    expect(backend.docs.map((doc) => doc.name)).toContain(
+      "settings.json (Workspace)",
+    );
+    expect((await backend.getLines(0, 1))[0]).toContain("ctrl+w");
+
+    /* Editing then saving the settings document persists it. */
+    await backend.insert(0, 0, "// edited\n");
+    await backend.save();
+    const reloaded = await backend.loadSettings("palim/welcome.md");
+    expect(reloaded.workspace.text).toContain("// edited");
+  });
+
   it("keeps documents independent across activate and open", async () => {
     const backend = createMemoryBackend();
     await backend.insert(0, 0, "edited ");

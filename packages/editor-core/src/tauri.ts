@@ -8,6 +8,9 @@ import type {
   EncodingMode,
   Match,
   ReplaceResult,
+  SettingsFile,
+  SettingsFiles,
+  SettingsScope,
   Stats,
 } from "./types";
 
@@ -75,5 +78,20 @@ export function createTauriBackend(): TauriBackend {
       invoke<Stats>("set_line_ending", { lineEnding }),
     replaceAll: (query: string, replacement: string) =>
       invoke<ReplaceResult>("replace_all", { query, replacement }),
+    loadSettings: (workspaceHint?: string) =>
+      invoke<SettingsFiles>("load_settings", {
+        workspaceHint: workspaceHint ?? null,
+      }),
+    writeSettings: (scope: SettingsScope, text: string, workspaceHint?: string) =>
+      invoke<SettingsFile>("write_settings", {
+        scope,
+        text,
+        workspaceHint: workspaceHint ?? null,
+      }),
+    ensureSettings: (scope: SettingsScope, workspaceHint?: string) =>
+      invoke<SettingsFile>("ensure_settings", {
+        scope,
+        workspaceHint: workspaceHint ?? null,
+      }),
   };
 }
