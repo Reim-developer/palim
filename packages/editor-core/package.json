@@ -1,4 +1,7 @@
 {
+    "dependencies": {
+        "@palim/settings": "workspace:*"
+    },
     "exports": {
         ".": "./src/index.ts"
     },

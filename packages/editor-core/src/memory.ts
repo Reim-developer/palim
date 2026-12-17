@@ -9,6 +9,8 @@
  * tabs behave identically, only durability differs, and the
  * status bar says so. */
 
+import { SETTINGS_TEMPLATE } from "@palim/settings";
+
 import { FIND_LIMIT } from "./types";
 import type {
   Backend,
@@ -104,19 +106,6 @@ export const SAMPLE_DOCS: SampleDoc[] = [
  * files through the Rust core instead. */
 
 export const USER_SETTINGS_PATH = "~/.palim/settings.json";
-
-const SETTINGS_TEMPLATE = `{
-    // Palim settings (JSONC: comments and trailing commas allowed).
-    // Workspace settings override user settings.
-    "editor": {
-        "tabSize": 4,
-        "insertSpaces": true,
-    },
-    "keyBindings": [
-        // { "command": "palette", "keys": "ctrl+k" },
-    ],
-}
-`;
 
 const WORKSPACE_SETTINGS_SEED = `{
     // Workspace settings: these override ~/.palim/settings.json
