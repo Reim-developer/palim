@@ -27,8 +27,10 @@ export interface Stats {
   dirty: boolean;
   recovered_transactions: number;
   torn_tail: boolean;
-  can_undo: boolean;
-  can_redo: boolean;
+  /** Undo steps available; zero means undo is unavailable. */
+  undo_depth: number;
+  /** Redo steps available; zero means redo is unavailable. */
+  redo_depth: number;
   encoding: string;
   detection: string;
   decode_errors: boolean;

@@ -27,8 +27,8 @@ export interface StatsView {
   dirty: boolean;
   recoveredTransactions: number;
   tornTail: boolean;
-  canUndo: boolean;
-  canRedo: boolean;
+  undoDepth: number;
+  redoDepth: number;
   encoding: string;
   detection: string;
   decodeErrors: boolean;
@@ -47,8 +47,8 @@ export function normalizeStats(stats: Stats): StatsView {
     dirty: stats.dirty,
     recoveredTransactions: stats.recovered_transactions,
     tornTail: stats.torn_tail,
-    canUndo: stats.can_undo,
-    canRedo: stats.can_redo,
+    undoDepth: stats.undo_depth,
+    redoDepth: stats.redo_depth,
     encoding: stats.encoding || "UTF-8",
     detection: stats.detection,
     decodeErrors: stats.decode_errors,

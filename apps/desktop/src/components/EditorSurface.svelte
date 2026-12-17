@@ -193,7 +193,7 @@
           class="icon-btn small"
           title="Undo ({keyBindings.hintFor('undo')})"
           aria-label="Undo"
-          disabled={!editor.stats?.canUndo}
+          disabled={!editor.stats || editor.stats.undoDepth === 0}
           onclick={() => void editor.undo()}
         >
           <Icon name="undo" />
@@ -202,7 +202,7 @@
           class="icon-btn small"
           title="Redo ({keyBindings.hintFor('redo')})"
           aria-label="Redo"
-          disabled={!editor.stats?.canRedo}
+          disabled={!editor.stats || editor.stats.redoDepth === 0}
           onclick={() => void editor.redo()}
         >
           <Icon name="redo" />

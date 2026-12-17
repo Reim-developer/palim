@@ -22,7 +22,7 @@ and an append-only add buffer.
 | `prepare_insert`, `prepare_delete` | Validate and build an `Edit` without applying it, for write-ahead journaling |
 | `apply_recorded(edit)`, `apply_transaction(edits)` | Apply prepared edits as one undo step |
 | `begin_transaction`, `commit_transaction` | Group subsequent edits into one undo step |
-| `undo()`, `redo()`, `can_undo()`, `can_redo()` | Transactional undo and redo |
+| `undo()`, `redo()`, `can_undo()`, `can_redo()`, `undo_depth()`, `redo_depth()` | Transactional undo and redo, with available step counts |
 | `peek_undo()`, `peek_redo()` | Effective edits an undo or redo would apply, without applying them |
 | `bytes_range(range)`, `text_range(range)`, `text()` | Materialize a range or the whole document |
 | `write_to(writer)` | Stream the document piece by piece |

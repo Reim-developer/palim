@@ -108,14 +108,14 @@
           {
             label: "Undo",
             hint: hint("undo"),
-            disabled: !editor.stats?.canUndo,
+            disabled: !editor.stats || editor.stats.undoDepth === 0,
             refocusEditor: true,
             run: () => editor.undo(),
           },
           {
             label: "Redo",
             hint: hint("redo"),
-            disabled: !editor.stats?.canRedo,
+            disabled: !editor.stats || editor.stats.redoDepth === 0,
             refocusEditor: true,
             run: () => editor.redo(),
           },

@@ -28,7 +28,7 @@ describe("memory backend", () => {
     const stats = await backend.open("palim/welcome.md");
     expect(stats.path).toBe("palim/welcome.md");
     expect(stats.dirty).toBe(false);
-    expect(stats.can_undo).toBe(false);
+    expect(stats.undo_depth).toBe(0);
     expect(stats.encoding).toBe("UTF-8");
     expect(stats.line_ending).toBe("LF");
     expect(stats.lines).toBe(SAMPLE_DOCS[0]?.text.split("\n").length);
@@ -64,16 +64,16 @@ describe("memory backend", () => {
     await backend.insert(firstId(backend), 0, 3, "d");
     expect(await backend.getLines(firstId(backend), 0, 1)).toEqual(["abcd"]);
     let stats = await backend.undo(firstId(backend));
-    expect(stats.can_redo).toBe(true);
+    expect(stats.redo_depth).toBe(1);
     expect(await backend.getLines(firstId(backend), 0, 1)).toEqual(["abc"]);
     stats = await backend.redo(firstId(backend));
-    expect(stats.can_undo).toBe(true);
+    expect(stats.undo_depth).toBe(1);
     expect(await backend.getLines(firstId(backend), 0, 1)).toEqual(["abcd"]);
     /* A fresh edit clears the redo stack. */
     await backend.undo(firstId(backend));
     await backend.insert(firstId(backend), 0, 0, "z");
     stats = await backend.redo(firstId(backend));
-    expect(stats.can_redo).toBe(false);
+    expect(stats.redo_depth).toBe(0);
     expect(await backend.getLines(firstId(backend), 0, 1)).toEqual(["zabc"]);
   });
 

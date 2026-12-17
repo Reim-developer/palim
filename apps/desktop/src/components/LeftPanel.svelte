@@ -206,16 +206,30 @@
   </section>
 
   <section class="panel-body" hidden={editor.panel !== "layers"}>
-    <!-- History as strata: newest layer on top. -->
+    <!-- History as strata, with the real step counts behind
+         undo and redo. -->
     <div class="strata">
       {#if !editor.stats}
         <div class="stratum empty">no document</div>
       {:else}
         <div class="stratum top">current sheet</div>
-        <div class="stratum" class:mid={editor.stats.canUndo} class:empty={!editor.stats.canUndo}>
-          {editor.stats.canUndo ? "undo history" : "undo history empty"}
+        <div
+          class="stratum"
+          class:mid={editor.stats.undoDepth > 0}
+          class:empty={editor.stats.undoDepth === 0}
+        >
+          {editor.stats.undoDepth} undo step{editor.stats.undoDepth === 1
+            ? ""
+            : "s"}
         </div>
-        <div class="stratum low">original</div>
+        <div
+          class="stratum low"
+          class:empty={editor.stats.redoDepth === 0}
+        >
+          {editor.stats.redoDepth} redo step{editor.stats.redoDepth === 1
+            ? ""
+            : "s"}
+        </div>
       {/if}
     </div>
   </section>

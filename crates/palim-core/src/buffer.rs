@@ -380,6 +380,18 @@ impl PieceTable {
         !self.redo_stack.is_empty()
     }
 
+    /// Number of undo steps currently available.
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of redo steps currently available.
+    #[must_use]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
     fn apply(&mut self, edit: &Edit) {
         match edit {
             Edit::Insert { position, text } => self.apply_insert(*position, text),
@@ -621,9 +633,13 @@ mod tests {
         table.insert(5, ",").unwrap();
         table.delete(0..1).unwrap();
         assert_eq!(table.text().unwrap(), "ello, world");
+        assert_eq!(table.undo_depth(), 2);
+        assert_eq!(table.redo_depth(), 0);
         assert!(table.undo());
         assert!(table.undo());
         assert_eq!(table.text().unwrap(), "hello world");
+        assert_eq!(table.undo_depth(), 0);
+        assert_eq!(table.redo_depth(), 2);
         assert!(table.redo());
         assert_eq!(table.text().unwrap(), "hello, world");
     }
