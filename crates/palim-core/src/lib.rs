@@ -1,0 +1,30 @@
+#![deny(clippy::pedantic, clippy::all, clippy::nursery, clippy::perf)]
+//! Palim core: a piece-table text engine over a memory-mapped original
+//! buffer, with transactional undo and a durable write-ahead journal.
+//!
+//! The design goal is that text is never lost: every edit is appended to
+//! an on-disk journal and flushed before it is applied in memory, a torn
+//! journal tail is detected by checksum and ignored on recovery, and
+//! saving replaces the file atomically.
+//!
+//! # Example
+//!
+//! ```
+//! use palim_core::PieceTable;
+//!
+//! let mut table = PieceTable::from_text("hello");
+//! table.insert(5, " world").unwrap();
+//! assert_eq!(table.text().unwrap(), "hello world");
+//! table.undo();
+//! assert_eq!(table.text().unwrap(), "hello");
+//! ```
+
+mod buffer;
+mod document;
+mod error;
+mod journal;
+
+pub use buffer::{Edit, PieceTable};
+pub use document::{Document, Recovery};
+pub use error::{Error, Result};
+pub use journal::{Journal, Replay};
