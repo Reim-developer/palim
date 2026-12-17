@@ -38,13 +38,43 @@ function captureClass(name: string): string {
 }
 
 /* Tree-sitter columns are UTF-8 byte offsets; editor columns
- * count characters. Convert per line, cached by the caller. */
-function byteToChar(line: string, byteColumn: number): number {
+ * count characters. ASCII lines (the common case) convert by
+ * identity; other lines encode once and cache the byte offset
+ * of every character, instead of re-encoding the line for
+ * every capture. */
+const encoder = new TextEncoder();
+function byteOffsets(line: string): number[] | null {
+  let ascii = true;
+  for (let index = 0; index < line.length; index += 1) {
+    if (line.charCodeAt(index) > 0x7f) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) return null;
+  const offsets = [0];
+  let bytes = 0;
+  for (const char of line) {
+    bytes += encoder.encode(char).length;
+    offsets.push(bytes);
+  }
+  return offsets;
+}
+function byteToChar(
+  offsets: number[] | null,
+  lineLength: number,
+  byteColumn: number,
+): number {
   if (byteColumn <= 0) return 0;
-  const bytes = new TextEncoder().encode(line);
-  if (byteColumn >= bytes.length) return Array.from(line).length;
-  return Array.from(new TextDecoder().decode(bytes.slice(0, byteColumn)))
-    .length;
+  if (!offsets) return Math.min(byteColumn, lineLength);
+  let low = 0;
+  let high = offsets.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if ((offsets[mid] ?? 0) <= byteColumn) low = mid;
+    else high = mid - 1;
+  }
+  return low;
 }
 
 /**
@@ -68,23 +98,26 @@ export async function highlightLines(
       size: number;
     }
     const spans: Span[] = [];
+    const offsetsByLine = lines.map(byteOffsets);
+    const lengths = lines.map((line) => Array.from(line).length);
     for (const capture of query.captures(tree.rootNode)) {
       const className = captureClass(capture.name);
       if (!className) continue;
       const { startPosition: start, endPosition: end } = capture.node;
       const size = capture.node.endIndex - capture.node.startIndex;
       for (let line = start.row; line <= end.row; line += 1) {
-        const text = lines[line] ?? "";
-        spans.push({
+          spans.push({
           line,
           size,
           className,
           start:
-            line === start.row ? byteToChar(text, start.column) : 0,
+            line === start.row
+              ? byteToChar(offsetsByLine[line] ?? null, lengths[line] ?? 0, start.column)
+              : 0,
           end:
             line === end.row
-              ? byteToChar(text, end.column)
-              : Array.from(text).length,
+              ? byteToChar(offsetsByLine[line] ?? null, lengths[line] ?? 0, end.column)
+              : (lengths[line] ?? 0),
         });
       }
     }

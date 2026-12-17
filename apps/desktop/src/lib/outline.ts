@@ -72,27 +72,34 @@ export async function extractOutline(
       });
     }
     found.sort((a, b) => a.line - b.line || a.column - b.column);
-    const seen = new Set<string>();
+    /* Containment nesting with a stack sweep: entries arrive
+     * in source order, so the open containers of each entry
+     * are exactly the stack after popping closed ones. The
+     * previous filter-and-sort per entry was O(n^2) in both
+     * time and allocations on symbol-dense files. */
     const entries: OutlineEntry[] = [];
+    const stack: Found[] = [];
+    let previousKey = "";
     for (const entry of found) {
       const key = `${entry.line}:${entry.column}:${entry.label}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const parents = found.filter(
-        (other) =>
-          other !== entry &&
-          (other.line < entry.line ||
-            (other.line === entry.line && other.column < entry.column)) &&
-          (other.endLine > entry.endLine ||
-            (other.endLine === entry.endLine &&
-              other.endColumn >= entry.endColumn)),
-      );
-      const parent = parents.sort(
-        (a, b) => b.line - a.line || b.column - a.column,
-      )[0];
+      if (key === previousKey) continue;
+      previousKey = key;
+      while (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (
+          top &&
+          (top.endLine > entry.endLine ||
+            (top.endLine === entry.endLine &&
+              top.endColumn >= entry.endColumn))
+        ) {
+          break;
+        }
+        stack.pop();
+      }
+      const parent = stack[stack.length - 1];
       entries.push({
         line: entry.line,
-        level: clamp(1 + parents.length, 1, 6),
+        level: clamp(1 + stack.length, 1, 6),
         /* Python tags call every def a function; a def whose
          * immediate container is a type is a method. */
         kind:
@@ -102,6 +109,7 @@ export async function extractOutline(
             : entry.kind,
         label: entry.label,
       });
+      stack.push(entry);
     }
     return entries;
   } finally {
