@@ -68,6 +68,7 @@ pub fn run() {
             commands::search::get_filtered_lines,
             commands::search::row_of_line,
             commands::search::poll_tail,
+            commands::search::search_folder,
             commands::files::pick_open_file,
             commands::files::pick_save_file,
             commands::files::pick_open_directory,
