@@ -39,6 +39,11 @@ unsaved state.
   system trash, reveal in the file manager, and tab drag
   reorder. Renames and moves carry unsaved edits and their
   journals along.
+- Search in folder (Ctrl+Shift+F): literal search across the
+  workspace in the Rust backend, respecting ignore files,
+  with match-case and whole-word toggles, results grouped by
+  file, and Find in Folder scoping from the tree. Unsaved
+  edits are searched from memory.
 - Encoding detection and conversion: UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR, plus
   LF/CRLF conversion.

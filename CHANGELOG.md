@@ -116,3 +116,15 @@
   root and Open editors section, file icons colored by
   language, symlink marks, hover-revealed panel actions, and
   a one-line "No folder opened" empty state.
+- Search in folder: Ctrl+Shift+F (Space S in Normal mode)
+  searches the workspace literally from the Rust backend,
+  walking with the ignore crate so gitignore, ignore files,
+  and global excludes apply, matching with memmem, and
+  transcoding non-UTF-8 files before searching. Match-case
+  and whole-word toggles, results grouped by file with
+  highlighted previews and true totals past the 2,000-match
+  cap, dirty documents searched from memory, and Find in
+  Folder scoping from the tree context menu. The preview
+  searches its virtual tree under the same contract, with
+  gitignore semantics from the ignore package. Focus mode
+  moves to Ctrl+Alt+F.
