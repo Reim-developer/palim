@@ -208,8 +208,15 @@
       58,
       String(editor.stats?.lines ?? 1).length * 8 + 22,
     );
+    const diagnosticsOffset =
+      editor.diagnostics.length > 0
+        ? 22 + Math.min(4, editor.diagnostics.length) * 20
+        : 0;
     return {
-      top: 74 + (row === -1 ? 0 : (row + 1) * LINE_HEIGHT),
+      top:
+        79 +
+        diagnosticsOffset +
+        (row === -1 ? 0 : (row + 1) * LINE_HEIGHT),
       left: clamp(
         gutter + pos.column * measureCharWidth() - scrollX,
         8,
@@ -606,6 +613,55 @@
         {/if}
       </div>
     </div>
+    {#if editor.completion && editor.stats}
+      {@const anchor = popupAnchor(editor.completion)}
+      <div
+        class="completion-popup"
+        role="listbox"
+        aria-label="Completions"
+        style:top="{anchor.top}px"
+        style:left="{anchor.left}px"
+      >
+        {#each editor.completion.items.slice(0, 12) as item, index}
+          <button
+            type="button"
+            class="completion-row"
+            class:selected={index === editor.completion.index}
+            role="option"
+            aria-selected={index === editor.completion.index}
+            onmousedown={(event) => {
+              event.preventDefault();
+              if (editor.completion) editor.completion.index = index;
+              void editor.acceptCompletion().then(focusEditor);
+            }}
+          >
+            <span class="completion-label">{item.label}</span>
+            {#if item.kind}<span class="completion-kind">{item.kind}</span>{/if}
+            {#if item.detail}
+              <span class="completion-detail" title={item.detail}>{item.detail}</span>
+            {/if}
+          </button>
+        {/each}
+        {#if editor.completion.items.length > 12}
+          <span class="completion-more">
+            +{editor.completion.items.length - 12} more, keep typing to narrow
+          </span>
+        {/if}
+      </div>
+    {/if}
+
+    {#if editor.hover && editor.stats && !editor.completion}
+      {@const anchor = popupAnchor(editor.hover)}
+      <div
+        class="hover-popup"
+        role="tooltip"
+        style:top="{anchor.top}px"
+        style:left="{anchor.left}px"
+      >
+        <pre>{editor.hover.text}</pre>
+      </div>
+    {/if}
+
   </div>
     {#if editor.filterOpen && editor.stats}
       <div class="find-bar" role="search" aria-label="Filter lines">
@@ -701,55 +757,6 @@
             >Replace all</button>
           </div>
         {/if}
-      </div>
-    {/if}
-
-    {#if editor.completion && editor.stats}
-      {@const anchor = popupAnchor(editor.completion)}
-      <div
-        class="completion-popup"
-        role="listbox"
-        aria-label="Completions"
-        style:top="{anchor.top}px"
-        style:left="{anchor.left}px"
-      >
-        {#each editor.completion.items.slice(0, 12) as item, index}
-          <button
-            type="button"
-            class="completion-row"
-            class:selected={index === editor.completion.index}
-            role="option"
-            aria-selected={index === editor.completion.index}
-            onmousedown={(event) => {
-              event.preventDefault();
-              if (editor.completion) editor.completion.index = index;
-              void editor.acceptCompletion().then(focusEditor);
-            }}
-          >
-            <span class="completion-label">{item.label}</span>
-            {#if item.kind}<span class="completion-kind">{item.kind}</span>{/if}
-            {#if item.detail}
-              <span class="completion-detail" title={item.detail}>{item.detail}</span>
-            {/if}
-          </button>
-        {/each}
-        {#if editor.completion.items.length > 12}
-          <span class="completion-more">
-            +{editor.completion.items.length - 12} more, keep typing to narrow
-          </span>
-        {/if}
-      </div>
-    {/if}
-
-    {#if editor.hover && editor.stats && !editor.completion}
-      {@const anchor = popupAnchor(editor.hover)}
-      <div
-        class="hover-popup"
-        role="tooltip"
-        style:top="{anchor.top}px"
-        style:left="{anchor.left}px"
-      >
-        <pre>{editor.hover.text}</pre>
       </div>
     {/if}
 
