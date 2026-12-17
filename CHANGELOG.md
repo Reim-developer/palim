@@ -7,7 +7,12 @@
 - Durable write-ahead journal with crash recovery and torn-tail
   detection.
 - Atomic save with journal checkpointing.
-- Tauri desktop application with a virtualized line window.
+- Tauri desktop application with a virtualized line window,
+  Svelte interface, command palette, and Insert/Normal modes.
+- Encoding detection and conversion (UTF-8/16/32, Windows-1252/1258,
+  Shift_JIS, GBK, Big5, EUC-KR) and LF/CRLF conversion on save.
+- Find and replace all as one journaled transaction.
+- Customizable key bindings, persisted in settings.
 - JSONC settings in user (`~/.palim/settings.json`) and workspace
   (`.palim/settings.json`) scopes, with schema diagnostics and a
   synchronized Settings panel.
