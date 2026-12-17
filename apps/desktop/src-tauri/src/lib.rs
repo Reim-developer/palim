@@ -176,10 +176,48 @@ fn save(state: State<'_, EditorState>) -> Result<Stats, String> {
     })
 }
 
+/// One search match, located for the frontend result list.
+#[derive(Serialize)]
+pub struct FindMatch {
+    line: usize,
+    column: usize,
+    offset: usize,
+}
+
+/// Matches returned per search; the panel reports truncation.
+const FIND_LIMIT: usize = 1000;
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn find(state: State<'_, EditorState>, query: &str) -> Result<Vec<usize>, String> {
-    with_document(&state, |document| Ok(document.table().find_all(query)))
+fn find(state: State<'_, EditorState>, query: &str) -> Result<Vec<FindMatch>, String> {
+    with_document(&state, |document| {
+        let offsets = document.table().find_all(query);
+        let mut matches = Vec::new();
+        for offset in offsets.into_iter().take(FIND_LIMIT) {
+            // Binary search the line whose start is the greatest
+            // start not past the match offset.
+            let total = document.table().line_count();
+            let (mut low, mut high) = (0, total);
+            while low + 1 < high {
+                let mid = low + (high - low) / 2;
+                match document.table().line_start(mid) {
+                    Some(start) if start <= offset => low = mid,
+                    _ => high = mid,
+                }
+            }
+            let line_start = document.table().line_start(low).unwrap_or(0);
+            let column = document
+                .table()
+                .text_range(line_start..offset)
+                .map_or(0, |text| text.chars().count());
+            matches.push(FindMatch {
+                line: low,
+                column,
+                offset,
+            });
+        }
+        Ok(matches)
+    })
 }
 
 /// Runs the Palim desktop application.
