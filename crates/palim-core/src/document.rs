@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::buffer::{Edit, PieceTable};
 use crate::encoding::{detect, Detection, LineEnding, TextEncoding};
 use crate::error::{Error, Result};
-use crate::journal::Journal;
+use crate::journal::{BaseFingerprint, Journal};
 
 /// Bytes sampled from the head of a file for encoding detection.
 const DETECTION_SAMPLE: usize = 256 * 1024;
@@ -22,6 +22,9 @@ pub struct Recovery {
     pub transactions: usize,
     /// Whether a torn journal tail was ignored.
     pub torn_tail: bool,
+    /// Whether the journal belonged to different file content and
+    /// was discarded instead of replayed.
+    pub conflict: bool,
 }
 
 /// A text document backed by a piece table and, once it has a
@@ -46,6 +49,8 @@ pub struct Document {
     recovery: Recovery,
     journaled_transactions: usize,
     dirty: bool,
+    exists_on_disk: bool,
+    detection_sampled: bool,
     encoding: TextEncoding,
     detection: Detection,
     decode_errors: bool,
@@ -98,6 +103,8 @@ impl Document {
             recovery: Recovery::default(),
             journaled_transactions: 0,
             dirty: false,
+            exists_on_disk: false,
+            detection_sampled: false,
             encoding: TextEncoding::Utf8,
             detection: Detection::ValidUtf8,
             decode_errors: false,
@@ -110,22 +117,56 @@ impl Document {
         let journal_path = Self::journal_path_for(path);
         let replay = Journal::replay(&journal_path)?;
         let (mut table, encoding, detection, decode_errors) = load(path, forced)?;
-        let transactions = replay.transactions.len();
-        for edits in &replay.transactions {
-            table.apply_transaction(edits);
+        let base = fingerprint(&table, encoding);
+        let conflict = replay
+            .base
+            .as_ref()
+            .is_some_and(|journal_base| *journal_base != base);
+        let mut transactions = 0;
+        let mut torn_tail = replay.torn_tail;
+        if conflict {
+            /* The file changed since journaling: replaying would
+             * corrupt it. Discard the journal and say so. */
+            Journal::reset(&journal_path, &base)?;
+        } else {
+            for (index, edits) in replay.transactions.iter().enumerate() {
+                if !table.validate_transaction(edits) {
+                    torn_tail = true;
+                    let keep = if index == 0 {
+                        replay.header_bytes
+                    } else {
+                        replay.transaction_ends[index - 1]
+                    };
+                    Journal::truncate_to(&journal_path, keep, &base)?;
+                    break;
+                }
+                table.apply_transaction(edits);
+                transactions += 1;
+            }
+            if torn_tail && transactions == replay.transactions.len() {
+                /* Drop the torn bytes so new appends stay
+                 * reachable by the next recovery. */
+                Journal::truncate_to(&journal_path, replay.valid_bytes, &base)?;
+            }
         }
-        let journal = Journal::open(&journal_path)?;
+        let journal = Journal::open(&journal_path, &base)?;
         let line_ending = detect_line_ending(&table);
+        let detection_sampled = forced.is_none()
+            && std::fs::metadata(path)
+                .is_ok_and(|meta| meta.len() > DETECTION_SAMPLE as u64);
         Ok(Self {
             table,
             journal: Some(journal),
             path: Some(path.to_path_buf()),
             recovery: Recovery {
                 transactions,
-                torn_tail: replay.torn_tail,
+                torn_tail,
+                conflict,
             },
             journaled_transactions: transactions,
             dirty: transactions > 0,
+            exists_on_disk: path.exists(),
+            detection_sampled,
             encoding,
             detection,
             decode_errors,
@@ -145,6 +186,26 @@ impl Document {
     #[must_use]
     pub const fn detection(&self) -> Detection {
         self.detection
+    }
+
+    /// Detection basis as a label, naming the sample limit when
+    /// only the head of a large file was examined.
+    #[must_use]
+    pub fn detection_label(&self) -> String {
+        if self.detection_sampled
+            && matches!(self.detection, Detection::ValidUtf8 | Detection::Heuristic)
+        {
+            format!("{} (first 256 KiB sampled)", self.detection.label())
+        } else {
+            self.detection.label().to_owned()
+        }
+    }
+
+    /// Whether the document's path exists on disk. A missing file
+    /// opens empty and clean, but is not saved until written.
+    #[must_use]
+    pub const fn exists_on_disk(&self) -> bool {
+        self.exists_on_disk
     }
 
     /// Whether decoding replaced invalid sequences with U+FFFD.
@@ -179,8 +240,10 @@ impl Document {
         let path = self.path.clone().ok_or(Error::NoPath)?;
         let (table, encoding, detection, decode_errors) = load(&path, Some(encoding))?;
         if let Some(journal) = &mut self.journal {
-            journal.checkpoint()?;
+            journal.checkpoint(&fingerprint(&table, encoding))?;
         }
+        self.exists_on_disk = path.exists();
+        self.detection_sampled = false;
         self.line_ending = detect_line_ending(&table);
         self.saved_line_ending = self.line_ending;
         self.table = table;
@@ -215,6 +278,9 @@ impl Document {
     ///
     /// Returns an I/O error if journaling fails; nothing is applied.
     pub fn replace_all(&mut self, needle: &str, replacement: &str) -> Result<usize> {
+        if needle == replacement {
+            return Ok(0);
+        }
         let positions = self.table.find_all(needle);
         if positions.is_empty() {
             return Ok(0);
@@ -313,6 +379,9 @@ impl Document {
     /// Returns an error if the position is invalid or journaling fails;
     /// on journal failure the edit is not applied.
     pub fn insert(&mut self, position: usize, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
         let edit = self.table.prepare_insert(position, text)?;
         self.journal_append(std::slice::from_ref(&edit))?;
         self.table.apply_recorded(&edit);
@@ -326,6 +395,9 @@ impl Document {
     ///
     /// Returns an error if the range is invalid or journaling fails.
     pub fn delete(&mut self, range: Range<usize>) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
         let edit = self.table.prepare_delete(range)?;
         self.journal_append(std::slice::from_ref(&edit))?;
         self.table.apply_recorded(&edit);
@@ -400,8 +472,9 @@ impl Document {
         let path = self.path.clone().ok_or(Error::NoPath)?;
         self.write_atomically(&path)?;
         if let Some(journal) = &mut self.journal {
-            journal.checkpoint()?;
+            journal.checkpoint(&fingerprint(&self.table, self.encoding))?;
         }
+        self.exists_on_disk = true;
         self.dirty = false;
         self.recovery = Recovery::default();
         self.journaled_transactions = 0;
@@ -426,16 +499,18 @@ impl Document {
             return self.save();
         }
         self.write_atomically(path)?;
-        let mut journal = Journal::open(&Self::journal_path_for(path))?;
-        journal.checkpoint()?;
+        let base = fingerprint(&self.table, self.encoding);
+        Journal::reset(&Self::journal_path_for(path), &base)?;
+        let journal = Journal::open(&Self::journal_path_for(path), &base)?;
         if let Some(old) = &mut self.journal {
             // Best effort: the content is saved; a leftover old
             // journal would only offer recovery of edits that are
             // no longer unsaved.
-            let _ = old.checkpoint();
+            let _ = old.checkpoint_keep_header();
         }
         self.journal = Some(journal);
         self.path = Some(path.to_path_buf());
+        self.exists_on_disk = true;
         self.dirty = false;
         self.recovery = Recovery::default();
         self.journaled_transactions = 0;
@@ -453,7 +528,7 @@ impl Document {
     /// Returns an I/O error if the journal cannot be checkpointed.
     pub fn discard_journal(&mut self) -> Result<()> {
         if let Some(journal) = &mut self.journal {
-            journal.checkpoint()?;
+            journal.checkpoint_keep_header()?;
         }
         self.journaled_transactions = 0;
         Ok(())
@@ -505,6 +580,17 @@ impl Document {
         sync_directory(&directory)?;
         Ok(())
     }
+}
+
+/// Base identity of a decoded document for its journal header.
+fn fingerprint(table: &PieceTable, encoding: TextEncoding) -> BaseFingerprint {
+    let len = table.len();
+    let sample = len.min(64 * 1024);
+    let head = table.bytes_range(0..sample).unwrap_or_default();
+    let tail = table
+        .bytes_range(len.saturating_sub(sample)..len)
+        .unwrap_or_default();
+    BaseFingerprint::of_text(len, &head, &tail, encoding.label())
 }
 
 /// Loads a file into a piece table of UTF-8 text. Plain UTF-8

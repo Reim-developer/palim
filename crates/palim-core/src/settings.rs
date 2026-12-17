@@ -17,6 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
+use crate::journal::BaseFingerprint;
 use crate::{Document, Error, Journal, PieceTable, Result};
 
 /// Which settings document an operation addresses.
@@ -62,6 +63,8 @@ pub struct SettingsFile {
     pub text: String,
     /// Whether the file exists on disk.
     pub exists: bool,
+    /// Whether `text` includes journaled edits not yet saved.
+    pub recovered: bool,
 }
 
 /// Both settings documents, user first.
@@ -111,15 +114,17 @@ pub fn user_settings_path() -> Result<PathBuf> {
 /// the nearest one wins. When none exists, the path is
 /// `<document directory>/.palim/settings.json` (not created). A
 /// hint that is itself a workspace settings file resolves to
-/// itself. Without a hint, the current directory is the workspace.
+/// itself, unless it is the user file: the user document is never
+/// also the workspace document. Without a hint there is no
+/// workspace; the proposed path stays relative and uncreated.
 #[must_use]
 pub fn workspace_settings_path(hint: Option<&Path>) -> PathBuf {
     let Some(hint) = hint else {
-        return env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".palim")
-            .join("settings.json");
+        return PathBuf::from(".palim").join("settings.json");
     };
+    if user_settings_path().is_ok_and(|user| user == hint) {
+        return PathBuf::from(".palim").join("settings.json");
+    }
     if is_workspace_settings_path(hint) {
         return hint.to_path_buf();
     }
@@ -128,9 +133,10 @@ pub fn workspace_settings_path(hint: Option<&Path>) -> PathBuf {
     } else {
         hint.parent().unwrap_or_else(|| Path::new("."))
     };
+    let user = user_settings_path().ok();
     for ancestor in start.ancestors() {
         let candidate = ancestor.join(".palim").join("settings.json");
-        if candidate.is_file() {
+        if candidate.is_file() && user.as_ref() != Some(&candidate) {
             return candidate;
         }
     }
@@ -151,18 +157,29 @@ pub fn is_workspace_settings_path(path: &Path) -> bool {
 
 fn load_file(scope: SettingsScope, path: PathBuf) -> Result<SettingsFile> {
     match fs::read_to_string(&path) {
-        Ok(text) => Ok(SettingsFile {
-            scope,
-            text: recover_journaled(&path, text)?,
-            path,
-            exists: true,
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SettingsFile {
-            scope,
-            path,
-            text: String::new(),
-            exists: false,
-        }),
+        Ok(text) => {
+            let (text, recovered) = recover_journaled(&path, text)?;
+            Ok(SettingsFile {
+                scope,
+                text,
+                path,
+                exists: true,
+                recovered,
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            /* A journal without its file still holds unsaved
+             * edits against an empty base; surface them as
+             * recovered instead of claiming absence. */
+            let (text, recovered) = recover_journaled(&path, String::new())?;
+            Ok(SettingsFile {
+                scope,
+                path,
+                text,
+                exists: false,
+                recovered,
+            })
+        }
         Err(error) => Err(Error::Io(error)),
     }
 }
@@ -172,16 +189,34 @@ fn load_file(scope: SettingsScope, path: PathBuf) -> Result<SettingsFile> {
 /// saved still apply after a restart, exactly as reopening the
 /// document would restore them. Replay is read-only: no journal
 /// file is created for a settings document never edited.
-fn recover_journaled(path: &Path, text: String) -> Result<String> {
+fn recover_journaled(path: &Path, text: String) -> Result<(String, bool)> {
     let replay = Journal::replay(&Document::journal_path_for(path))?;
     if replay.transactions.is_empty() {
-        return Ok(text);
+        return Ok((text, false));
+    }
+    let base = text_fingerprint(&text);
+    if replay.base.as_ref().is_some_and(|journal| *journal != base) {
+        return Ok((text, false));
     }
     let mut table = PieceTable::from_text(&text);
+    let mut recovered = false;
     for edits in &replay.transactions {
+        if !table.validate_transaction(edits) {
+            break;
+        }
         table.apply_transaction(edits);
+        recovered = true;
     }
-    table.text()
+    Ok((table.text()?, recovered))
+}
+
+fn text_fingerprint(text: &str) -> BaseFingerprint {
+    BaseFingerprint::of_text(
+        text.len(),
+        &text.as_bytes()[..text.len().min(64 * 1024)],
+        &text.as_bytes()[text.len().saturating_sub(64 * 1024)..],
+        "UTF-8",
+    )
 }
 
 /// Loads both settings documents. Missing files load as empty;
@@ -226,11 +261,18 @@ pub fn write_settings(
 ) -> Result<SettingsFile> {
     let path = settings_path(scope, workspace_hint)?;
     write_atomically(&path, text)?;
+    /* The written text supersedes any journaled edits; leaving
+     * the journal would resurrect them on the next load. */
+    let journal_path = Document::journal_path_for(&path);
+    if journal_path.exists() {
+        Journal::reset(&journal_path, &text_fingerprint(text))?;
+    }
     Ok(SettingsFile {
         scope,
         path,
         text: text.to_owned(),
         exists: true,
+        recovered: false,
     })
 }
 
@@ -249,6 +291,9 @@ pub fn ensure_settings(
     let existing = load_file(scope, path)?;
     if existing.exists {
         return Ok(existing);
+    }
+    if existing.recovered {
+        return write_settings(scope, &existing.text, workspace_hint);
     }
     write_settings(scope, SETTINGS_TEMPLATE, workspace_hint)
 }

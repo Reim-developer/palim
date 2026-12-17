@@ -6,3 +6,9 @@ mod torn_journal_tail;
 
 #[path = "regressions/002_TrailingNewlineLines.rs"]
 mod trailing_newline_lines;
+
+#[path = "regressions/003_TornTailFutureRecovery.rs"]
+mod torn_tail_future_recovery;
+
+#[path = "regressions/004_JournalBaseConflict.rs"]
+mod journal_base_conflict;

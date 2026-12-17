@@ -6,6 +6,54 @@ use crate::buffer::Edit;
 use crate::error::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"PALMJRN1";
+const MAGIC_V2: &[u8; 8] = b"PALMJRN2";
+
+/// Identity of the document state a journal's edits apply to:
+/// decoded-text length, a hash of its head and tail, and the
+/// encoding it was decoded with. Recovery refuses to replay onto
+/// a different base instead of corrupting the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseFingerprint {
+    /// Decoded text length in bytes.
+    pub len: u64,
+    /// FNV-1a hash of the length and head/tail samples.
+    pub hash: u64,
+    /// Encoding label the base was decoded with.
+    pub encoding: String,
+}
+
+impl BaseFingerprint {
+    /// Fingerprints decoded text from its head and tail samples
+    /// (each up to 64 KiB), so huge documents are not hashed whole.
+    #[must_use]
+    pub fn of_text(len: usize, head: &[u8], tail: &[u8], encoding: &str) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&(len as u64).to_le_bytes());
+        mix(head);
+        mix(tail);
+        Self {
+            len: len as u64,
+            hash,
+            encoding: encoding.to_owned(),
+        }
+    }
+
+    fn header(&self) -> Vec<u8> {
+        let mut header = Vec::with_capacity(8 + 8 + 8 + 1 + self.encoding.len());
+        header.extend_from_slice(MAGIC_V2);
+        header.extend_from_slice(&self.len.to_le_bytes());
+        header.extend_from_slice(&self.hash.to_le_bytes());
+        header.push(u8::try_from(self.encoding.len()).unwrap_or(0));
+        header.extend_from_slice(self.encoding.as_bytes());
+        header
+    }
+}
 const MAX_RECORD: u32 = 256 * 1024 * 1024;
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -103,10 +151,17 @@ fn decode_transaction(payload: &[u8]) -> Option<Vec<Edit>> {
 pub struct Replay {
     /// Valid transactions, in append order.
     pub transactions: Vec<Vec<Edit>>,
+    /// Byte offset just past each transaction, for truncating a
+    /// prefix that fails validation against the document.
+    pub transaction_ends: Vec<u64>,
     /// Bytes of valid journal prefix.
     pub valid_bytes: u64,
+    /// Bytes of journal header (the empty-journal size).
+    pub header_bytes: u64,
     /// Whether a torn or corrupt tail was found and ignored.
     pub torn_tail: bool,
+    /// Base the edits apply to; `None` for a legacy v1 journal.
+    pub base: Option<BaseFingerprint>,
 }
 
 /// An append-only, checksummed, write-ahead edit journal.
@@ -120,6 +175,7 @@ pub struct Replay {
 pub struct Journal {
     file: File,
     path: PathBuf,
+    header_bytes: u64,
 }
 
 impl Journal {
@@ -128,20 +184,60 @@ impl Journal {
     /// # Errors
     ///
     /// Returns an I/O error if the file cannot be opened or written.
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, base: &BaseFingerprint) -> Result<Self> {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(path)?;
-        if file.metadata()?.len() == 0 {
-            file.write_all(MAGIC)?;
+        let existing = file.metadata()?.len();
+        let header_bytes = if existing == 0 {
+            let header = base.header();
+            file.write_all(&header)?;
             file.sync_data()?;
-        }
+            header.len() as u64
+        } else {
+            Self::replay(path)?.header_bytes
+        };
         Ok(Self {
             file,
             path: path.to_path_buf(),
+            header_bytes,
         })
+    }
+
+    /// Truncates the journal to `valid_bytes`, dropping a torn
+    /// tail so later appends stay reachable by recovery. A
+    /// `valid_bytes` of zero (bad magic) rewrites the header.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the journal cannot be truncated.
+    pub fn truncate_to(path: &Path, valid_bytes: u64, base: &BaseFingerprint) -> Result<()> {
+        if valid_bytes == 0 {
+            return Self::reset(path, base);
+        }
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(valid_bytes)?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    /// Rewrites the journal as an empty one for `base`, discarding
+    /// every recorded transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the journal cannot be written.
+    pub fn reset(path: &Path, base: &BaseFingerprint) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(&base.header())?;
+        file.sync_data()?;
+        Ok(())
     }
 
     /// Path of the journal file.
@@ -180,8 +276,25 @@ impl Journal {
     /// # Errors
     ///
     /// Returns an I/O error if truncation or flushing fails.
-    pub fn checkpoint(&mut self) -> Result<()> {
-        self.file.set_len(MAGIC.len() as u64)?;
+    pub fn checkpoint(&mut self, base: &BaseFingerprint) -> Result<()> {
+        let header = base.header();
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&header)?;
+        self.file.sync_data()?;
+        self.header_bytes = header.len() as u64;
+        Ok(())
+    }
+
+    /// Truncates back to the existing header, keeping its base.
+    /// Used when the document moves away and this journal's base
+    /// file is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if truncation or flushing fails.
+    pub fn checkpoint_keep_header(&mut self) -> Result<()> {
+        self.file.set_len(self.header_bytes)?;
         self.file.seek(SeekFrom::End(0))?;
         self.file.sync_data()?;
         Ok(())
@@ -208,15 +321,37 @@ impl Journal {
         if bytes.is_empty() {
             return Ok(Replay::default());
         }
-        if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
-            return Ok(Replay {
-                transactions: Vec::new(),
-                valid_bytes: 0,
-                torn_tail: true,
-            });
+        let bad_magic = Replay {
+            torn_tail: true,
+            ..Replay::default()
+        };
+        if bytes.len() < MAGIC.len() {
+            return Ok(bad_magic);
         }
-        let mut offset = MAGIC.len();
+        let (mut offset, base) = if &bytes[..MAGIC.len()] == MAGIC {
+            (MAGIC.len(), None)
+        } else if &bytes[..MAGIC_V2.len()] == MAGIC_V2 {
+            let mut reader = Reader {
+                bytes: &bytes,
+                offset: MAGIC_V2.len(),
+            };
+            let parsed = (|| {
+                let len = reader.u64()?;
+                let hash = reader.u64()?;
+                let encoding_len = usize::from(reader.u8()?);
+                let encoding = String::from_utf8(reader.take(encoding_len)?.to_vec()).ok()?;
+                Some((reader.offset, BaseFingerprint { len, hash, encoding }))
+            })();
+            match parsed {
+                Some((offset, base)) => (offset, Some(base)),
+                None => return Ok(bad_magic),
+            }
+        } else {
+            return Ok(bad_magic);
+        };
+        let header_bytes = offset as u64;
         let mut transactions = Vec::new();
+        let mut transaction_ends = Vec::new();
         let mut torn_tail = false;
         loop {
             if offset == bytes.len() {
@@ -248,11 +383,15 @@ impl Journal {
             };
             transactions.push(edits);
             offset = payload_end;
+            transaction_ends.push(offset as u64);
         }
         Ok(Replay {
             transactions,
+            transaction_ends,
             valid_bytes: offset as u64,
+            header_bytes,
             torn_tail,
+            base,
         })
     }
 }
@@ -269,7 +408,8 @@ mod tests {
     fn append_and_replay_round_trip() {
         let path = temp_path("round-trip");
         let _ = std::fs::remove_file(&path);
-        let mut journal = Journal::open(&path).unwrap();
+        let base = BaseFingerprint::of_text(0, b"", b"", "UTF-8");
+        let mut journal = Journal::open(&path, &base).unwrap();
         journal
             .append(&[Edit::Insert {
                 position: 0,
@@ -293,7 +433,8 @@ mod tests {
     fn torn_tail_is_ignored() {
         let path = temp_path("torn");
         let _ = std::fs::remove_file(&path);
-        let mut journal = Journal::open(&path).unwrap();
+        let base = BaseFingerprint::of_text(0, b"", b"", "UTF-8");
+        let mut journal = Journal::open(&path, &base).unwrap();
         journal
             .append(&[Edit::Insert {
                 position: 0,

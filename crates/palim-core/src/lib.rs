@@ -30,7 +30,7 @@ pub use buffer::{Edit, PieceTable};
 pub use document::{Document, Recovery};
 pub use encoding::{detect, Detection, LineEnding, TextEncoding};
 pub use error::{Error, Result};
-pub use journal::{Journal, Replay};
+pub use journal::{BaseFingerprint, Journal, Replay};
 pub use settings::{
     ensure_settings, is_workspace_settings_path, load_settings, user_settings_path,
     workspace_settings_path, write_settings, SettingsFile, SettingsFiles, SettingsScope,

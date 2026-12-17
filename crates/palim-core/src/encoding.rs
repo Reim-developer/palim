@@ -424,6 +424,32 @@ pub fn detect(sample: &[u8]) -> (TextEncoding, Detection) {
 }
 
 fn nul_pattern(sample: &[u8]) -> Option<TextEncoding> {
+    /* UTF-32 first: its pattern also matches UTF-16 on one side. */
+    let quads = sample.len() / 4;
+    if quads >= 8 {
+        let le = (0..quads)
+            .filter(|i| {
+                sample[i * 4] != 0
+                    && sample[i * 4 + 1] == 0
+                    && sample[i * 4 + 2] == 0
+                    && sample[i * 4 + 3] == 0
+            })
+            .count();
+        let be = (0..quads)
+            .filter(|i| {
+                sample[i * 4] == 0
+                    && sample[i * 4 + 1] == 0
+                    && sample[i * 4 + 2] == 0
+                    && sample[i * 4 + 3] != 0
+            })
+            .count();
+        if le * 2 > quads {
+            return Some(TextEncoding::Utf32Le);
+        }
+        if be * 2 > quads {
+            return Some(TextEncoding::Utf32Be);
+        }
+    }
     let pairs = sample.len() / 2;
     if pairs < 8 {
         return None;

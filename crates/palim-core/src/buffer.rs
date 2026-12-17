@@ -51,6 +51,12 @@ impl Edit {
     }
 }
 
+fn is_boundary(bytes: &[u8], position: usize) -> bool {
+    position == 0
+        || position == bytes.len()
+        || bytes.get(position).is_some_and(|byte| byte & 0xc0 != 0x80)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Source {
     Original,
@@ -300,6 +306,81 @@ impl PieceTable {
                 None => self.undo_stack.push(edits.to_vec()),
             }
         }
+    }
+
+    /// Whether `edits` apply cleanly to the current text:
+    /// positions in range and on character boundaries, and every
+    /// delete removing exactly its recorded text. Journal
+    /// recovery validates before applying, so a journal written
+    /// against different content cannot corrupt the document.
+    #[must_use]
+    pub fn validate_transaction(&self, edits: &[Edit]) -> bool {
+        /* Single edits validate in place; multi-edit transactions
+         * simulate against a scratch copy, since positions shift
+         * as edits apply sequentially. */
+        if let [edit] = edits {
+            return match edit {
+                Edit::Insert { position, .. } => {
+                    *position <= self.length
+                        && (*position == self.length
+                            || self
+                                .bytes_range(*position..*position + 1)
+                                .is_ok_and(|byte| is_boundary(&byte, 0)))
+                }
+                Edit::Delete { position, text } => {
+                    let end = position.saturating_add(text.len());
+                    end <= self.length
+                        && self
+                            .bytes_range(*position..end)
+                            .is_ok_and(|bytes| bytes == text.as_bytes())
+                }
+            };
+        }
+        let mut length = self.length;
+        let mut scratch: Option<Vec<u8>> = None;
+        let mut materialize = |scratch: &mut Option<Vec<u8>>| -> bool {
+            if scratch.is_none() {
+                match self.bytes_range(0..self.length) {
+                    Ok(bytes) => *scratch = Some(bytes),
+                    Err(_) => return false,
+                }
+            }
+            true
+        };
+        for edit in edits {
+            match edit {
+                Edit::Insert { position, text } => {
+                    if *position > length {
+                        return false;
+                    }
+                    if !materialize(&mut scratch) {
+                        return false;
+                    }
+                    let bytes = scratch.as_mut().expect("scratch set");
+                    if !is_boundary(bytes, *position) {
+                        return false;
+                    }
+                    bytes.splice(*position..*position, text.bytes());
+                    length += text.len();
+                }
+                Edit::Delete { position, text } => {
+                    let end = position.saturating_add(text.len());
+                    if end > length {
+                        return false;
+                    }
+                    if !materialize(&mut scratch) {
+                        return false;
+                    }
+                    let bytes = scratch.as_mut().expect("scratch set");
+                    if bytes[*position..end] != *text.as_bytes() {
+                        return false;
+                    }
+                    bytes.drain(*position..end);
+                    length -= text.len();
+                }
+            }
+        }
+        true
     }
 
     fn record(&mut self, edit: Edit) {
