@@ -28,6 +28,8 @@ export interface StatsView {
   journaled: boolean;
   recoveredTransactions: number;
   tornTail: boolean;
+  recoveryConflict: boolean;
+  exists: boolean;
   undoDepth: number;
   redoDepth: number;
   encoding: string;
@@ -49,6 +51,8 @@ export function normalizeStats(stats: Stats): StatsView {
     journaled: stats.journaled,
     recoveredTransactions: stats.recovered_transactions,
     tornTail: stats.torn_tail,
+    recoveryConflict: stats.recovery_conflict,
+    exists: stats.exists,
     undoDepth: stats.undo_depth,
     redoDepth: stats.redo_depth,
     encoding: stats.encoding || "UTF-8",

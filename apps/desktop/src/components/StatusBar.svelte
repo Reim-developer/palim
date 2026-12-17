@@ -25,7 +25,8 @@
     if (stats.dirty) {
       return stats.journaled ? "unsaved, journaled" : "unsaved";
     }
-    return stats.path ? "saved" : "not saved yet";
+    if (!stats.path) return "not saved yet";
+    return stats.exists ? "saved" : "not created yet";
   });
 </script>
 
@@ -49,6 +50,11 @@
       {#if editor.stats.tornTail}
         <span class="status-item warn">torn journal tail ignored</span>
       {/if}
+      {#if editor.stats.recoveryConflict}
+        <span class="status-item warn">
+          journal did not match file, not recovered
+        </span>
+      {/if}
     {:else if editor.backendKind === "memory"}
       <span class="status-item warn">web preview, not durable</span>
     {/if}
@@ -63,14 +69,15 @@
       <button
         class="status-item status-btn"
         class:warn={editor.stats.decodeErrors ||
-          editor.stats.detection === "detected, may be wrong"}
+          editor.stats.detection.startsWith("detected, may be wrong")}
         title="Encoding ({editor.stats.detection}). Click to reopen or convert."
         onclick={() =>
           (editor.encodingMenu =
             editor.encodingMenu === "encoding" ? null : "encoding")}
       >
-        {editor.stats.encoding}{editor.stats.detection ===
-        "detected, may be wrong"
+        {editor.stats.encoding}{editor.stats.detection.startsWith(
+          "detected, may be wrong",
+        )
           ? " ?"
           : ""}
       </button>

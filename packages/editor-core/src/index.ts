@@ -20,6 +20,7 @@ export type {
   Encoding,
   EncodingMode,
   FindMatch,
+  FindResult,
   LineEnding,
   Match,
   ReplaceResult,

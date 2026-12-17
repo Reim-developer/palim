@@ -33,6 +33,7 @@ import type {
   Encoding,
   EncodingMode,
   LineEnding,
+  FindResult,
   Match,
   ReplaceResult,
   SeedDoc,
@@ -129,6 +130,7 @@ export function createMemoryBackend(
     path: settingsPath(scope),
     text: settingsText[scope] ?? "",
     exists: settingsText[scope] !== null,
+    recovered: false,
   });
   const applySettingsText = (scope: SettingsScope, text: string): void => {
     settingsText[scope] = text;
@@ -161,6 +163,7 @@ export function createMemoryBackend(
           name,
           path: entryPath,
           isDirectory: slash !== -1,
+          isSymlink: false,
         });
       }
     }
@@ -185,15 +188,18 @@ export function createMemoryBackend(
     return doc;
   };
 
-  const stats = (doc: MemoryDocument): Stats => {
-    /* Unsaved settings edits persist like a journal: reloading
-     * the preview reapplies them, as journal recovery does on
-     * the desktop. The dirty flag still tracks unsaved state. */
+  /* Unsaved settings edits persist like a journal: reloading
+   * the preview reapplies them, as journal recovery does on the
+   * desktop. Persisting happens on edit, not on stats reads. */
+  const persistSettings = (doc: MemoryDocument): void => {
     const scope = doc.path === null ? null : settingsScopeOf(doc.path);
     if (scope) {
       settingsText[scope] = doc.lines.join("\n");
       storeSettings(scope, settingsText[scope]);
     }
+  };
+
+  const stats = (doc: MemoryDocument): Stats => {
     return {
       id: doc.id,
       name: doc.name,
@@ -204,6 +210,8 @@ export function createMemoryBackend(
       journaled: false,
       recovered_transactions: 0,
       torn_tail: false,
+      recovery_conflict: false,
+      exists: doc.path !== null,
       undo_depth: doc.undoStack.length,
       redo_depth: doc.redoStack.length,
       encoding: doc.encoding,
@@ -322,12 +330,17 @@ export function createMemoryBackend(
       return stats(byId(id));
     },
     async listDocuments(): Promise<DocumentSummary[]> {
-      return docs;
+      return docs.map((doc) => ({
+        id: doc.id,
+        name: doc.name,
+        path: doc.path,
+        dirty: doc.dirty,
+      }));
     },
     async close(id: number): Promise<DocumentSummary[]> {
       const index = docs.findIndex((entry) => entry.id === id);
       if (index !== -1) docs.splice(index, 1);
-      return docs;
+      return this.listDocuments();
     },
     async getLines(id: number, start: number, count: number): Promise<string[]> {
       return byId(id).lines.slice(start, start + count);
@@ -339,6 +352,7 @@ export function createMemoryBackend(
       text: string,
     ): Promise<Stats> {
       const doc = byId(id);
+      if (!text) return stats(doc);
       snapshot(doc);
       const parts = text.split("\n");
       const current = chars(doc, line);
@@ -354,6 +368,7 @@ export function createMemoryBackend(
         });
         doc.lines.splice(line, 1, ...replacement);
       }
+      persistSettings(doc);
       return stats(doc);
     },
     async deleteRange(
@@ -364,10 +379,14 @@ export function createMemoryBackend(
       endColumn: number,
     ): Promise<Stats> {
       const doc = byId(id);
+      if (startLine === endLine && startColumn === endColumn) {
+        return stats(doc);
+      }
       snapshot(doc);
       const head = chars(doc, startLine).slice(0, startColumn).join("");
       const tail = chars(doc, endLine).slice(endColumn).join("");
       doc.lines.splice(startLine, endLine - startLine + 1, head + tail);
+      persistSettings(doc);
       return stats(doc);
     },
     async undo(id: number): Promise<Stats> {
@@ -377,6 +396,7 @@ export function createMemoryBackend(
         doc.redoStack.push(doc.lines.slice());
         doc.lines = previous;
         doc.dirty = true;
+        persistSettings(doc);
       }
       return stats(doc);
     },
@@ -387,6 +407,7 @@ export function createMemoryBackend(
         doc.undoStack.push(doc.lines.slice());
         doc.lines = next;
         doc.dirty = true;
+        persistSettings(doc);
       }
       return stats(doc);
     },
@@ -466,7 +487,9 @@ export function createMemoryBackend(
       replacement: string,
     ): Promise<ReplaceResult> {
       const doc = byId(id);
-      if (!query) return { stats: stats(doc), replaced: 0 };
+      if (!query || query === replacement) {
+        return { stats: stats(doc), replaced: 0 };
+      }
       let replaced = 0;
       const next = doc.lines.map((line) => {
         const parts = line.split(query);
@@ -476,13 +499,15 @@ export function createMemoryBackend(
       if (replaced > 0) {
         snapshot(doc);
         doc.lines = next;
+        persistSettings(doc);
       }
       return { stats: stats(doc), replaced };
     },
-    async find(id: number, query: string): Promise<Match[]> {
+    async find(id: number, query: string): Promise<FindResult> {
       const doc = byId(id);
       const matches: Match[] = [];
-      if (!query) return matches;
+      let total = 0;
+      if (!query) return { matches, total };
       /* Offset is a document byte offset, as the Rust core
        * reports, not a line-local character index. */
       let lineStart = 0;
@@ -490,18 +515,21 @@ export function createMemoryBackend(
         let from = 0;
         for (;;) {
           const at = text.indexOf(query, from);
-          if (at === -1 || matches.length >= FIND_LIMIT) break;
-          matches.push({
+          if (at === -1) break;
+          total += 1;
+          if (matches.length < FIND_LIMIT) {
+            matches.push({
             line,
             column: Array.from(text.slice(0, at)).length,
             offset:
               lineStart + encodeText(text.slice(0, at), "UTF-8").length,
           });
+          }
           from = at + Math.max(1, query.length);
         }
         lineStart += encodeText(text, "UTF-8").length + 1;
       });
-      return matches;
+      return { matches, total };
     },
     pickOpenFile(): Promise<Stats | null> {
       /* The preview has no filesystem path to hand back, so the
@@ -518,17 +546,23 @@ export function createMemoryBackend(
           }
           void file
             .arrayBuffer()
-            .then((buffer) =>
+            .then((buffer) => {
+              /* Same-name picks get distinct preview paths, so
+               * tabs never alias each other. */
+              let path = `preview/${file.name}`;
+              for (
+                let n = 2;
+                docs.some((entry) => entry.path === path);
+                n += 1
+              ) {
+                path = `preview/${n}/${file.name}`;
+              }
               resolve(
                 stats(
-                  addBytesDocument(
-                    file.name,
-                    `preview/${file.name}`,
-                    new Uint8Array(buffer),
-                  ),
+                  addBytesDocument(file.name, path, new Uint8Array(buffer)),
                 ),
-              ),
-            )
+              );
+            })
             .catch(() => resolve(null));
         };
         input.oncancel = () => resolve(null);
@@ -567,6 +601,14 @@ export function createMemoryBackend(
       });
     },
     async listDirectory(path: string): Promise<DirectoryListing> {
+      const known =
+        path === workspaceRoot ||
+        [...virtualFiles.keys()].some((known) =>
+          known.startsWith(`${path}/`),
+        );
+      if (!known) {
+        throw new Error(`${path} is not available in the web preview`);
+      }
       return listDirectory(path);
     },
     async loadSettings(): Promise<SettingsFiles> {
@@ -579,6 +621,11 @@ export function createMemoryBackend(
       scope: SettingsScope,
       text: string,
     ): Promise<SettingsFile> {
+      if (docs.some((entry) => entry.path === settingsPath(scope))) {
+        throw new Error(
+          "settings document is open; edit it in the editor",
+        );
+      }
       applySettingsText(scope, text);
       return settingsFile(scope);
     },

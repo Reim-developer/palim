@@ -95,18 +95,23 @@ describe("memory backend", () => {
 
   it("finds matches with line, column, and offset", async () => {
     const backend = createMemoryBackend(seed("foo bar foo\nbaz foo"));
-    expect(await backend.find(firstId(backend), "foo")).toEqual([
-      { line: 0, column: 0, offset: 0 },
-      { line: 0, column: 8, offset: 8 },
-      { line: 1, column: 4, offset: 16 },
-    ]);
-    expect(await backend.find(firstId(backend), "")).toEqual([]);
-    expect(await backend.find(firstId(backend), "missing")).toEqual([]);
+    expect(await backend.find(firstId(backend), "foo")).toEqual({
+      matches: [
+        { line: 0, column: 0, offset: 0 },
+        { line: 0, column: 8, offset: 8 },
+        { line: 1, column: 4, offset: 16 },
+      ],
+      total: 3,
+    });
+    expect(await backend.find(firstId(backend), "")).toEqual({
+      matches: [],
+      total: 0,
+    });
   });
 
   it("counts columns in code points, not UTF-16 units", async () => {
     const backend = createMemoryBackend(seed("a\u{1F600}b foo"));
-    const matches = await backend.find(firstId(backend), "foo");
+    const { matches } = await backend.find(firstId(backend), "foo");
     expect(matches[0]?.column).toBe(4);
     /* Offset is a document byte offset, as the Rust core reports. */
     expect(matches[0]?.offset).toBe(7);

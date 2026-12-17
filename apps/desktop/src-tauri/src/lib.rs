@@ -103,6 +103,8 @@ pub struct Stats {
     journaled: bool,
     recovered_transactions: usize,
     torn_tail: bool,
+    recovery_conflict: bool,
+    exists: bool,
     undo_depth: usize,
     redo_depth: usize,
     encoding: String,
@@ -133,10 +135,12 @@ fn stats(id: u64, open: &mut OpenDocument) -> Stats {
         journaled: document.has_journaled_edits(),
         recovered_transactions: document.recovery().transactions,
         torn_tail: document.recovery().torn_tail,
+        recovery_conflict: document.recovery().conflict,
+        exists: document.exists_on_disk(),
         undo_depth: document.table().undo_depth(),
         redo_depth: document.table().redo_depth(),
         encoding: document.encoding().label().to_owned(),
-        detection: document.detection().label().to_owned(),
+        detection: document.detection_label(),
         decode_errors: document.had_decode_errors(),
         line_ending: document.line_ending().label().to_owned(),
     }
@@ -383,12 +387,20 @@ pub struct FindMatch {
 /// Matches returned per search; the panel reports truncation.
 const FIND_LIMIT: usize = 1000;
 
+/// Capped matches plus the true total.
+#[derive(Serialize)]
+pub struct FindResult {
+    matches: Vec<FindMatch>,
+    total: usize,
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<Vec<FindMatch>, String> {
+fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<FindResult, String> {
     with_document(&state, id, |open| {
         let document = &mut open.document;
         let offsets = document.table().find_all(query);
+        let total = offsets.len();
         let mut matches = Vec::new();
         for offset in offsets.into_iter().take(FIND_LIMIT) {
             // Binary search the line whose start is the greatest
@@ -413,7 +425,7 @@ fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<Vec<FindM
                 offset,
             });
         }
-        Ok(matches)
+        Ok(FindResult { matches, total })
     })
 }
 
@@ -530,6 +542,7 @@ pub struct DirectoryEntryDto {
     name: String,
     path: String,
     is_directory: bool,
+    is_symlink: bool,
 }
 
 /// One directory level for the file tree. Directories expand
@@ -551,12 +564,29 @@ fn list_directory_at(path: &Path, limit: usize) -> Result<DirectoryListingDto, S
         return Err(format!("{} is not a directory", path.display()));
     }
     let mut entries = Vec::new();
+    let mut skipped = false;
     for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let entry_path = entry.path();
+        let name = entry.file_name();
+        /* Journal artifacts are Palim's own state, not user
+         * files; non-UTF-8 names cannot be addressed honestly
+         * through the string path contract, so they are omitted
+         * and the listing reports itself truncated. */
+        if name.to_string_lossy().ends_with(".palim-journal") {
+            continue;
+        }
+        let Some(name) = name.to_str().map(str::to_owned) else {
+            skipped = true;
+            continue;
+        };
+        let is_symlink = entry
+            .file_type()
+            .is_ok_and(|kind| kind.is_symlink());
         entries.push(DirectoryEntryDto {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name,
             is_directory: entry_path.is_dir(),
+            is_symlink,
             path: entry_path.display().to_string(),
         });
     }
@@ -567,7 +597,7 @@ fn list_directory_at(path: &Path, limit: usize) -> Result<DirectoryListingDto, S
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
             .then_with(|| left.name.cmp(&right.name))
     });
-    let truncated = entries.len() > limit;
+    let truncated = skipped || entries.len() > limit;
     entries.truncate(limit);
     Ok(DirectoryListingDto {
         name: path.file_name().map_or_else(
@@ -610,6 +640,7 @@ pub struct SettingsFileDto {
     path: String,
     text: String,
     exists: bool,
+    recovered: bool,
 }
 
 /// Both settings documents for the frontend.
@@ -626,6 +657,7 @@ impl From<SettingsFile> for SettingsFileDto {
             path: file.path.display().to_string(),
             text: file.text,
             exists: file.exists,
+            recovered: file.recovered,
         }
     }
 }

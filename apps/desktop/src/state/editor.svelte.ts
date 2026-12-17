@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import {
-  FIND_LIMIT,
   applyLineEnding,
   encodeText,
 } from "@palim/editor-core";
@@ -993,7 +992,10 @@ export class EditorStore {
           : "No document open.";
         return;
       }
-      const matches = await this.#backend.find(this.stats.id, query);
+      const { matches, total } = await this.#backend.find(
+        this.stats.id,
+        query,
+      );
       const previews = new Map<number, string>();
       const results: FindResult[] = [];
       for (const match of matches.slice(0, FIND_RESULT_LIMIT)) {
@@ -1011,13 +1013,8 @@ export class EditorStore {
       this.matchQuery = query;
       this.findResults = results;
       const shown =
-        results.length < matches.length
-          ? `, showing first ${results.length}`
-          : "";
-      this.findSummary =
-        matches.length >= FIND_LIMIT
-          ? `${FIND_LIMIT}+ matches${shown}`
-          : `${matches.length} match${matches.length === 1 ? "" : "es"}${shown}`;
+        results.length < total ? `, showing first ${results.length}` : "";
+      this.findSummary = `${total} match${total === 1 ? "" : "es"}${shown}`;
     });
   }
 

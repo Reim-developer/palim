@@ -53,6 +53,7 @@ export interface SettingsScopeState {
   path: string;
   text: string;
   exists: boolean;
+  recovered: boolean;
   parsed: ParsedSettings;
   diagnostics: Diagnostic[];
 }
@@ -68,9 +69,18 @@ function scopeState(
   path: string,
   text: string,
   exists: boolean,
+  recovered = false,
 ): SettingsScopeState {
   const parsed = parseSettings(text);
-  return { scope, path, text, exists, parsed, diagnostics: parsed.diagnostics };
+  return {
+    scope,
+    path,
+    text,
+    exists,
+    recovered,
+    parsed,
+    diagnostics: parsed.diagnostics,
+  };
 }
 
 function legacyLayer(): ParsedSettings {
@@ -178,12 +188,19 @@ export class SettingsStore {
     if (workspaceHint) this.#workspaceHint = workspaceHint;
     try {
       const files = await backend.loadSettings(this.#workspaceHint);
-      this.#adopt("user", files.user.path, files.user.text, files.user.exists);
+      this.#adopt(
+        "user",
+        files.user.path,
+        files.user.text,
+        files.user.exists,
+        files.user.recovered,
+      );
       this.#adopt(
         "workspace",
         files.workspace.path,
         files.workspace.text,
         files.workspace.exists,
+        files.workspace.recovered,
       );
       this.loaded = true;
       this.error = "";
@@ -198,8 +215,9 @@ export class SettingsStore {
     path: string,
     text: string,
     exists: boolean,
+    recovered = false,
   ): void {
-    const state = scopeState(scope, path, text, exists);
+    const state = scopeState(scope, path, text, exists, recovered);
     if (scope === "user") this.user = state;
     else this.workspace = state;
     if (state.parsed.validSyntax) this.#lastGood[scope] = state.parsed;
@@ -292,7 +310,13 @@ export class SettingsStore {
       text,
       this.#workspaceHint,
     );
-    this.#adopt(scope, written.path, written.text, written.exists);
+    this.#adopt(
+      scope,
+      written.path,
+      written.text,
+      written.exists,
+      written.recovered,
+    );
   }
 
   /** Sets one binding in the selected scope. */
@@ -360,7 +384,7 @@ export class SettingsStore {
     }
     try {
       const file = await backend.ensureSettings(scope, this.#workspaceHint);
-      this.#adopt(scope, file.path, file.text, file.exists);
+      this.#adopt(scope, file.path, file.text, file.exists, file.recovered);
       await editor.openPath(file.path);
     } catch (error) {
       this.error = String(error instanceof Error ? error.message : error);

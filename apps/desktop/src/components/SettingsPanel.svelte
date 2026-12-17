@@ -167,6 +167,9 @@
   {#if settings.error}
     <p class="settings-error">{settings.error}</p>
   {/if}
+  {#if settings.selected.recovered}
+    <p class="settings-error">Includes recovered unsaved edits.</p>
+  {/if}
   {#each showDiagnostics ? settings.selected.diagnostics : [] as diagnostic (diagnostic.start + diagnostic.message)}
     <button
       type="button"

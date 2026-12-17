@@ -118,7 +118,7 @@
               class="tree-row"
               class:selected={editor.stats?.path === entry.path}
               style:padding-left="{7 + row.depth * 14}px"
-              title={entry.path}
+              title={entry.isSymlink ? `${entry.path} (symlink)` : entry.path}
               onclick={() => void editor.openEntry(entry).then(focusEditor)}
             >
               <span class="twisty">

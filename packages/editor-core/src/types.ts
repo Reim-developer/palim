@@ -11,14 +11,16 @@
  * virtualized window of lines fetched per frame; the preview keeps
  * the same documents in memory. Stats field names are snake_case
  * because that is the shape the Rust commands return; the memory
- * backend mirrors it exactly so the UI cannot tell the two apart
- * except by kind. */
+ * backend mirrors the shape. Durability differs and is reported,
+ * never hidden: journaled, exists, and recovery fields say what
+ * each backend can actually promise. */
 
 export interface Stats {
   id: number;
   name: string;
   /** Null while the document is untitled. */
   path: string | null;
+  /** UTF-8 bytes of the decoded text, not the file size. */
   bytes: number;
   /** At least 1: an empty document is one empty line, and a
    * trailing newline adds a final empty line. Both backends
@@ -29,6 +31,11 @@ export interface Stats {
   journaled: boolean;
   recovered_transactions: number;
   torn_tail: boolean;
+  /** Journal belonged to different content and was discarded. */
+  recovery_conflict: boolean;
+  /** The bound path exists on disk (always true for a picked
+   * preview file, false while untitled or not yet created). */
+  exists: boolean;
   /** Undo steps available; zero means undo is unavailable. */
   undo_depth: number;
   /** Redo steps available; zero means redo is unavailable. */
@@ -43,7 +50,14 @@ export interface Stats {
 export interface Match {
   line: number;
   column: number;
+  /** Document byte offset in the decoded UTF-8 text. */
   offset: number;
+}
+
+/** Capped matches plus the true total. */
+export interface FindResult {
+  matches: Match[];
+  total: number;
 }
 
 /** Alias that reads better next to the DOM lib's own names. */
@@ -80,6 +94,8 @@ export interface SettingsFile {
   path: string;
   text: string;
   exists: boolean;
+  /** Text includes journaled edits not yet saved. */
+  recovered: boolean;
 }
 
 export interface SettingsFiles {
@@ -95,6 +111,7 @@ export interface DirectoryEntry {
   name: string;
   path: string;
   isDirectory: boolean;
+  isSymlink: boolean;
 }
 
 /** One directory level, directories first, then name order.
@@ -158,7 +175,7 @@ export interface Backend {
   /** Save under a new path and bind the document to it. Refused
    * when another open document already owns the target. */
   saveAs(id: number, path: string): Promise<Stats>;
-  find(id: number, query: string): Promise<Match[]>;
+  find(id: number, query: string): Promise<FindResult>;
   setEncoding(id: number, encoding: string, mode: EncodingMode): Promise<Stats>;
   setLineEnding(id: number, lineEnding: string): Promise<Stats>;
   replaceAll(id: number, query: string, replacement: string): Promise<ReplaceResult>;

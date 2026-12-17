@@ -63,6 +63,25 @@ export function detectEncodingInfo(sample: Uint8Array): DetectedEncoding {
   if (sample.length === 0) {
     return { encoding: "UTF-8", detection: "valid UTF-8" };
   }
+  const quads = Math.floor(sample.length / 4);
+  if (quads >= 8) {
+    let le = 0;
+    let be = 0;
+    for (let i = 0; i < quads; i += 1) {
+      const a = sample[i * 4] ?? 0;
+      const b = sample[i * 4 + 1] ?? 0;
+      const c = sample[i * 4 + 2] ?? 0;
+      const d = sample[i * 4 + 3] ?? 0;
+      if (a !== 0 && b === 0 && c === 0 && d === 0) le += 1;
+      if (a === 0 && b === 0 && c === 0 && d !== 0) be += 1;
+    }
+    if (le * 2 > quads) {
+      return { encoding: "UTF-32 LE", detection: "detected, may be wrong" };
+    }
+    if (be * 2 > quads) {
+      return { encoding: "UTF-32 BE", detection: "detected, may be wrong" };
+    }
+  }
   const pairs = Math.floor(sample.length / 2);
   if (pairs >= 8) {
     let evenZeros = 0;

@@ -16,7 +16,7 @@ import type {
   DirectoryListing,
   DocumentSummary,
   EncodingMode,
-  Match,
+  FindResult,
   ReplaceResult,
   SettingsFile,
   SettingsFiles,
@@ -34,7 +34,12 @@ interface TauriBridge {
 interface DirectoryListingDto {
   path: string;
   name: string;
-  entries: { name: string; path: string; is_directory: boolean }[];
+  entries: {
+    name: string;
+    path: string;
+    is_directory: boolean;
+    is_symlink: boolean;
+  }[];
   truncated: boolean;
 }
 
@@ -46,6 +51,7 @@ function normalizeListing(dto: DirectoryListingDto): DirectoryListing {
       name: entry.name,
       path: entry.path,
       isDirectory: entry.is_directory,
+      isSymlink: entry.is_symlink,
     })),
     truncated: dto.truncated,
   };
@@ -142,7 +148,7 @@ export function createTauriBackend(): TauriBackend {
     saveAs: (id: number, path: string) =>
       tracked(invoke<Stats>("save_as", { id, path })),
     find: (id: number, query: string) =>
-      invoke<Match[]>("find", { id, query }),
+      invoke<FindResult>("find", { id, query }),
     setEncoding: (id: number, encoding: string, mode: EncodingMode) =>
       tracked(invoke<Stats>("set_encoding", { id, encoding, mode })),
     setLineEnding: (id: number, lineEnding: string) =>
