@@ -55,3 +55,8 @@
   and renders only that window however tall it is, outline
   fetches its head in window-sized batches, and find no longer
   fetches preview lines it does not display.
+- The WebKit network process is evicted after page load on
+  Linux: the frontend makes no network or storage loads (CSP
+  limits it to its own custom protocol; networking belongs to
+  the Rust backend), so the process is resident memory with no
+  user. `PALIM_KEEP_NETWORK_PROCESS=1` opts out.

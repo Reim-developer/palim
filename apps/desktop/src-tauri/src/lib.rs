@@ -974,6 +974,79 @@ fn trim_webview(app: &tauri::App) {
 #[cfg(not(target_os = "linux"))]
 fn trim_webview(_app: &tauri::App) {}
 
+/// Parent pid from a `/proc/<pid>/stat` line, whose comm field
+/// may itself contain spaces and parentheses.
+#[cfg(target_os = "linux")]
+fn stat_parent_pid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Evicts `WebKit`'s network process once the frontend has loaded.
+///
+/// `WebKitGTK` has no API to disable that process: it spawns with
+/// the web context and costs roughly 22 MiB PSS idle, managing
+/// network loads, caches, and storage. Palim's frontend does none
+/// of that -- the CSP limits it to its own custom protocol, IPC
+/// and grammar assets ride that protocol, settings live in files
+/// owned by Rust, and any future networking (LSP, database,
+/// plugin registry) belongs to the Rust backend, not the
+/// webview. Verified on `WebKitGTK` 2.52: after eviction the UI,
+/// Tauri IPC, journaled edits, and lazy tree-sitter grammar
+/// fetches all keep working and the process does not respawn;
+/// `WebKit` would only relaunch it for a real network or storage
+/// load, which the frontend never makes. The delay lets startup
+/// storage reads (legacy key-binding migration) settle first.
+/// `PALIM_KEEP_NETWORK_PROCESS=1` opts out, as does
+/// `PALIM_TRIM=off`.
+#[cfg(target_os = "linux")]
+fn evict_network_process() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst)
+        || std::env::var_os("PALIM_KEEP_NETWORK_PROCESS").is_some()
+        || std::env::var("PALIM_TRIM").as_deref() == Ok("off")
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let own_pid = std::process::id();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat_parent_pid(&stat) != Some(own_pid) {
+                continue;
+            }
+            let cmdline =
+                std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if !cmdline.contains("WebKitNetworkProcess") {
+                continue;
+            }
+            if let Ok(pid) = i32::try_from(pid) {
+                // SAFETY: pid is a direct child verified above to
+                // be the WebKit network process; SIGTERM is the
+                // ordinary termination request WebKit itself
+                // handles by relaunching on demand.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evict_network_process() {}
+
 /// Runs the Palim desktop application.
 ///
 /// # Panics
@@ -992,6 +1065,11 @@ pub fn run() {
         }
     }
     tauri::Builder::default()
+        .on_page_load(|_window, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                evict_network_process();
+            }
+        })
         .setup(|app| {
             trim_webview(app);
             Ok(())
@@ -1062,6 +1140,17 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["note.txt", "Untitled-1", "note.txt"]);
         assert!(documents.get_mut(999).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_parent_pid_parses_past_comm() {
+        assert_eq!(
+            stat_parent_pid("123 (WebKitNetworkPr) S 45 123 123 0 -1"),
+            Some(45)
+        );
+        assert_eq!(stat_parent_pid("7 (a b) c) R 9 7 7 0 -1"), Some(9));
+        assert_eq!(stat_parent_pid("garbage"), None);
     }
 
     #[test]
