@@ -24,8 +24,6 @@
       <kbd>Ctrl K</kbd>
     </button>
     <div class="toolbar-spacer"></div>
-    <span id="mode-pill" title="Editing mode. Esc for Normal, i for Insert, Space for key menu">INSERT</span>
-    <span id="journal-pill" class="pill" title="Write-ahead journal state">journal idle</span>
     <button class="icon-btn" id="focus-toggle" title="Focus mode (Ctrl+Shift+F)" aria-label="Focus mode">
       <svg viewBox="0 0 16 16"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" /></svg>
     </button>
@@ -51,10 +49,6 @@
         <span>Outline</span>
       </button>
       <div class="rail-spacer"></div>
-      <button class="rail-btn" id="bottom-toggle" title="Output">
-        <svg viewBox="0 0 16 16"><path d="m3 4.5 3.2 3.2L3 11M8.5 11.5H13" /></svg>
-        <span>Output</span>
-      </button>
       <button class="rail-btn" id="keys-toggle" title="Key menu (Space in Normal mode)">
         <svg viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8.5" rx="1.5" /><path d="M4.5 7h.01M8 7h.01M11.5 7h.01M4.5 10h7" /></svg>
         <span>Keys</span>
@@ -75,26 +69,18 @@
           <button id="open" class="text-btn">Open</button>
         </div>
         <div class="tree" id="project-tree"></div>
-        <div class="panel-section">Document</div>
-        <dl class="props" id="doc-props"></dl>
       </section>
 
       <section id="panel-search" class="panel-body" hidden>
         <div class="search-row">
           <input id="query" type="text" placeholder="Find in file" spellcheck="false" aria-label="Find in file" />
         </div>
-        <div id="find-summary" class="panel-note">Type and press Enter.</div>
+        <div id="find-summary" class="panel-note"></div>
         <div id="find-results" class="result-list"></div>
       </section>
 
       <section id="panel-journal" class="panel-body" hidden>
-        <div class="panel-note">
-          Nothing is overwritten in place. Each edit lands as a new
-          layer in the journal, synced before it applies, so unsaved
-          work and undo history survive a crash.
-        </div>
-        <div id="strata" aria-hidden="true"></div>
-        <dl class="props" id="journal-props"></dl>
+        <div id="strata"></div>
       </section>
     </aside>
     <div id="left-resizer" class="resizer-x" title="Drag to resize"></div>
@@ -127,7 +113,6 @@
                   <svg viewBox="0 0 24 24"><path class="strata-top" d="M12 2.5 21 7l-9 4.5L3 7Z" /><path class="strata-mid" d="m3.6 11.4 8.4 4.2 8.4-4.2" /><path class="strata-low" d="m3.6 15.6 8.4 4.2 8.4-4.2" /></svg>
                 </div>
               </div>
-              <h1>Palim</h1>
               <p class="welcome-tag">Text that is never lost.</p>
               <div class="welcome-keys">
                 <span><kbd>Ctrl K</kbd> commands</span>
@@ -143,22 +128,6 @@
         </div>
       </div>
 
-      <div id="bottom-resizer" class="resizer-y" title="Drag to resize" hidden></div>
-      <section id="bottom-panel" class="card" hidden>
-        <div class="panel-head bottom-head">
-          <div class="bottom-tabs">
-            <button class="bottom-tab active" data-bottom="output">Output</button>
-            <button class="bottom-tab" data-bottom="problems">Problems <span id="problem-count" class="count-badge">0</span></button>
-          </div>
-          <button class="icon-btn small" id="bottom-close" title="Hide output" aria-label="Hide output">
-            <svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8" /></svg>
-          </button>
-        </div>
-        <div id="output-log" class="output"></div>
-        <div id="problems" class="output" hidden>
-          <div class="output-line muted">No problems detected.</div>
-        </div>
-      </section>
     </section>
 
     <div id="right-resizer" class="resizer-x" title="Drag to resize" hidden></div>

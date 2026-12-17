@@ -251,7 +251,7 @@ const state = {
   panel: "project",
   leftOpen: true,
   rightOpen: false,
-  bottomOpen: false,
+  message: "",
   outline: [],
   mode: "insert", // "insert" types; "normal" is modal, Esc/i switch
   pendingG: false,
@@ -289,20 +289,11 @@ function selectionRange() {
   return { start: before, end: after };
 }
 
-/* ------------------------------------------------------------------ */
-/* Output log                                                          */
-/* ------------------------------------------------------------------ */
-
-function log(message, kind = "") {
-  const el = $("output-log");
-  const row = document.createElement("div");
-  row.className = `output-line ${kind}`;
-  const time = document.createElement("span");
-  time.className = "time";
-  time.textContent = new Date().toLocaleTimeString("en-GB") + "  ";
-  row.append(time, document.createTextNode(message));
-  el.append(row);
-  el.scrollTop = el.scrollHeight;
+/* Transient status message: errors and notices live in the status
+ * bar, the one place that reports state. */
+function notify(message) {
+  state.message = message;
+  $("status-message").textContent = message;
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,7 +511,7 @@ function renderBreadcrumbs() {
   const el = $("breadcrumbs");
   el.textContent = "";
   if (!state.stats) return;
-  const parts = state.stats.path.split(/[\\/]/).filter(Boolean);
+  const parts = state.stats.path.split(/[\\/]/).filter(Boolean).slice(0, -1);
   parts.forEach((part, index) => {
     if (index > 0) {
       const sep = document.createElement("span");
@@ -529,22 +520,10 @@ function renderBreadcrumbs() {
       el.append(sep);
     }
     const crumb = document.createElement("span");
-    crumb.className = "crumb" + (index === parts.length - 1 ? " current" : "");
+    crumb.className = "crumb";
     crumb.textContent = part;
     el.append(crumb);
   });
-  const heading = [...state.outline]
-    .reverse()
-    .find((entry) => entry.line <= state.cursor.line);
-  if (heading) {
-    const sep = document.createElement("span");
-    sep.className = "sep";
-    sep.textContent = "›";
-    const crumb = document.createElement("span");
-    crumb.className = "crumb";
-    crumb.textContent = heading.label;
-    el.append(sep, crumb);
-  }
 }
 
 function treeRow(label, { depth = 0, dir = false, selected = false, meta = "" } = {}) {
@@ -579,7 +558,6 @@ function renderProject() {
       const row = treeRow(doc.name, {
         depth: 1,
         selected: Boolean(state.stats) && fileName(state.stats.path) === doc.name,
-        meta: doc.dirty ? "●" : "",
       });
       row.addEventListener("click", () => activateTab(doc.name));
       tree.append(row);
@@ -590,48 +568,6 @@ function renderProject() {
     );
   } else {
     tree.append(treeRow("No document open", { depth: 1 }));
-  }
-
-  const props = $("doc-props");
-  props.textContent = "";
-  const rows = state.stats
-    ? [
-        ["Path", state.stats.path],
-        ["Lines", state.stats.lines.toLocaleString()],
-        ["Bytes", state.stats.bytes.toLocaleString()],
-        ["State", state.stats.dirty ? "Unsaved (journaled)" : "Saved"],
-        ["Backend", backend.kind === "tauri" ? "Rust core" : "In-memory preview"],
-      ]
-    : [["State", "No document open"]];
-  for (const [key, value] of rows) {
-    const dt = document.createElement("dt");
-    dt.textContent = key;
-    const dd = document.createElement("dd");
-    dd.textContent = value;
-    dd.title = value;
-    props.append(dt, dd);
-  }
-
-  const journal = $("journal-props");
-  journal.textContent = "";
-  const journalRows = state.stats
-    ? [
-        ["Recovered", String(state.stats.recovered_transactions)],
-        ["Torn tail", state.stats.torn_tail ? "Ignored" : "None"],
-        ["Undo", state.stats.can_undo ? "Available" : "Empty"],
-        ["Redo", state.stats.can_redo ? "Available" : "Empty"],
-        [
-          "Durability",
-          backend.kind === "tauri" ? "Journal + sync" : "Preview only",
-        ],
-      ]
-    : [["State", "No document open"]];
-  for (const [key, value] of journalRows) {
-    const dt = document.createElement("dt");
-    dt.textContent = key;
-    const dd = document.createElement("dd");
-    dd.textContent = value;
-    journal.append(dt, dd);
   }
 
   /* History as strata: newest layer on top. */
@@ -646,20 +582,12 @@ function renderProject() {
   if (!state.stats) {
     layer("empty", "no document");
   } else {
-    layer(
-      "top",
-      state.stats.dirty ? "unsaved edits (journaled)" : "saved sheet",
-    );
+    layer("top", "current sheet");
     layer(
       state.stats.can_undo ? "mid" : "empty",
       state.stats.can_undo ? "undo history" : "undo history empty",
     );
-    layer(
-      state.stats.recovered_transactions > 0 ? "low" : "empty",
-      state.stats.recovered_transactions > 0
-        ? `recovered ${state.stats.recovered_transactions} layer(s)`
-        : "original",
-    );
+    layer("low", "original");
   }
 }
 
@@ -722,7 +650,6 @@ async function refreshOutline() {
 }
 
 function renderStatus() {
-  const pill = $("journal-pill");
   const left = $("status-left");
   const right = $("status-right");
   left.textContent = "";
@@ -732,19 +659,11 @@ function renderStatus() {
     span.className = `status-item ${cls}`;
     span.textContent = text;
     parent.append(span);
-    return span;
   };
-  if (!state.stats) {
-    pill.textContent = "journal idle";
-    pill.className = "pill";
-    item(left, backend.kind === "tauri" ? "Rust core" : "Web preview");
-    $("status-message").textContent = "Open a file to begin.";
-    return;
-  }
+  $("status-message").textContent = state.message;
+  if (!state.stats) return;
   const s = state.stats;
-  pill.textContent = s.dirty ? "journal unsaved" : "journal saved";
-  pill.className = `pill ${s.dirty ? "dirty" : "saved"}`;
-  item(left, backend.kind === "tauri" ? "Rust core" : "Web preview", "accent");
+  item(left, s.dirty ? "\u25cf unsaved, journaled" : "saved");
   if (s.recovered_transactions > 0) {
     item(
       left,
@@ -752,12 +671,10 @@ function renderStatus() {
       "warn",
     );
   }
-  item(left, s.dirty ? "● unsaved" : "saved");
-  $("status-message").textContent = s.path;
+  if (backend.kind === "memory") {
+    item(left, "web preview, not durable", "warn");
+  }
   item(right, `Ln ${state.cursor.line + 1}, Col ${state.cursor.column + 1}`);
-  item(right, "Spaces: 4");
-  item(right, "UTF-8");
-  item(right, "LF");
   item(right, `${s.lines.toLocaleString()} lines`);
 }
 
@@ -936,7 +853,6 @@ function setMode(mode) {
     $("key-menu").hidden = true;
   }
   document.body.dataset.mode = mode;
-  $("mode-pill").textContent = mode.toUpperCase();
   $("status-mode").textContent = mode.toUpperCase();
   renderLines();
 }
@@ -1186,8 +1102,7 @@ async function handleKey(event) {
       await insertText(key);
     }
   } catch (error) {
-    log(String(error), "error");
-    $("status-message").textContent = String(error);
+    notify(String(error));
   }
 }
 
@@ -1276,15 +1191,8 @@ async function openPath(path) {
   state.matches = [];
   state.matchQuery = "";
   const stats = await backend.open(path);
+  state.message = "";
   await applyStats(stats, { outline: true });
-  log(`Opened ${stats.path} (${stats.lines.toLocaleString()} lines, ${stats.bytes.toLocaleString()} bytes)`);
-  if (stats.recovered_transactions > 0) {
-    log(
-      `Recovered ${stats.recovered_transactions} journaled transaction(s)` +
-        (stats.torn_tail ? "; torn tail ignored" : ""),
-      "warn",
-    );
-  }
   editor.focus();
 }
 
@@ -1328,13 +1236,8 @@ async function saveDocument() {
   if (!state.stats) return;
   const stats = await backend.save();
   state.changedLines.clear();
+  state.message = "";
   await applyStats(stats);
-  log(
-    backend.kind === "tauri"
-      ? `Saved ${stats.path}`
-      : `Saved ${stats.path} (preview: in-memory only)`,
-    "ok",
-  );
 }
 
 $("open").addEventListener("click", async () => {
@@ -1343,7 +1246,7 @@ $("open").addEventListener("click", async () => {
   try {
     await openPath(path);
   } catch (error) {
-    log(String(error), "error");
+    notify(String(error));
   }
 });
 $("path").addEventListener("keydown", (event) => {
@@ -1468,25 +1371,6 @@ $("focus-toggle").addEventListener("click", () => {
   editor.focus();
 });
 
-function setBottomOpen(open) {
-  state.bottomOpen = open;
-  $("bottom-panel").hidden = !open;
-  $("bottom-resizer").hidden = !open;
-  $("bottom-toggle").classList.toggle("active", open);
-  refresh();
-}
-$("bottom-toggle").addEventListener("click", () => setBottomOpen(!state.bottomOpen));
-$("bottom-close").addEventListener("click", () => setBottomOpen(false));
-document.querySelectorAll(".bottom-tab").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    document.querySelectorAll(".bottom-tab").forEach((entry) =>
-      entry.classList.toggle("active", entry === tab),
-    );
-    $("output-log").hidden = tab.dataset.bottom !== "output";
-    $("problems").hidden = tab.dataset.bottom !== "problems";
-  });
-});
-
 function setRightOpen(open) {
   state.rightOpen = open;
   $("right-panel").hidden = !open;
@@ -1522,14 +1406,6 @@ dragResize($("right-resizer"), (event) => {
   );
   document.documentElement.style.setProperty("--right-width", `${width}px`);
 });
-dragResize($("bottom-resizer"), (event) => {
-  const height = Math.max(
-    80,
-    Math.min(480, window.innerHeight - 36 - event.clientY),
-  );
-  document.documentElement.style.setProperty("--bottom-height", `${height}px`);
-});
-
 window.addEventListener("resize", () => refresh());
 
 /* ------------------------------------------------------------------ */
@@ -1549,7 +1425,6 @@ function paletteActions() {
     { kind: "command", label: "Toggle Files panel", hint: "", run: () => (state.leftOpen && state.panel === "project" ? hideLeftPanel() : showPanel("project")) },
     { kind: "command", label: "Toggle Layers panel", hint: "journal", run: () => (state.leftOpen && state.panel === "journal" ? hideLeftPanel() : showPanel("journal")) },
     { kind: "command", label: "Toggle Outline", hint: "", run: () => setRightOpen(!state.rightOpen) },
-    { kind: "command", label: "Toggle Output", hint: "", run: () => setBottomOpen(!state.bottomOpen) },
     { kind: "command", label: "Toggle Focus mode", hint: "Ctrl+Shift+F", run: () => { document.body.classList.toggle("focus"); refresh(); } },
     { kind: "command", label: state.mode === "insert" ? "Enter Normal mode" : "Enter Insert mode", hint: "Esc / i", run: () => setMode(state.mode === "insert" ? "normal" : "insert") },
     { kind: "command", label: "Show key menu", hint: "Space", run: () => { $("key-menu").hidden = false; } },
@@ -1702,14 +1577,10 @@ window.addEventListener(
 /* ------------------------------------------------------------------ */
 
 (async () => {
-  setBottomOpen(false);
   if (backend.kind === "memory") {
     await applyStats(backend.activate(backend.docs[0].name), { outline: true });
-    log("Web preview: in-memory document. The desktop build uses the Rust core with a durable journal.");
-    log("Opened palim/welcome.md");
   } else {
     await refresh();
-    log("Palim ready. Open a file by path.");
   }
   editor.focus();
 })();
