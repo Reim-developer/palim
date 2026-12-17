@@ -17,6 +17,7 @@ checkpoints the journal.
 | Journal | Append-only records, one per transaction, CRC-32 checked, `sync_data` before acknowledgement; a torn tail is ignored on recovery |
 | Save | Temporary file in the same directory, flush, atomic rename, directory flush, journal checkpoint |
 | Rendering | Virtualized line window; the webview never holds the whole document |
+| Encoding | Detected on open (byte order mark, valid UTF-8, or a stated heuristic); UTF-8/16/32, Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR. Non-UTF-8 files transcode to UTF-8 in memory and encode back on save; unmappable characters fail the save instead of being substituted |
 
 ## Layout
 
@@ -41,7 +42,12 @@ cargo run -p palim-desktop
 Enter a file path and choose Open. Editing keys follow the usual
 conventions: Ctrl+S saves, Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y
 redoes. Unsaved edits are journaled beside the file as
-`<name>.palim-journal` and recovered on the next open.
+`<name>.palim-journal` and recovered on the next open. The status bar
+shows the detected encoding and line ending next to the cursor
+position; clicking either reopens the file under another encoding,
+converts the encoding on save, or converts line endings. Replace
+all runs as one journaled transaction, so one undo restores the
+whole document.
 
 The full engine API is specified in [docs/api.md](docs/api.md).
 

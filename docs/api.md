@@ -3,7 +3,8 @@
 This document specifies the public API of `palim-core`. Positions are
 byte offsets into the document. Insert and delete positions must lie on
 UTF-8 character boundaries; violations return an error rather than
-splitting a character.
+splitting a character. The document model is always UTF-8; files in
+other encodings are transcoded on open and encoded back on save.
 
 ## `PieceTable`
 
@@ -54,15 +55,32 @@ journal at `<path>.palim-journal`.
 
 | Operation | Specification |
 | --- | --- |
-| `Document::open(path)` | Map the file (missing files open empty) and replay the journal, restoring unsaved state and undo history |
+| `Document::open(path)` | Detect the encoding, map plain UTF-8 (transcode other encodings), and replay the journal, restoring unsaved state and undo history |
+| `Document::open_with_encoding(path, encoding)` | Open interpreting the bytes as `encoding`, ignoring detection |
+| `encoding()`, `detection()`, `had_decode_errors()` | Save encoding, how it was decided (byte order mark, valid UTF-8, heuristic, user), and whether decoding replaced invalid sequences |
+| `set_encoding(encoding)` | Convert on the next save; text is unchanged, unmappable characters fail the save |
+| `reopen_with_encoding(encoding)` | Re-read the file under `encoding`, discarding unsaved edits and the journal |
+| `line_ending()`, `set_line_ending(eol)` | Detected LF/CRLF style; conversion applies on save |
+| `replace_all(needle, replacement)` | Replace every occurrence as one journaled transaction; returns the count |
 | `insert`, `delete`, `apply_transaction` | Journal first, then apply; a journal failure leaves the document unchanged |
 | `undo()`, `redo()` | Journal the effective inverse or forward edits, then apply |
 | `save()` | Atomic save: temporary file, flush, rename, directory flush, journal checkpoint |
 | `recovery()`, `is_dirty()`, `path()`, `len()`, `is_empty()`, `table()` | State accessors |
+
+## Encoding
+
+`TextEncoding` covers UTF-8 (with or without BOM), UTF-16 LE/BE,
+UTF-32 LE/BE, Windows-1252, Windows-1258, Shift_JIS, GBK, Big5, and
+EUC-KR. `detect(sample)` returns the encoding and a `Detection`
+stating how it was decided; a heuristic result is a guess the user
+can override. Legacy Vietnamese combining marks are composed on
+decode and decomposed on encode, so Windows-1258 text round-trips.
+`LineEnding` detects and applies LF or CRLF.
 
 ## Errors
 
 All fallible operations return `palim_core::Result<T>` with
 `palim_core::Error`: I/O failures, invalid positions or ranges,
 positions splitting a UTF-8 character, invalid UTF-8 materialization,
-and edits exceeding the journal record format.
+edits exceeding the journal record format, and characters the target
+encoding cannot represent (`Unmappable`).
