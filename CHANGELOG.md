@@ -8,3 +8,6 @@
   detection.
 - Atomic save with journal checkpointing.
 - Tauri desktop application with a virtualized line window.
+- JSONC settings in user (`~/.palim/settings.json`) and workspace
+  (`.palim/settings.json`) scopes, with schema diagnostics and a
+  synchronized Settings panel.

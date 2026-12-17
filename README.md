@@ -17,6 +17,7 @@ checkpoints the journal.
 | Journal | Append-only records, one per transaction, CRC-32 checked, `sync_data` before acknowledgement; a torn tail is ignored on recovery |
 | Save | Temporary file in the same directory, flush, atomic rename, directory flush, journal checkpoint |
 | Rendering | Virtualized line window; the webview never holds the whole document |
+| Settings | JSONC documents (comments, trailing commas): user `~/.palim/settings.json`, workspace `<workspace>/.palim/settings.json` overriding user; schema diagnostics underline typos with suggestions |
 | Encoding | Detected on open (byte order mark, valid UTF-8, or a stated heuristic); UTF-8/16/32, Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR. Non-UTF-8 files transcode to UTF-8 in memory and encode back on save; unmappable characters fail the save instead of being substituted |
 
 ## Layout
@@ -26,6 +27,9 @@ checkpoints the journal.
   backend, in-memory preview backend, syntax tinting.
 - `packages/keybindings` - key binding definitions, chord parsing,
   conflict detection.
+- `packages/settings` - JSONC settings parsing, schema validation
+  with typo suggestions, scope merging, comment-preserving
+  rewrites, and the shipped `settings.schema.json`.
 - `apps/desktop` - the Tauri desktop application. The interface is
   Svelte 5 with runes: state lives in `src/state` rune stores,
   components in `src/components` render chrome only, and the
@@ -58,9 +62,55 @@ pnpm test
 
 Enter a file path and choose Open. Editing keys follow the usual
 conventions: Ctrl+S saves, Ctrl+Z undoes, Ctrl+Shift+Z or Ctrl+Y
-redoes. Key bindings are customizable in Settings (Ctrl+,):
-select a binding, press the new keys, and the change applies
-immediately and persists. Conflicting bindings are marked. Unsaved edits are journaled beside the file as
+redoes.
+
+Settings are JSONC documents (JSON with comments and trailing
+commas), in two scopes:
+
+| Scope | Path | Precedence |
+| --- | --- | --- |
+| User | `~/.palim/settings.json` (`PALIM_HOME` replaces `~/.palim`) | Overrides defaults |
+| Workspace | `<workspace>/.palim/settings.json` | Overrides user |
+
+The workspace root is the nearest ancestor of the open document
+that already has a `.palim/settings.json`; when none exists, the
+document's directory is proposed and the file is created only
+when workspace settings are first written or opened. Both scopes
+share one shape:
+
+```jsonc
+{
+    // Comments and trailing commas are allowed.
+    "editor": {
+        "tabSize": 4,
+        "insertSpaces": true,
+    },
+    "keyBindings": [
+        { "command": "palette", "keys": "ctrl+k" },
+        { "command": "panelFiles", "keys": "space e", "scope": "normal" },
+    ],
+}
+```
+
+`keyBindings` entries override per command; unlisted commands
+keep their default keys, and a later entry for the same command
+wins. `scope` is `global` (every mode) or `normal` (Normal mode
+only) and defaults to the command's built-in scope. Unknown
+fields, commands, scopes, and malformed keys are underlined in
+the editor with a suggestion where one is plausible; valid
+entries apply even beside a typo, and a syntax error keeps the
+last valid settings effective. The schema ships as
+`packages/settings/settings.schema.json`.
+
+Settings (Ctrl+,) edits the same documents: choose User or
+Workspace, select a binding, and press the new keys; the change
+applies immediately, rewrites that scope's `settings.json`
+without dropping comments, and rows whose effective value comes
+from the other scope say so. Open JSON edits the document as
+text. Unsaved settings edits are journaled like any document
+and recovered on the next load. Conflicting bindings are marked.
+
+Unsaved edits are journaled beside the file as
 `<name>.palim-journal` and recovered on the next open. The status bar
 shows the detected encoding and line ending next to the cursor
 position; clicking either reopens the file under another encoding,

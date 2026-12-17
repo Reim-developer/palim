@@ -84,3 +84,30 @@ All fallible operations return `palim_core::Result<T>` with
 positions splitting a UTF-8 character, invalid UTF-8 materialization,
 edits exceeding the journal record format, and characters the target
 encoding cannot represent (`Unmappable`).
+
+## Settings files
+
+Settings are JSONC documents in two scopes. User settings live
+at `~/.palim/settings.json`, with `PALIM_HOME` replacing
+`~/.palim` when set. Workspace settings live at
+`<workspace>/.palim/settings.json`, where the workspace root is
+the nearest ancestor of the open document that already has one,
+or the document's directory when none does. Workspace settings
+override user settings, which override the defaults. Parsing,
+schema validation, and merging are specified by the
+`@palim/settings` package and its `settings.schema.json`; the
+core owns paths and durable replacement:
+
+| Operation | Specification |
+| --- | --- |
+| `user_settings_path()` | `$PALIM_HOME/settings.json`, else `~/.palim/settings.json`; error when no home is known |
+| `workspace_settings_path(hint)` | Nearest ancestor `.palim/settings.json` of the hint document, else `<document directory>/.palim/settings.json`; creates nothing |
+| `load_settings(hint)` | Both documents; missing files load empty with `exists == false`; journaled unsaved edits are replayed read-only, so they apply after a restart |
+| `write_settings(scope, text, hint)` | Atomic replacement: temporary file, flush, rename, directory flush; parent directories are created |
+| `ensure_settings(scope, hint)` | Creates the JSONC template when missing; returns current content either way |
+| `SettingsScope::label()`, `from_label(label)` | `"user"` and `"workspace"` labels for the frontend |
+
+The settings shape is one object with an `editor` object
+(`tabSize` 1-16, `insertSpaces`) and a `keyBindings` array of
+`{ "command", "keys", "scope"? }` entries. Configuration is
+declarative JSONC only; no settings file is executed.
