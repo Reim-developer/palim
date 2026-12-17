@@ -252,6 +252,30 @@ describe("memory backend", () => {
   });
 });
 
+describe("memory backend byte accounting", () => {
+  it("tracks UTF-8 bytes across edits, undo, and replace", async () => {
+    const backend = createMemoryBackend([
+      { name: "a.md", path: "a.md", text: "tiếng\ncat cat" },
+    ]);
+    const id = firstId(backend);
+    const initial = await backend.activate(id);
+    expect(initial.bytes).toBe(new TextEncoder().encode("tiếng\ncat cat").length);
+    await backend.insert(id, 1, 3, " dog");
+    expect((await backend.activate(id)).bytes).toBe(initial.bytes + 4);
+    await backend.undo(id);
+    expect((await backend.activate(id)).bytes).toBe(initial.bytes);
+    const replaced = await backend.replaceAll(id, "cat", "elephant");
+    expect(replaced.replaced).toBe(2);
+    expect(replaced.stats.bytes).toBe(initial.bytes + 10);
+    await backend.undo(id);
+    expect((await backend.activate(id)).bytes).toBe(initial.bytes);
+    await backend.deleteRange(id, 0, 0, 1, 3);
+    expect((await backend.getLines(id, 0, 5))).toEqual([" cat"]);
+    await backend.undo(id);
+    expect((await backend.getLines(id, 0, 5))).toEqual(["tiếng", "cat cat"]);
+  });
+});
+
 describe("tokenize", () => {
   it("classifies keywords, strings, numbers, and comments", () => {
     const tokens = tokenize('let x = "hi" + 42; // note');

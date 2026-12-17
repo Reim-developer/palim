@@ -89,10 +89,21 @@ function settingsScopeOf(path: string): SettingsScope | null {
 }
 
 /** One open document in the preview, with its own undo history. */
+/** One undoable edit as inverse operations. Storing whole
+ * line-array snapshots cost O(lines) pointers per keystroke;
+ * an entry here holds only the text it inserted or removed. */
+export interface UndoEntry {
+  undo: (doc: MemoryDocument) => void;
+  redo: (doc: MemoryDocument) => void;
+}
+
 export interface MemoryDocument extends DocumentSummary {
   lines: string[];
-  undoStack: string[][];
-  redoStack: string[][];
+  /** UTF-8 byte length of the LF-joined text, maintained
+   * incrementally so stats never re-encodes the document. */
+  bytes: number;
+  undoStack: UndoEntry[];
+  redoStack: UndoEntry[];
   encoding: Encoding;
   detection: Detection;
   decodeErrors: boolean;
@@ -100,7 +111,7 @@ export interface MemoryDocument extends DocumentSummary {
   /** Bytes as last opened or saved; reopen reinterprets these. */
   savedBytes: Uint8Array;
   /** Cached filter index: query plus matching line numbers. */
-  filter: { query: string; lines: number[] } | null;
+  filter: { query: string; lines: Uint32Array } | null;
 }
 
 export interface MemoryBackend extends Backend {
@@ -114,6 +125,16 @@ interface DocumentInit {
   decodeErrors?: boolean;
   lineEnding?: LineEnding;
   savedBytes?: Uint8Array;
+}
+
+/** UTF-8 byte length without encoding into a new buffer. */
+function utf8Length(text: string): number {
+  let bytes = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
 }
 
 export function createMemoryBackend(
@@ -142,6 +163,7 @@ export function createMemoryBackend(
     const doc = docs.find((entry) => entry.path === settingsPath(scope));
     if (doc) {
       doc.lines = text.split("\n");
+      doc.bytes = utf8Length(text);
       doc.filter = null;
       doc.savedBytes = encodeText(text, "UTF-8");
       doc.dirty = false;
@@ -209,7 +231,7 @@ export function createMemoryBackend(
       id: doc.id,
       name: doc.name,
       path: doc.path,
-      bytes: encodeText(doc.lines.join("\n"), "UTF-8").length,
+      bytes: doc.bytes,
       lines: doc.lines.length,
       dirty: doc.dirty,
       journaled: false,
@@ -225,15 +247,73 @@ export function createMemoryBackend(
       line_ending: doc.lineEnding,
     };
   };
-  const snapshot = (doc: MemoryDocument): void => {
+  const record = (doc: MemoryDocument, entry: UndoEntry): void => {
     doc.filter = null;
-    doc.undoStack.push(doc.lines.slice());
+    doc.undoStack.push(entry);
     if (doc.undoStack.length > 200) doc.undoStack.shift();
     doc.redoStack.length = 0;
     doc.dirty = true;
   };
   const chars = (doc: MemoryDocument, line: number): string[] =>
     Array.from(doc.lines[line] ?? "");
+  /* Raw edits without undo recording; the public operations
+   * wrap them with inverse entries. Byte length tracks the
+   * LF-joined text, so a newline in inserted text counts one. */
+  const rawInsert = (
+    doc: MemoryDocument,
+    line: number,
+    column: number,
+    text: string,
+  ): void => {
+    const parts = text.split("\n");
+    const current = chars(doc, line);
+    const before = current.slice(0, column).join("");
+    const after = current.slice(column).join("");
+    if (parts.length === 1) {
+      doc.lines[line] = before + text + after;
+    } else {
+      const replacement = parts.map((part, index) => {
+        if (index === 0) return before + part;
+        if (index === parts.length - 1) return part + after;
+        return part;
+      });
+      doc.lines.splice(line, 1, ...replacement);
+    }
+    doc.bytes += utf8Length(text);
+  };
+  const rawDelete = (
+    doc: MemoryDocument,
+    startLine: number,
+    startColumn: number,
+    endLine: number,
+    endColumn: number,
+  ): string => {
+    const removed =
+      startLine === endLine
+        ? chars(doc, startLine).slice(startColumn, endColumn).join("")
+        : [
+            chars(doc, startLine).slice(startColumn).join(""),
+            ...doc.lines.slice(startLine + 1, endLine),
+            chars(doc, endLine).slice(0, endColumn).join(""),
+          ].join("\n");
+    const head = chars(doc, startLine).slice(0, startColumn).join("");
+    const tail = chars(doc, endLine).slice(endColumn).join("");
+    doc.lines.splice(startLine, endLine - startLine + 1, head + tail);
+    doc.bytes -= utf8Length(removed);
+    return removed;
+  };
+  /** End position of `text` inserted at (line, column). */
+  const insertEnd = (
+    line: number,
+    column: number,
+    text: string,
+  ): { line: number; column: number } => {
+    const parts = text.split("\n");
+    const last = parts[parts.length - 1] ?? "";
+    return parts.length === 1
+      ? { line, column: column + Array.from(text).length }
+      : { line: line + parts.length - 1, column: Array.from(last).length };
+  };
 
   const addDocument = (
     name: string,
@@ -248,6 +328,7 @@ export function createMemoryBackend(
       name,
       path,
       lines: normalized.split("\n"),
+      bytes: utf8Length(normalized),
       undoStack: [],
       redoStack: [],
       dirty: false,
@@ -360,21 +441,13 @@ export function createMemoryBackend(
     ): Promise<Stats> {
       const doc = byId(id);
       if (!text) return stats(doc);
-      snapshot(doc);
-      const parts = text.split("\n");
-      const current = chars(doc, line);
-      const before = current.slice(0, column).join("");
-      const after = current.slice(column).join("");
-      if (parts.length === 1) {
-        doc.lines[line] = before + text + after;
-      } else {
-        const replacement = parts.map((part, index) => {
-          if (index === 0) return before + part;
-          if (index === parts.length - 1) return part + after;
-          return part;
-        });
-        doc.lines.splice(line, 1, ...replacement);
-      }
+      const end = insertEnd(line, column, text);
+      record(doc, {
+        undo: (target) =>
+          rawDelete(target, line, column, end.line, end.column),
+        redo: (target) => rawInsert(target, line, column, text),
+      });
+      rawInsert(doc, line, column, text);
       persistSettings(doc);
       return stats(doc);
     },
@@ -389,19 +462,28 @@ export function createMemoryBackend(
       if (startLine === endLine && startColumn === endColumn) {
         return stats(doc);
       }
-      snapshot(doc);
-      const head = chars(doc, startLine).slice(0, startColumn).join("");
-      const tail = chars(doc, endLine).slice(endColumn).join("");
-      doc.lines.splice(startLine, endLine - startLine + 1, head + tail);
+      const removed = rawDelete(
+        doc,
+        startLine,
+        startColumn,
+        endLine,
+        endColumn,
+      );
+      record(doc, {
+        undo: (target) => rawInsert(target, startLine, startColumn, removed),
+        redo: (target) =>
+          rawDelete(target, startLine, startColumn, endLine, endColumn),
+      });
       persistSettings(doc);
       return stats(doc);
     },
     async undo(id: number): Promise<Stats> {
       const doc = byId(id);
-      const previous = doc.undoStack.pop();
-      if (previous) {
-        doc.redoStack.push(doc.lines.slice());
-        doc.lines = previous;
+      const entry = doc.undoStack.pop();
+      if (entry) {
+        entry.undo(doc);
+        doc.redoStack.push(entry);
+        doc.filter = null;
         doc.dirty = true;
         persistSettings(doc);
       }
@@ -409,10 +491,11 @@ export function createMemoryBackend(
     },
     async redo(id: number): Promise<Stats> {
       const doc = byId(id);
-      const next = doc.redoStack.pop();
-      if (next) {
-        doc.undoStack.push(doc.lines.slice());
-        doc.lines = next;
+      const entry = doc.redoStack.pop();
+      if (entry) {
+        entry.redo(doc);
+        doc.undoStack.push(entry);
+        doc.filter = null;
         doc.dirty = true;
         persistSettings(doc);
       }
@@ -466,7 +549,10 @@ export function createMemoryBackend(
         doc.detection = "chosen by user";
         doc.decodeErrors = decodeErrors;
         doc.lineEnding = detectLineEnding(text);
-        doc.lines = applyLineEnding(text, "LF").split("\n");
+        const normalized = applyLineEnding(text, "LF");
+        doc.lines = normalized.split("\n");
+        doc.bytes = utf8Length(normalized);
+        doc.filter = null;
         doc.undoStack = [];
         doc.redoStack = [];
         doc.dirty = false;
@@ -497,15 +583,33 @@ export function createMemoryBackend(
       if (!query || query === replacement) {
         return { stats: stats(doc), replaced: 0 };
       }
+      /* Only changed lines are rewritten and remembered for
+       * undo; untouched lines keep their string identity. */
+      const changed: { line: number; before: string; after: string }[] = [];
       let replaced = 0;
-      const next = doc.lines.map((line) => {
+      doc.lines.forEach((line, index) => {
+        if (!line.includes(query)) return;
         const parts = line.split(query);
         replaced += parts.length - 1;
-        return parts.join(replacement);
+        changed.push({ line: index, before: line, after: parts.join(replacement) });
       });
       if (replaced > 0) {
-        snapshot(doc);
-        doc.lines = next;
+        const apply = (
+          target: MemoryDocument,
+          pick: (entry: (typeof changed)[number]) => string,
+        ): void => {
+          for (const entry of changed) {
+            target.bytes +=
+              utf8Length(pick(entry)) -
+              utf8Length(target.lines[entry.line] ?? "");
+            target.lines[entry.line] = pick(entry);
+          }
+        };
+        record(doc, {
+          undo: (target) => apply(target, (entry) => entry.before),
+          redo: (target) => apply(target, (entry) => entry.after),
+        });
+        apply(doc, (entry) => entry.after);
         persistSettings(doc);
       }
       return { stats: stats(doc), replaced };
@@ -529,12 +633,12 @@ export function createMemoryBackend(
             line,
             column: Array.from(text.slice(0, at)).length,
             offset:
-              lineStart + encodeText(text.slice(0, at), "UTF-8").length,
+              lineStart + utf8Length(text.slice(0, at)),
           });
           }
           from = at + Math.max(1, query.length);
         }
-        lineStart += encodeText(text, "UTF-8").length + 1;
+        lineStart += utf8Length(text) + 1;
       });
       return { matches, total };
     },
@@ -547,10 +651,11 @@ export function createMemoryBackend(
         doc.filter = null;
         return { total: doc.lines.length };
       }
-      const lines: number[] = [];
+      const matched: number[] = [];
       doc.lines.forEach((text, line) => {
-        if (text.includes(query)) lines.push(line);
+        if (text.includes(query)) matched.push(line);
       });
+      const lines = Uint32Array.from(matched);
       doc.filter = { query, lines };
       return { total: lines.length };
     },
@@ -561,15 +666,25 @@ export function createMemoryBackend(
     ): Promise<FilteredLine[]> {
       const doc = byId(id);
       if (!doc.filter) return [];
-      return doc.filter.lines
-        .slice(startRow, startRow + count)
-        .map((line) => ({ line, text: doc.lines[line] ?? "" }));
+      return Array.from(
+        doc.filter.lines.subarray(startRow, startRow + count),
+        (line) => ({ line, text: doc.lines[line] ?? "" }),
+      );
     },
     async rowOfLine(id: number, line: number): Promise<number | null> {
       const doc = byId(id);
       if (!doc.filter) return line;
-      const at = doc.filter.lines.indexOf(line);
-      return at === -1 ? null : at;
+      const lines = doc.filter.lines;
+      let low = 0;
+      let high = lines.length - 1;
+      while (low <= high) {
+        const mid = (low + high) >> 1;
+        const value = lines[mid] ?? -1;
+        if (value === line) return mid;
+        if (value < line) low = mid + 1;
+        else high = mid - 1;
+      }
+      return null;
     },
     async pollTail(id: number): Promise<TailPollResult> {
       /* No file exists behind a preview document; following is
