@@ -38,14 +38,19 @@ byte position.
 
 ## `Journal`
 
-An append-only, checksummed, write-ahead edit journal. Each record is
-one transaction: length, CRC-32 of the payload, encoded edits.
+An append-only, checksummed, write-ahead edit journal. The header
+carries a `BaseFingerprint` of the document state the edits apply
+to; each record is one transaction: length, CRC-32 of the payload,
+encoded edits. Recovery validates transactions against the text
+and discards a journal whose base no longer matches.
 
 | Operation | Specification |
 | --- | --- |
-| `Journal::open(path)` | Open or create the journal for appending |
+| `Journal::open(path, base)` | Open or create the journal for appending |
 | `append(edits)` | Append one transaction and flush with `sync_data` before returning |
-| `checkpoint()` | Truncate to the header after a successful save, and flush |
+| `checkpoint(base)` | Rewrite the header for the saved base after a successful save, and flush |
+| `Journal::truncate_to(path, valid_bytes, base)` | Drop a torn tail so later appends stay reachable |
+| `Journal::reset(path, base)` | Rewrite as an empty journal for `base`, discarding every transaction |
 | `Journal::replay(path)` | Validate and return the valid transaction prefix; parsing stops at the first incomplete or checksum-failing record and reports `torn_tail` |
 
 ## `Document`
@@ -70,7 +75,7 @@ before then.
 | `save()` | Atomic save: temporary file, flush, rename, directory flush, journal checkpoint. `NoPath` while untitled |
 | `save_as(path)` | Atomic save under `path` and bind to it; journaling moves to the new path, old and stale target journals are checkpointed |
 | `discard_journal()` | Checkpoint the journal without saving, so reopening does not recover unsaved edits |
-| `recovery()`, `is_dirty()`, `has_journaled_edits()`, `path()`, `is_untitled()`, `len()`, `is_empty()`, `table()` | State accessors; `path()` is `None` while untitled |
+| `recovery()`, `is_dirty()`, `has_journaled_edits()`, `exists_on_disk()`, `detection_label()`, `path()`, `is_untitled()`, `len()`, `is_empty()`, `table()` | State accessors; `path()` is `None` while untitled |
 
 ## Encoding
 
