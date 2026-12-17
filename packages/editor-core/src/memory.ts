@@ -6,114 +6,52 @@
 
 /* In-memory backend for the browser preview. Same interface and
  * stats shape as the Tauri commands, documents addressed by id in
- * both; editing, undo, find, and tabs behave identically, only
- * durability differs, and the status bar says so. */
+ * both. It starts empty, like the desktop: no seeded documents
+ * and no workspace until the user opens one. Picked files are
+ * decoded with the same detection the Rust core uses, encoding
+ * conversion and reopen act on the real bytes, and saving
+ * encodes with the chosen encoding and line ending, failing on
+ * unmappable characters. Only durability differs, and the
+ * status bar says so. */
 
 import { SETTINGS_TEMPLATE } from "@palim/settings";
 
-import { FIND_LIMIT } from "./types";
+import {
+  applyLineEnding,
+  decodeBytes,
+  detectEncoding,
+  detectLineEnding,
+  encodeText,
+} from "./encoding";
+import { ENCODINGS, FIND_LIMIT } from "./types";
 import type {
   Backend,
   DirectoryEntry,
   DirectoryListing,
   DocumentSummary,
+  Encoding,
   EncodingMode,
+  LineEnding,
   Match,
   ReplaceResult,
-  SampleDoc,
+  SeedDoc,
   SettingsFile,
   SettingsFiles,
   SettingsScope,
   Stats,
 } from "./types";
 
-export const SAMPLE_DOCS: SampleDoc[] = [
-  {
-    name: "welcome.md",
-    path: "palim/welcome.md",
-    text: [
-      "# Palim",
-      "",
-      "Text that is never lost. Every edit is written to a",
-      "write-ahead journal and synced before it applies, so",
-      "unsaved work survives a crash and undo history outlives",
-      "the process.",
-      "",
-      "## Try it",
-      "",
-      "- Click anywhere and type. The status bar tracks",
-      "  unsaved state, encoding, and line ending; Layers",
-      "  draws history as strata, one sheet per edit layer.",
-      "- File, Edit, and View menus carry every command;",
-      "  Ctrl+O opens a file, Ctrl+Shift+O a directory,",
-      "  Ctrl+W closes a tab (dirty tabs ask first).",
-      "- Ctrl+K opens the command palette: every action,",
-      "  file, and heading in one place.",
-      "- Esc enters Normal mode (hjkl, w, b, gg, G, v, x, u).",
-      "  i returns to Insert. Typing works by default.",
-      "  Key bindings are customizable in Settings (Ctrl+,),",
-      "  backed by JSONC settings: ~/.palim/settings.json for",
-      "  you, .palim/settings.json per workspace (it wins).",
-      "",
-      "## Design",
-      "",
-      "The document is a piece table over a memory-mapped",
-      "original. Opening a huge file does not load it into",
-      "RAM, and the webview only ever holds the visible",
-      "window of lines.",
-      "",
-      "```rust",
-      "let mut document = Document::open(path)?;",
-      "document.insert(offset, \"hello\")?; // journaled first",
-      "document.save()?;                   // atomic replace",
-      "```",
-      "",
-      "## Status",
-      "",
-      "This preview runs the real frontend against an",
-      "in-memory document. The desktop build swaps in the",
-      "Rust core; nothing else changes.",
-      "",
-    ].join("\n"),
-  },
-  {
-    name: "incident.sql",
-    path: "palim/incident.sql",
-    text: [
-      "-- Incident window: error rate by service, last hour.",
-      "SELECT service,",
-      "       status,",
-      "       count(*)              AS requests,",
-      "       percentile_cont(0.95)",
-      "         WITHIN GROUP (ORDER BY latency_ms) AS p95_ms",
-      "FROM   access_log",
-      "WHERE  ts >= now() - interval '1 hour'",
-      "  AND  status >= 500",
-      "GROUP  BY service, status",
-      "ORDER  BY requests DESC",
-      "LIMIT  50;",
-      "",
-      "-- Traces that crossed more than two services.",
-      "SELECT trace_id, count(DISTINCT service) AS hops",
-      "FROM   spans",
-      "WHERE  started_at >= '2026-12-17 20:00:00+07'",
-      "GROUP  BY trace_id",
-      "HAVING count(DISTINCT service) > 2;",
-      "",
-    ].join("\n"),
-  },
-];
+/* Settings in the preview live in browser storage, not on a
+ * filesystem; their paths say so. A scope that was never written
+ * does not exist yet, exactly like a missing settings file on
+ * the desktop. */
 
-/* Settings in the preview: two virtual documents mirroring
- * ~/.palim/settings.json and <workspace>/.palim/settings.json,
- * persisted to localStorage so a reload keeps them. The seeded
- * texts show the JSONC shape; the desktop build reads real
- * files through the Rust core instead. */
-
-export const USER_SETTINGS_PATH = "~/.palim/settings.json";
+export const USER_SETTINGS_PATH = "preview://user/.palim/settings.json";
+export const WORKSPACE_SETTINGS_PATH =
+  "preview://workspace/.palim/settings.json";
 
 const WORKSPACE_SETTINGS_SEED = `{
-    // Workspace settings: these override ~/.palim/settings.json
+    // Workspace settings: these override user settings
     // for this project only.
     "keyBindings": [],
 }
@@ -140,19 +78,9 @@ function storeSettings(scope: SettingsScope, text: string): void {
   }
 }
 
-function workspaceSettingsPath(hint?: string): string {
-  if (!hint) return "palim/.palim/settings.json";
-  const normalized = hint.replace(/\\/g, "/");
-  if (normalized.endsWith("/.palim/settings.json")) return normalized;
-  const slash = normalized.lastIndexOf("/");
-  const directory = slash === -1 ? "palim" : normalized.slice(0, slash);
-  return `${directory}/.palim/settings.json`;
-}
-
 function settingsScopeOf(path: string): SettingsScope | null {
-  const normalized = path.replace(/\\/g, "/");
-  if (normalized === USER_SETTINGS_PATH) return "user";
-  if (normalized.endsWith("/.palim/settings.json")) return "workspace";
+  if (path === USER_SETTINGS_PATH) return "user";
+  if (path === WORKSPACE_SETTINGS_PATH) return "workspace";
   return null;
 }
 
@@ -161,9 +89,11 @@ export interface MemoryDocument extends DocumentSummary {
   lines: string[];
   undoStack: string[][];
   redoStack: string[][];
-  encoding: string;
-  detection: string;
-  lineEnding: string;
+  encoding: Encoding;
+  decodeErrors: boolean;
+  lineEnding: LineEnding;
+  /** Bytes as last opened or saved; reopen reinterprets these. */
+  savedBytes: Uint8Array;
 }
 
 export interface MemoryBackend extends Backend {
@@ -171,72 +101,52 @@ export interface MemoryBackend extends Backend {
   docs: MemoryDocument[];
 }
 
+interface DocumentInit {
+  encoding?: Encoding;
+  decodeErrors?: boolean;
+  lineEnding?: LineEnding;
+  savedBytes?: Uint8Array;
+}
+
 export function createMemoryBackend(
-  seedDocs: readonly SampleDoc[] = SAMPLE_DOCS,
+  seedDocs: readonly SeedDoc[] = [],
 ): MemoryBackend {
   let nextId = 0;
   let untitledCounter = 0;
-  const docs: MemoryDocument[] = seedDocs.map((seed) => ({
-    id: ++nextId,
-    name: seed.name,
-    path: seed.path,
-    lines: seed.text.split("\n"),
-    undoStack: [],
-    redoStack: [],
-    dirty: false,
-    encoding: "UTF-8",
-    detection: "valid UTF-8",
-    lineEnding: "LF",
-  }));
-  if (docs.length === 0) {
-    throw new Error("createMemoryBackend needs at least one seed document");
-  }
+  const docs: MemoryDocument[] = [];
 
-  const settingsText: Record<SettingsScope, string> = {
-    user: storedSettings("user") ?? SETTINGS_TEMPLATE,
-    workspace: storedSettings("workspace") ?? WORKSPACE_SETTINGS_SEED,
+  const settingsText: Record<SettingsScope, string | null> = {
+    user: storedSettings("user"),
+    workspace: storedSettings("workspace"),
   };
-  const settingsPath = (scope: SettingsScope, hint?: string): string =>
-    scope === "user" ? USER_SETTINGS_PATH : workspaceSettingsPath(hint);
-  const settingsFile = (scope: SettingsScope, hint?: string): SettingsFile => ({
+  const settingsPath = (scope: SettingsScope): string =>
+    scope === "user" ? USER_SETTINGS_PATH : WORKSPACE_SETTINGS_PATH;
+  const settingsFile = (scope: SettingsScope): SettingsFile => ({
     scope,
-    path: settingsPath(scope, hint),
-    text: settingsText[scope],
-    exists: true,
+    path: settingsPath(scope),
+    text: settingsText[scope] ?? "",
+    exists: settingsText[scope] !== null,
   });
   const applySettingsText = (scope: SettingsScope, text: string): void => {
     settingsText[scope] = text;
     storeSettings(scope, text);
-    const doc = docs.find(
-      (entry) =>
-        entry.path !== null &&
-        (entry.path === settingsPath(scope) ||
-          settingsScopeOf(entry.path) === scope),
-    );
+    const doc = docs.find((entry) => entry.path === settingsPath(scope));
     if (doc) {
       doc.lines = text.split("\n");
+      doc.savedBytes = encodeText(text, "UTF-8");
       doc.dirty = false;
     }
   };
 
-  /* Virtual workspace tree for the preview. The seeded documents
-   * live under "palim/"; opening a directory replaces the tree
-   * with the picked files, kept as File objects and read only
-   * when opened, so picking a large directory reads nothing. */
-  let workspaceRoot = "palim";
+  /* Picked directory tree. Files stay as File objects and are
+   * read only when opened, so picking a large directory reads
+   * nothing. No directory is open until the user picks one. */
+  let workspaceRoot: string | null = null;
   const virtualFiles = new Map<string, File>();
-  const knownPaths = (): string[] => {
-    const paths = new Set<string>(virtualFiles.keys());
-    if (workspaceRoot === "palim") {
-      for (const doc of docs) if (doc.path) paths.add(doc.path);
-      paths.add("palim/.palim/settings.json");
-    }
-    return [...paths];
-  };
   const listDirectory = (path: string): DirectoryListing => {
     const prefix = path.endsWith("/") ? path : `${path}/`;
     const entries = new Map<string, DirectoryEntry>();
-    for (const known of knownPaths()) {
+    for (const known of virtualFiles.keys()) {
       if (!known.startsWith(prefix)) continue;
       const rest = known.slice(prefix.length);
       if (!rest) continue;
@@ -285,7 +195,7 @@ export function createMemoryBackend(
       id: doc.id,
       name: doc.name,
       path: doc.path,
-      bytes: doc.lines.join("\n").length,
+      bytes: encodeText(doc.lines.join("\n"), "UTF-8").length,
       lines: doc.lines.length,
       dirty: doc.dirty,
       recovered_transactions: 0,
@@ -293,8 +203,7 @@ export function createMemoryBackend(
       undo_depth: doc.undoStack.length,
       redo_depth: doc.redoStack.length,
       encoding: doc.encoding,
-      detection: doc.detection,
-      decode_errors: false,
+      decode_errors: doc.decodeErrors,
       line_ending: doc.lineEnding,
     };
   };
@@ -311,21 +220,66 @@ export function createMemoryBackend(
     name: string,
     path: string | null,
     text: string,
+    init: DocumentInit = {},
   ): MemoryDocument => {
+    const lineEnding = init.lineEnding ?? detectLineEnding(text);
+    const normalized = applyLineEnding(text, "LF");
     const doc: MemoryDocument = {
       id: ++nextId,
       name,
       path,
-      lines: text.split("\n"),
+      lines: normalized.split("\n"),
       undoStack: [],
       redoStack: [],
       dirty: false,
-      encoding: "UTF-8",
-      detection: "valid UTF-8",
-      lineEnding: "LF",
+      encoding: init.encoding ?? "UTF-8",
+      decodeErrors: init.decodeErrors ?? false,
+      lineEnding,
+      savedBytes:
+        init.savedBytes ??
+        encodeText(
+          applyLineEnding(normalized, lineEnding),
+          init.encoding ?? "UTF-8",
+        ),
     };
     docs.push(doc);
     return doc;
+  };
+
+  const addBytesDocument = (
+    name: string,
+    path: string,
+    bytes: Uint8Array,
+  ): MemoryDocument => {
+    const encoding = detectEncoding(bytes);
+    const { text, decodeErrors } = decodeBytes(bytes, encoding);
+    return addDocument(name, path, text, {
+      encoding,
+      decodeErrors,
+      savedBytes: bytes,
+    });
+  };
+
+  for (const seed of seedDocs) {
+    addDocument(seed.name, seed.path, seed.text);
+  }
+
+  /* Encodes the document as it would be written; throws on
+   * characters the encoding cannot represent. */
+  const encodeDocument = (doc: MemoryDocument): Uint8Array =>
+    encodeText(
+      applyLineEnding(doc.lines.join("\n"), doc.lineEnding),
+      doc.encoding,
+    );
+
+  const markSaved = (doc: MemoryDocument): void => {
+    doc.savedBytes = encodeDocument(doc);
+    doc.dirty = false;
+    const scope = doc.path === null ? null : settingsScopeOf(doc.path);
+    if (scope) {
+      settingsText[scope] = doc.lines.join("\n");
+      storeSettings(scope, settingsText[scope]);
+    }
   };
 
   const backend: MemoryBackend = {
@@ -335,16 +289,23 @@ export function createMemoryBackend(
       const existing = docs.find((entry) => entry.path === path);
       if (existing) return stats(existing);
       const scope = settingsScopeOf(path);
-      const name = scope
-        ? `settings.json (${scope === "user" ? "User" : "Workspace"})`
-        : path.split(/[\\/]/).pop() || path;
+      if (scope) {
+        return stats(
+          addDocument(
+            `settings.json (${scope === "user" ? "User" : "Workspace"})`,
+            path,
+            settingsText[scope] ?? "",
+          ),
+        );
+      }
       const virtual = virtualFiles.get(path);
-      const text = scope
-        ? settingsText[scope]
-        : virtual
-          ? (await virtual.text()).replace(/\r\n/g, "\n")
-          : "";
-      return stats(addDocument(name, path, text));
+      if (!virtual) {
+        throw new Error(`${path} is not available in the web preview`);
+      }
+      const bytes = new Uint8Array(await virtual.arrayBuffer());
+      return stats(
+        addBytesDocument(path.split(/[\\/]/).pop() || path, path, bytes),
+      );
     },
     async newDocument(): Promise<Stats> {
       untitledCounter += 1;
@@ -427,12 +388,7 @@ export function createMemoryBackend(
       if (doc.path === null) {
         throw new Error("document is untitled; save it under a path first");
       }
-      doc.dirty = false;
-      const scope = settingsScopeOf(doc.path);
-      if (scope) {
-        settingsText[scope] = doc.lines.join("\n");
-        storeSettings(scope, settingsText[scope]);
-      }
+      markSaved(doc);
       return stats(doc);
     },
     async saveAs(id: number, path: string): Promise<Stats> {
@@ -443,8 +399,12 @@ export function createMemoryBackend(
       if (owner) {
         throw new Error(`${path} is already open in another tab`);
       }
+      /* Encode before rebinding, so an unmappable character
+       * fails without moving the document. */
+      const savedBytes = encodeDocument(doc);
       doc.path = path;
       doc.name = path.split(/[\\/]/).pop() || path;
+      doc.savedBytes = savedBytes;
       doc.dirty = false;
       const scope = settingsScopeOf(path);
       if (scope) {
@@ -459,17 +419,32 @@ export function createMemoryBackend(
       mode: EncodingMode,
     ): Promise<Stats> {
       const doc = byId(id);
-      /* The preview holds decoded text, so reopen and convert
-       * differ only in the label the next save would use. */
-      if (encoding !== doc.encoding) {
-        doc.encoding = encoding;
-        doc.detection = "chosen by user";
-        if (mode === "convert") doc.dirty = true;
+      if (!(ENCODINGS as readonly string[]).includes(encoding)) {
+        throw new Error(`unsupported encoding ${encoding}`);
+      }
+      const target = encoding as Encoding;
+      if (mode === "reopen") {
+        /* Reinterpret the bytes as last opened or saved,
+         * discarding unsaved edits, as the desktop does. */
+        const { text, decodeErrors } = decodeBytes(doc.savedBytes, target);
+        doc.encoding = target;
+        doc.decodeErrors = decodeErrors;
+        doc.lineEnding = detectLineEnding(text);
+        doc.lines = applyLineEnding(text, "LF").split("\n");
+        doc.undoStack = [];
+        doc.redoStack = [];
+        doc.dirty = false;
+      } else if (target !== doc.encoding) {
+        doc.encoding = target;
+        doc.dirty = true;
       }
       return stats(doc);
     },
     async setLineEnding(id: number, lineEnding: string): Promise<Stats> {
       const doc = byId(id);
+      if (lineEnding !== "LF" && lineEnding !== "CRLF") {
+        throw new Error(`unsupported line ending ${lineEnding}`);
+      }
       if (lineEnding !== doc.lineEnding) {
         doc.lineEnding = lineEnding;
         doc.dirty = true;
@@ -499,6 +474,9 @@ export function createMemoryBackend(
       const doc = byId(id);
       const matches: Match[] = [];
       if (!query) return matches;
+      /* Offset is a document byte offset, as the Rust core
+       * reports, not a line-local character index. */
+      let lineStart = 0;
       doc.lines.forEach((text, line) => {
         let from = 0;
         for (;;) {
@@ -507,16 +485,19 @@ export function createMemoryBackend(
           matches.push({
             line,
             column: Array.from(text.slice(0, at)).length,
-            offset: at,
+            offset:
+              lineStart + encodeText(text.slice(0, at), "UTF-8").length,
           });
           from = at + Math.max(1, query.length);
         }
+        lineStart += encodeText(text, "UTF-8").length + 1;
       });
       return matches;
     },
     pickOpenFile(): Promise<Stats | null> {
       /* The preview has no filesystem path to hand back, so the
-       * picked file is read into a new in-memory document. */
+       * picked file is read into a new in-memory document under
+       * an explicit preview path. */
       return new Promise((resolve) => {
         const input = document.createElement("input");
         input.type = "file";
@@ -527,14 +508,14 @@ export function createMemoryBackend(
             return;
           }
           void file
-            .text()
-            .then((text) =>
+            .arrayBuffer()
+            .then((buffer) =>
               resolve(
                 stats(
-                  addDocument(
+                  addBytesDocument(
                     file.name,
                     `preview/${file.name}`,
-                    text.replace(/\r\n/g, "\n"),
+                    new Uint8Array(buffer),
                   ),
                 ),
               ),
@@ -549,7 +530,7 @@ export function createMemoryBackend(
       return null;
     },
     async workspace(): Promise<DirectoryListing | null> {
-      return listDirectory(workspaceRoot);
+      return workspaceRoot === null ? null : listDirectory(workspaceRoot);
     },
     pickOpenDirectory(): Promise<DirectoryListing | null> {
       return new Promise((resolve) => {
@@ -579,31 +560,27 @@ export function createMemoryBackend(
     async listDirectory(path: string): Promise<DirectoryListing> {
       return listDirectory(path);
     },
-    async loadSettings(workspaceHint?: string): Promise<SettingsFiles> {
+    async loadSettings(): Promise<SettingsFiles> {
       return {
-        user: settingsFile("user", workspaceHint),
-        workspace: settingsFile("workspace", workspaceHint),
+        user: settingsFile("user"),
+        workspace: settingsFile("workspace"),
       };
     },
     async writeSettings(
       scope: SettingsScope,
       text: string,
-      workspaceHint?: string,
     ): Promise<SettingsFile> {
       applySettingsText(scope, text);
-      return settingsFile(scope, workspaceHint);
+      return settingsFile(scope);
     },
-    async ensureSettings(
-      scope: SettingsScope,
-      workspaceHint?: string,
-    ): Promise<SettingsFile> {
-      if (!settingsText[scope]) {
+    async ensureSettings(scope: SettingsScope): Promise<SettingsFile> {
+      if (settingsText[scope] === null) {
         applySettingsText(
           scope,
           scope === "user" ? SETTINGS_TEMPLATE : WORKSPACE_SETTINGS_SEED,
         );
       }
-      return settingsFile(scope, workspaceHint);
+      return settingsFile(scope);
     },
   };
   return backend;

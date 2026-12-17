@@ -32,7 +32,6 @@ export interface Stats {
   /** Redo steps available; zero means redo is unavailable. */
   redo_depth: number;
   encoding: string;
-  detection: string;
   decode_errors: boolean;
   line_ending: string;
 }
@@ -51,8 +50,8 @@ export interface ReplaceResult {
   replaced: number;
 }
 
-/** A seeded sample document for the browser preview. */
-export interface SampleDoc {
+/** A document seeded into the preview backend, for tests. */
+export interface SeedDoc {
   name: string;
   path: string;
   text: string;
@@ -167,9 +166,8 @@ export interface Backend {
    * always null in the preview, which has no filesystem: the UI
    * asks for a name itself there. */
   pickSaveFile(defaultName: string): Promise<string | null>;
-  /** The workspace directory opened at startup, if any. The
-   * preview seeds one; the desktop starts with none until the
-   * user opens a directory. */
+  /** The workspace directory opened at startup, if any. Both
+   * backends start with none until the user opens a directory. */
   workspace(): Promise<DirectoryListing | null>;
   /** Native open-directory dialog, then list the chosen
    * directory. Null when the user cancels. The preview reads

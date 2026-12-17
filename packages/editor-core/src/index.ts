@@ -23,20 +23,27 @@ export type {
   LineEnding,
   Match,
   ReplaceResult,
-  SampleDoc,
+  SeedDoc,
   SettingsFile,
   SettingsFiles,
   SettingsScope,
   Stats,
 } from "./types";
-export { SAMPLE_DOCS, createMemoryBackend } from "./memory";
+export { createMemoryBackend } from "./memory";
 export type { MemoryBackend, MemoryDocument } from "./memory";
 export { createTauriBackend, hasTauri } from "./tauri";
 export type { TauriBackend } from "./tauri";
+export {
+  applyLineEnding,
+  decodeBytes,
+  detectEncoding,
+  detectLineEnding,
+  encodeText,
+} from "./encoding";
 export { KEYWORDS, tokenize } from "./tokenize";
 export type { Token, TokenClass, TokenizeLanguage } from "./tokenize";
 
-/** The real core under Tauri, the seeded preview anywhere else. */
+/** The real core under Tauri, the in-memory preview anywhere else. */
 export function createBackend(): Backend {
   return hasTauri() ? createTauriBackend() : createMemoryBackend();
 }

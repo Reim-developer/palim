@@ -11,7 +11,7 @@ import type { Backend, DocumentSummary, Stats } from "@palim/editor-core";
  * The document never lives in the webview under Tauri: the Rust
  * core owns the piece table, journal, and undo history, and the UI
  * renders a virtualized window of lines fetched per frame. In a
- * plain browser the in-memory backend serves the sample documents;
+ * plain browser the in-memory backend serves picked files;
  * editing, undo, find, and tabs behave identically, only
  * durability differs, and the status bar says so.
  *
@@ -30,7 +30,6 @@ export interface StatsView {
   undoDepth: number;
   redoDepth: number;
   encoding: string;
-  detection: string;
   decodeErrors: boolean;
   lineEnding: string;
 }
@@ -50,7 +49,6 @@ export function normalizeStats(stats: Stats): StatsView {
     undoDepth: stats.undo_depth,
     redoDepth: stats.redo_depth,
     encoding: stats.encoding || "UTF-8",
-    detection: stats.detection,
     decodeErrors: stats.decode_errors,
     lineEnding: stats.line_ending || "LF",
   };

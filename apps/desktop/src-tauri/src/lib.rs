@@ -105,7 +105,6 @@ pub struct Stats {
     undo_depth: usize,
     redo_depth: usize,
     encoding: String,
-    detection: String,
     decode_errors: bool,
     line_ending: String,
 }
@@ -134,7 +133,6 @@ fn stats(id: u64, open: &mut OpenDocument) -> Stats {
         undo_depth: document.table().undo_depth(),
         redo_depth: document.table().redo_depth(),
         encoding: document.encoding().label().to_owned(),
-        detection: document.detection().label().to_owned(),
         decode_errors: document.had_decode_errors(),
         line_ending: document.line_ending().label().to_owned(),
     }

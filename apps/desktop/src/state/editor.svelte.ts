@@ -3,7 +3,12 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import { FIND_LIMIT } from "@palim/editor-core";
+import {
+  FIND_LIMIT,
+  applyLineEnding,
+  encodeText,
+} from "@palim/editor-core";
+import type { Encoding, LineEnding } from "@palim/editor-core";
 import type {
   Backend,
   DirectoryEntry,
@@ -237,9 +242,8 @@ export class EditorStore {
     this.findSummary = "";
   }
 
-  /* Boot: the memory backend seeds the sample documents; under
-   * Tauri no document is open until the user opens one (welcome
-   * sheet). Either way the first open document becomes active. */
+  /* Boot: no document is open until the user opens one (welcome
+   * sheet), on either backend. */
   boot(): Promise<void> {
     if (this.#booted) return Promise.resolve();
     this.#booted = true;
@@ -589,7 +593,14 @@ export class EditorStore {
       0,
       Number.MAX_SAFE_INTEGER,
     );
-    const blob = new Blob([lines.join("\n")], { type: "text/plain" });
+    const stats = await this.#backend.activate(id);
+    const bytes = encodeText(
+      applyLineEnding(lines.join("\n"), stats.line_ending as LineEnding),
+      stats.encoding as Encoding,
+    );
+    const blob = new Blob([bytes.buffer as ArrayBuffer], {
+      type: "application/octet-stream",
+    });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;

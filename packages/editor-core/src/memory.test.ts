@@ -5,11 +5,11 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { SAMPLE_DOCS, createMemoryBackend } from "./memory";
+import { createMemoryBackend } from "./memory";
 import { tokenize } from "./tokenize";
-import type { SampleDoc } from "./types";
+import type { SeedDoc } from "./types";
 
-const seed = (text: string): SampleDoc[] => [
+const seed = (text: string): SeedDoc[] => [
   { name: "note.md", path: "palim/note.md", text },
 ];
 
@@ -18,20 +18,29 @@ const firstId = (backend: ReturnType<typeof createMemoryBackend>): number =>
   backend.docs[0]?.id ?? 0;
 
 describe("memory backend", () => {
-  it("seeds the sample documents and reports stats", async () => {
+  it("starts empty, with no seeded documents or workspace", async () => {
     const backend = createMemoryBackend();
     expect(backend.kind).toBe("memory");
-    expect(backend.docs.map((doc) => doc.name)).toEqual([
-      "welcome.md",
-      "incident.sql",
-    ]);
-    const stats = await backend.open("palim/welcome.md");
-    expect(stats.path).toBe("palim/welcome.md");
+    expect(backend.docs).toEqual([]);
+    expect(await backend.workspace()).toBeNull();
+    await expect(backend.open("palim/welcome.md")).rejects.toThrow(
+      "not available in the web preview",
+    );
+  });
+
+  it("reports real stats for a seeded document", async () => {
+    const backend = createMemoryBackend(seed("xin chào 🎉\nsecond"));
+    const stats = await backend.open("palim/note.md");
+    expect(stats.path).toBe("palim/note.md");
     expect(stats.dirty).toBe(false);
     expect(stats.undo_depth).toBe(0);
     expect(stats.encoding).toBe("UTF-8");
     expect(stats.line_ending).toBe("LF");
-    expect(stats.lines).toBe(SAMPLE_DOCS[0]?.text.split("\n").length);
+    expect(stats.lines).toBe(2);
+    /* Bytes are UTF-8 bytes, not UTF-16 code units. */
+    expect(stats.bytes).toBe(
+      new TextEncoder().encode("xin chào 🎉\nsecond").length,
+    );
   });
 
   it("counts lines like the Rust core: trailing newline adds one", async () => {
@@ -89,7 +98,7 @@ describe("memory backend", () => {
     expect(await backend.find(firstId(backend), "foo")).toEqual([
       { line: 0, column: 0, offset: 0 },
       { line: 0, column: 8, offset: 8 },
-      { line: 1, column: 4, offset: 4 },
+      { line: 1, column: 4, offset: 16 },
     ]);
     expect(await backend.find(firstId(backend), "")).toEqual([]);
     expect(await backend.find(firstId(backend), "missing")).toEqual([]);
@@ -99,6 +108,8 @@ describe("memory backend", () => {
     const backend = createMemoryBackend(seed("a\u{1F600}b foo"));
     const matches = await backend.find(firstId(backend), "foo");
     expect(matches[0]?.column).toBe(4);
+    /* Offset is a document byte offset, as the Rust core reports. */
+    expect(matches[0]?.offset).toBe(7);
   });
 
   it("replaces all occurrences as one undo step", async () => {
@@ -118,24 +129,32 @@ describe("memory backend", () => {
     const backend = createMemoryBackend(seed("abc"));
     let stats = await backend.setEncoding(firstId(backend), "Windows-1258", "convert");
     expect(stats.encoding).toBe("Windows-1258");
-    expect(stats.detection).toBe("chosen by user");
     expect(stats.dirty).toBe(true);
     await backend.save(firstId(backend));
+    await backend.insert(firstId(backend), 0, 3, "d");
     stats = await backend.setEncoding(firstId(backend), "UTF-8", "reopen");
     expect(stats.encoding).toBe("UTF-8");
     expect(stats.dirty).toBe(false);
+    /* Reopen reinterprets the saved bytes and discards edits. */
+    expect(await backend.getLines(firstId(backend), 0, 1)).toEqual(["abc"]);
     stats = await backend.setLineEnding(firstId(backend), "CRLF");
     expect(stats.line_ending).toBe("CRLF");
     expect(stats.dirty).toBe(true);
   });
 
-  it("loads user and workspace settings documents", async () => {
+  it("loads settings as missing until they are created", async () => {
     const backend = createMemoryBackend();
-    const files = await backend.loadSettings("palim/welcome.md");
-    expect(files.user.path).toBe("~/.palim/settings.json");
-    expect(files.workspace.path).toBe("palim/.palim/settings.json");
-    expect(files.user.text).toContain('"keyBindings"');
-    expect(files.workspace.text).toContain("override");
+    const files = await backend.loadSettings();
+    expect(files.user.path).toBe("preview://user/.palim/settings.json");
+    expect(files.workspace.path).toBe(
+      "preview://workspace/.palim/settings.json",
+    );
+    expect(files.user.exists).toBe(false);
+    expect(files.user.text).toBe("");
+    expect(files.workspace.exists).toBe(false);
+    const ensured = await backend.ensureSettings("user");
+    expect(ensured.exists).toBe(true);
+    expect(ensured.text).toContain('"keyBindings"');
   });
 
   it("writes settings and opens them as scoped documents", async () => {
@@ -143,11 +162,10 @@ describe("memory backend", () => {
     const written = await backend.writeSettings(
       "workspace",
       '{ "keyBindings": [{ "command": "save", "keys": "ctrl+w" }] }',
-      "palim/welcome.md",
     );
     expect(written.exists).toBe(true);
     const opened = await backend.open(written.path);
-    expect(opened.path).toBe("palim/.palim/settings.json");
+    expect(opened.path).toBe("preview://workspace/.palim/settings.json");
     expect(backend.docs.map((doc) => doc.name)).toContain(
       "settings.json (Workspace)",
     );
@@ -156,45 +174,27 @@ describe("memory backend", () => {
     /* Editing then saving the settings document persists it. */
     await backend.insert(opened.id, 0, 0, "// edited\n");
     await backend.save(opened.id);
-    const reloaded = await backend.loadSettings("palim/welcome.md");
+    const reloaded = await backend.loadSettings();
     expect(reloaded.workspace.text).toContain("// edited");
   });
 
   it("keeps documents independent across activate and open", async () => {
-    const backend = createMemoryBackend();
+    const backend = createMemoryBackend([
+      { name: "a.md", path: "notes/a.md", text: "a" },
+      { name: "b.sql", path: "notes/b.sql", text: "select 1" },
+    ]);
     await backend.insert(firstId(backend), 0, 0, "edited ");
     const sql = await backend.activate(backend.docs[1]?.id ?? 0);
-    expect(sql.path).toBe("palim/incident.sql");
+    expect(sql.path).toBe("notes/b.sql");
     expect(sql.dirty).toBe(false);
-    const welcome = await backend.activate(firstId(backend));
-    expect(welcome.dirty).toBe(true);
-    const opened = await backend.open("notes/scratch.txt");
-    expect(opened.path).toBe("notes/scratch.txt");
-    expect(backend.docs.map((doc) => doc.name)).toContain("scratch.txt");
-    expect(await backend.getLines(opened.id, 0, 1)).toEqual([""]);
+    const first = await backend.activate(firstId(backend));
+    expect(first.dirty).toBe(true);
   });
   it("opens the same path once and activates the existing tab", async () => {
-    const backend = createMemoryBackend();
-    const again = await backend.open("palim/welcome.md");
+    const backend = createMemoryBackend(seed("note"));
+    const again = await backend.open("palim/note.md");
     expect(again.id).toBe(firstId(backend));
-    expect(backend.docs).toHaveLength(2);
-  });
-
-  it("lists the seeded workspace one level at a time", async () => {
-    const backend = createMemoryBackend();
-    const root = await backend.workspace();
-    expect(root?.path).toBe("palim");
-    expect(root?.entries.map((entry) => entry.name)).toEqual([
-      ".palim",
-      "incident.sql",
-      "welcome.md",
-    ]);
-    expect(root?.entries[0]?.isDirectory).toBe(true);
-    expect(root?.truncated).toBe(false);
-    const nested = await backend.listDirectory("palim/.palim");
-    expect(nested.entries.map((entry) => entry.path)).toEqual([
-      "palim/.palim/settings.json",
-    ]);
+    expect(backend.docs).toHaveLength(1);
   });
 
   it("creates untitled documents and saves them under a path", async () => {
@@ -212,18 +212,15 @@ describe("memory backend", () => {
     const second = await backend.newDocument();
     expect(second.name).toBe("Untitled-2");
     await expect(
-      backend.saveAs(second.id, "palim/welcome.md"),
+      backend.saveAs(second.id, "notes/draft.md"),
     ).rejects.toThrow("already open");
   });
 
   it("closes documents by id and lists the rest in tab order", async () => {
-    const backend = createMemoryBackend();
+    const backend = createMemoryBackend(seed("note"));
     const untitled = await backend.newDocument();
     const remaining = await backend.close(firstId(backend), true);
-    expect(remaining.map((doc) => doc.name)).toEqual([
-      "incident.sql",
-      "Untitled-1",
-    ]);
+    expect(remaining.map((doc) => doc.name)).toEqual(["Untitled-1"]);
     await expect(backend.activate(999)).rejects.toThrow("not open");
     expect((await backend.listDocuments()).map((doc) => doc.id)).toContain(
       untitled.id,
