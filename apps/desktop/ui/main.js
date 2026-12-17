@@ -48,14 +48,14 @@ const SAMPLE_DOCS = [
       "",
       "## Try it",
       "",
-      "- Click anywhere and type. The journal pill in the",
-      "  toolbar tracks unsaved state.",
-      "- Ctrl+Z / Ctrl+Shift+Z walk the undo history.",
-      "- Ctrl+F opens Find; results jump to the match.",
-      "- The Structure tool window on the right lists the",
-      "  headings of this document.",
-      "- Drag the panel edges. Tool windows toggle from the",
-      "  stripes, like a real IDE.",
+      "- Click anywhere and type. The journal pill tracks",
+      "  unsaved state; the Layers panel draws history as",
+      "  strata, one sheet per layer of edits.",
+      "- Ctrl+K opens the command palette: every action,",
+      "  file, and heading in one place.",
+      "- Esc enters Normal mode (hjkl, w, b, gg, G, v, x, u).",
+      "  Space opens a key menu that teaches the bindings.",
+      "  i returns to Insert. Typing works by default.",
       "",
       "## Design",
       "",
@@ -251,8 +251,12 @@ const state = {
   panel: "project",
   leftOpen: true,
   rightOpen: false,
-  bottomOpen: true,
+  bottomOpen: false,
   outline: [],
+  mode: "insert", // "insert" types; "normal" is modal, Esc/i switch
+  pendingG: false,
+  spacePending: false,
+  selecting: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -629,6 +633,34 @@ function renderProject() {
     dd.textContent = value;
     journal.append(dt, dd);
   }
+
+  /* History as strata: newest layer on top. */
+  const strata = $("strata");
+  strata.textContent = "";
+  const layer = (cls, text) => {
+    const el = document.createElement("div");
+    el.className = `stratum ${cls}`;
+    el.textContent = text;
+    strata.append(el);
+  };
+  if (!state.stats) {
+    layer("empty", "no document");
+  } else {
+    layer(
+      "top",
+      state.stats.dirty ? "unsaved edits (journaled)" : "saved sheet",
+    );
+    layer(
+      state.stats.can_undo ? "mid" : "empty",
+      state.stats.can_undo ? "undo history" : "undo history empty",
+    );
+    layer(
+      state.stats.recovered_transactions > 0 ? "low" : "empty",
+      state.stats.recovered_transactions > 0
+        ? `recovered ${state.stats.recovered_transactions} layer(s)`
+        : "original",
+    );
+  }
 }
 
 function renderOutline() {
@@ -703,14 +735,14 @@ function renderStatus() {
     return span;
   };
   if (!state.stats) {
-    pill.textContent = "journal: idle";
+    pill.textContent = "journal idle";
     pill.className = "pill";
     item(left, backend.kind === "tauri" ? "Rust core" : "Web preview");
     $("status-message").textContent = "Open a file to begin.";
     return;
   }
   const s = state.stats;
-  pill.textContent = s.dirty ? "journal: unsaved" : "journal: saved";
+  pill.textContent = s.dirty ? "journal unsaved" : "journal saved";
   pill.className = `pill ${s.dirty ? "dirty" : "saved"}`;
   item(left, backend.kind === "tauri" ? "Rust core" : "Web preview", "accent");
   if (s.recovered_transactions > 0) {
@@ -887,7 +919,7 @@ editor.addEventListener("keydown", (event) => {
   if (!state.stats) return;
   const handled =
     event.ctrlKey || event.metaKey ||
-    ["Enter", "Backspace", "Delete", "Tab", "Home", "End",
+    ["Enter", "Backspace", "Delete", "Tab", "Home", "End", "Escape",
      "PageDown", "PageUp"].includes(event.key) ||
     event.key.startsWith("Arrow") || event.key.length === 1;
   if (!handled) return;
@@ -895,11 +927,172 @@ editor.addEventListener("keydown", (event) => {
   enqueue(() => handleKey(event));
 });
 
+function setMode(mode) {
+  state.mode = mode;
+  state.pendingG = false;
+  state.spacePending = false;
+  if (mode === "insert") {
+    state.selecting = false;
+    $("key-menu").hidden = true;
+  }
+  document.body.dataset.mode = mode;
+  $("mode-pill").textContent = mode.toUpperCase();
+  $("status-mode").textContent = mode.toUpperCase();
+  renderLines();
+}
+
+async function wordMove(direction) {
+  const lines = await backend.getLines(0, state.stats.lines);
+  const flat = [];
+  lines.forEach((text, line) => {
+    Array.from(text).forEach((ch, column) => flat.push({ line, column, ch }));
+    flat.push({ line, column: Array.from(text).length, ch: "\n" });
+  });
+  let index = flat.findIndex(
+    (entry) =>
+      entry.line === state.cursor.line && entry.column === state.cursor.column,
+  );
+  if (index === -1) index = flat.length - 1;
+  const isWord = (ch) => /[\p{L}\p{N}_]/u.test(ch);
+  if (direction > 0) {
+    while (index < flat.length - 1 && isWord(flat[index].ch)) index += 1;
+    while (index < flat.length - 1 && !isWord(flat[index].ch)) index += 1;
+  } else {
+    index = Math.max(0, index - 1);
+    while (index > 0 && !isWord(flat[index].ch)) index -= 1;
+    while (index > 0 && isWord(flat[index - 1].ch)) index -= 1;
+  }
+  const target = flat[index] || { line: 0, column: 0 };
+  moveCursor(target.line, target.column, state.selecting);
+  await refresh();
+}
+
+/* Normal mode: selection-first modal editing. Space opens the key
+ * menu, so bindings are discoverable in place, not memorized. */
+async function handleNormalKey(event) {
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key;
+  const { line, column } = state.cursor;
+  const extend = state.selecting;
+  if (state.spacePending) {
+    state.spacePending = false;
+    $("key-menu").hidden = true;
+    if (key === "f") {
+      showPanel("search");
+      $("query").focus();
+      $("query").select();
+    } else if (key === "o") {
+      setRightOpen(!state.rightOpen);
+    } else if (key === "s") {
+      await saveDocument();
+    } else if (key === "e") {
+      showPanel("project");
+    } else if (key === "l") {
+      showPanel("journal");
+    }
+    return true;
+  }
+  if (mod && key.toLowerCase() === "r") {
+    state.anchor = null;
+    await applyStats(await backend.redo());
+    return true;
+  }
+  if (mod) return false; // shared Ctrl bindings fall through
+  switch (key) {
+    case "Escape":
+      state.selecting = false;
+      state.anchor = null;
+      $("key-menu").hidden = true;
+      await refresh();
+      return true;
+    case "i":
+      setMode("insert");
+      return true;
+    case "a":
+      moveCursor(line, column + 1, false);
+      setMode("insert");
+      await refresh();
+      return true;
+    case "h":
+    case "ArrowLeft":
+      moveCursor(line, Math.max(0, column - 1), extend);
+      break;
+    case "l":
+    case "ArrowRight":
+      moveCursor(line, column + 1, extend);
+      break;
+    case "j":
+    case "ArrowDown":
+      moveCursor(Math.min(state.stats.lines - 1, line + 1), column, extend);
+      break;
+    case "k":
+    case "ArrowUp":
+      moveCursor(Math.max(0, line - 1), column, extend);
+      break;
+    case "w":
+      await wordMove(1);
+      return true;
+    case "b":
+      await wordMove(-1);
+      return true;
+    case "g":
+      if (state.pendingG) {
+        state.pendingG = false;
+        moveCursor(0, 0, extend);
+      } else {
+        state.pendingG = true;
+        return true;
+      }
+      break;
+    case "G":
+      moveCursor(state.stats.lines - 1, 0, extend);
+      break;
+    case "0":
+      moveCursor(line, 0, extend);
+      break;
+    case "$": {
+      const current = state.lines[line - state.topLine] || "";
+      moveCursor(line, Array.from(current).length, extend);
+      break;
+    }
+    case "v":
+      state.selecting = !state.selecting;
+      state.anchor = state.selecting ? { ...state.cursor } : null;
+      break;
+    case "x":
+      await deleteChar();
+      return true;
+    case "u":
+      state.anchor = null;
+      state.selecting = false;
+      await applyStats(await backend.undo());
+      return true;
+    case " ":
+      state.spacePending = true;
+      $("key-menu").hidden = false;
+      return true;
+    default:
+      return true; // unbound keys never insert text in Normal mode
+  }
+  state.pendingG = false;
+  await refresh();
+  return true;
+}
+
 async function handleKey(event) {
   const mod = event.ctrlKey || event.metaKey;
   const key = event.key;
   const { line, column } = state.cursor;
   try {
+    if (key === "Escape" && state.mode === "insert") {
+      event.preventDefault();
+      setMode("normal");
+      return;
+    }
+    if (state.mode === "normal" && (await handleNormalKey(event))) {
+      event.preventDefault();
+      return;
+    }
     if (mod && key.toLowerCase() === "s") {
       event.preventDefault();
       await saveDocument();
@@ -1231,10 +1424,10 @@ $("query").addEventListener("keydown", (event) => {
 });
 
 /* ------------------------------------------------------------------ */
-/* Tool windows                                                        */
+/* Panels: cards summoned from the rail, never permanent chrome       */
 /* ------------------------------------------------------------------ */
 
-const PANEL_TITLES = { project: "Project", search: "Find", journal: "Journal" };
+const PANEL_TITLES = { project: "Files", search: "Find", journal: "Layers" };
 
 function showPanel(name) {
   state.panel = name;
@@ -1245,7 +1438,7 @@ function showPanel(name) {
   for (const key of Object.keys(PANEL_TITLES)) {
     $(`panel-${key}`).hidden = key !== name;
   }
-  document.querySelectorAll("#left-stripe .stripe-btn[data-panel]").forEach((btn) => {
+  document.querySelectorAll("#rail .rail-btn[data-panel]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.panel === name);
   });
   refresh();
@@ -1254,26 +1447,25 @@ function hideLeftPanel() {
   state.leftOpen = false;
   $("left-panel").hidden = true;
   $("left-resizer").hidden = true;
-  document.querySelectorAll("#left-stripe .stripe-btn[data-panel]").forEach((btn) => {
+  document.querySelectorAll("#rail .rail-btn[data-panel]").forEach((btn) => {
     btn.classList.remove("active");
   });
   refresh();
 }
-document.querySelectorAll("#left-stripe .stripe-btn[data-panel]").forEach((btn) => {
+document.querySelectorAll("#rail .rail-btn[data-panel]").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (state.leftOpen && state.panel === btn.dataset.panel) hideLeftPanel();
     else showPanel(btn.dataset.panel);
   });
 });
 $("panel-close").addEventListener("click", hideLeftPanel);
-$("search-toggle").addEventListener("click", () => {
-  showPanel("search");
-  $("query").focus();
-  $("query").select();
+$("keys-toggle").addEventListener("click", () => {
+  $("key-menu").hidden = !$("key-menu").hidden;
 });
-$("menu-btn").addEventListener("click", () => {
-  if (state.leftOpen) hideLeftPanel();
-  else showPanel(state.panel);
+$("focus-toggle").addEventListener("click", () => {
+  document.body.classList.toggle("focus");
+  refresh();
+  editor.focus();
 });
 
 function setBottomOpen(open) {
@@ -1320,20 +1512,20 @@ function dragResize(handle, onMove) {
   });
 }
 dragResize($("left-resizer"), (event) => {
-  const width = Math.max(180, Math.min(520, event.clientX - 42));
+  const width = Math.max(180, Math.min(520, event.clientX - 76));
   document.documentElement.style.setProperty("--left-width", `${width}px`);
 });
 dragResize($("right-resizer"), (event) => {
   const width = Math.max(
     180,
-    Math.min(520, window.innerWidth - 42 - event.clientX),
+    Math.min(520, window.innerWidth - 18 - event.clientX),
   );
   document.documentElement.style.setProperty("--right-width", `${width}px`);
 });
 dragResize($("bottom-resizer"), (event) => {
   const height = Math.max(
     80,
-    Math.min(480, window.innerHeight - 26 - event.clientY),
+    Math.min(480, window.innerHeight - 36 - event.clientY),
   );
   document.documentElement.style.setProperty("--bottom-height", `${height}px`);
 });
@@ -1341,11 +1533,176 @@ dragResize($("bottom-resizer"), (event) => {
 window.addEventListener("resize", () => refresh());
 
 /* ------------------------------------------------------------------ */
+/* Command palette: every action, file, and heading in one place      */
+/* ------------------------------------------------------------------ */
+
+let paletteItems = [];
+let paletteIndex = 0;
+
+function paletteActions() {
+  const actions = [
+    { kind: "command", label: "Open file by path", hint: "Files panel", run: () => { showPanel("project"); $("path").focus(); } },
+    { kind: "command", label: "Save", hint: "Ctrl+S", run: () => saveDocument() },
+    { kind: "command", label: "Undo", hint: "Ctrl+Z", run: async () => { state.anchor = null; await applyStats(await backend.undo()); } },
+    { kind: "command", label: "Redo", hint: "Ctrl+Shift+Z", run: async () => { state.anchor = null; await applyStats(await backend.redo()); } },
+    { kind: "command", label: "Find in file", hint: "Ctrl+F", run: () => { showPanel("search"); $("query").focus(); $("query").select(); } },
+    { kind: "command", label: "Toggle Files panel", hint: "", run: () => (state.leftOpen && state.panel === "project" ? hideLeftPanel() : showPanel("project")) },
+    { kind: "command", label: "Toggle Layers panel", hint: "journal", run: () => (state.leftOpen && state.panel === "journal" ? hideLeftPanel() : showPanel("journal")) },
+    { kind: "command", label: "Toggle Outline", hint: "", run: () => setRightOpen(!state.rightOpen) },
+    { kind: "command", label: "Toggle Output", hint: "", run: () => setBottomOpen(!state.bottomOpen) },
+    { kind: "command", label: "Toggle Focus mode", hint: "Ctrl+Shift+F", run: () => { document.body.classList.toggle("focus"); refresh(); } },
+    { kind: "command", label: state.mode === "insert" ? "Enter Normal mode" : "Enter Insert mode", hint: "Esc / i", run: () => setMode(state.mode === "insert" ? "normal" : "insert") },
+    { kind: "command", label: "Show key menu", hint: "Space", run: () => { $("key-menu").hidden = false; } },
+    { kind: "command", label: "Go to top", hint: "gg", run: async () => { moveCursor(0, 0, false); await refresh(true); } },
+    { kind: "command", label: "Go to bottom", hint: "G", run: async () => { if (state.stats) { moveCursor(state.stats.lines - 1, 0, false); await refresh(true); } } },
+  ];
+  if (backend.kind === "memory") {
+    for (const doc of backend.docs) {
+      actions.push({
+        kind: "file",
+        label: doc.name,
+        hint: doc.path,
+        run: () => activateTab(doc.name),
+      });
+    }
+  }
+  for (const entry of state.outline) {
+    actions.push({
+      kind: "heading",
+      label: entry.label,
+      hint: `line ${entry.line + 1}`,
+      run: async () => {
+        state.cursor = { line: entry.line, column: 0 };
+        state.anchor = null;
+        await refresh(true);
+      },
+    });
+  }
+  return actions;
+}
+
+function fuzzyScore(query, label) {
+  const q = query.toLowerCase();
+  const text = label.toLowerCase();
+  if (!q) return 0;
+  const direct = text.indexOf(q);
+  if (direct !== -1) return 100 - direct;
+  let score = 0;
+  let at = 0;
+  for (const ch of q) {
+    const found = text.indexOf(ch, at);
+    if (found === -1) return -1;
+    score += found === at ? 3 : 1;
+    at = found + 1;
+  }
+  return score;
+}
+
+function renderPalette() {
+  const query = $("palette-input").value.trim();
+  paletteItems = paletteActions()
+    .map((item) => ({ item, score: fuzzyScore(query, item.label) }))
+    .filter((entry) => entry.score >= 0)
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.item);
+  paletteIndex = Math.max(0, Math.min(paletteIndex, paletteItems.length - 1));
+  const list = $("palette-list");
+  list.textContent = "";
+  if (!paletteItems.length) {
+    const empty = document.createElement("div");
+    empty.className = "palette-empty";
+    empty.textContent = "No matching command, file, or heading.";
+    list.append(empty);
+    return;
+  }
+  paletteItems.forEach((item, index) => {
+    const row = document.createElement("div");
+    row.className = "palette-row" + (index === paletteIndex ? " selected" : "");
+    const kind = document.createElement("span");
+    kind.className = "kind";
+    kind.textContent = item.kind;
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = item.label;
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    hint.textContent = item.hint;
+    row.append(kind, label, hint);
+    row.addEventListener("click", () => runPaletteItem(index));
+    list.append(row);
+  });
+  const selected = list.children[paletteIndex];
+  if (selected) selected.scrollIntoView({ block: "nearest" });
+}
+
+async function runPaletteItem(index) {
+  const item = paletteItems[index];
+  closePalette();
+  if (item) await item.run();
+  editor.focus();
+}
+function openPalette() {
+  $("palette").hidden = false;
+  $("palette-input").value = "";
+  paletteIndex = 0;
+  renderPalette();
+  $("palette-input").focus();
+}
+function closePalette() {
+  $("palette").hidden = true;
+}
+$("palette-open").addEventListener("click", openPalette);
+$("palette").addEventListener("mousedown", (event) => {
+  if (event.target === $("palette")) closePalette();
+});
+$("palette-input").addEventListener("input", () => {
+  paletteIndex = 0;
+  renderPalette();
+});
+$("palette-input").addEventListener("keydown", (event) => {
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    paletteIndex = Math.min(paletteItems.length - 1, paletteIndex + 1);
+    renderPalette();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    paletteIndex = Math.max(0, paletteIndex - 1);
+    renderPalette();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    runPaletteItem(paletteIndex);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closePalette();
+    editor.focus();
+  }
+});
+
+/* Global shortcuts that work from any surface. */
+window.addEventListener(
+  "keydown",
+  (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && (event.key.toLowerCase() === "k" ||
+        (event.shiftKey && event.key.toLowerCase() === "p"))) {
+      event.preventDefault();
+      if ($("palette").hidden) openPalette();
+      else closePalette();
+    } else if (mod && event.shiftKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      document.body.classList.toggle("focus");
+      refresh();
+    }
+  },
+  { capture: true },
+);
+
+/* ------------------------------------------------------------------ */
 /* Boot                                                                */
 /* ------------------------------------------------------------------ */
 
 (async () => {
-  setBottomOpen(true);
+  setBottomOpen(false);
   if (backend.kind === "memory") {
     await applyStats(backend.activate(backend.docs[0].name), { outline: true });
     log("Web preview: in-memory document. The desktop build uses the Rust core with a durable journal.");
