@@ -68,3 +68,6 @@
   limits it to its own custom protocol; networking belongs to
   the Rust backend), so the process is resident memory with no
   user. `PALIM_KEEP_NETWORK_PROCESS=1` opts out.
+- JetBrains Mono is bundled with the application (Fontsource,
+  OFL-1.1), so the editor surface no longer depends on a
+  locally installed font.
