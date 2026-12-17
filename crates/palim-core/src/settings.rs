@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use crate::{Error, Result};
+use crate::{Document, Error, Journal, PieceTable, Result};
 
 /// Which settings document an operation addresses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,8 +153,8 @@ fn load_file(scope: SettingsScope, path: PathBuf) -> Result<SettingsFile> {
     match fs::read_to_string(&path) {
         Ok(text) => Ok(SettingsFile {
             scope,
+            text: recover_journaled(&path, text)?,
             path,
-            text,
             exists: true,
         }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SettingsFile {
@@ -165,6 +165,23 @@ fn load_file(scope: SettingsScope, path: PathBuf) -> Result<SettingsFile> {
         }),
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+/// Unsaved settings edits are journaled like any document.
+/// Loading replays that journal, so settings edited but not yet
+/// saved still apply after a restart, exactly as reopening the
+/// document would restore them. Replay is read-only: no journal
+/// file is created for a settings document never edited.
+fn recover_journaled(path: &Path, text: String) -> Result<String> {
+    let replay = Journal::replay(&Document::journal_path_for(path))?;
+    if replay.transactions.is_empty() {
+        return Ok(text);
+    }
+    let mut table = PieceTable::from_text(&text);
+    for edits in &replay.transactions {
+        table.apply_transaction(edits);
+    }
+    table.text()
 }
 
 /// Loads both settings documents. Missing files load as empty;
@@ -356,6 +373,23 @@ mod tests {
         fs::write(&created.path, "{ \"editor\": {} }\n").unwrap();
         let again = ensure_settings(SettingsScope::Workspace, Some(&document)).unwrap();
         assert_eq!(again.text, "{ \"editor\": {} }\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_recovers_unsaved_journaled_edits() {
+        let root = temp_root("recover");
+        let document = root.join("note.md");
+        let written = write_settings(SettingsScope::Workspace, "{}\n", Some(&document)).unwrap();
+        /* Edit the settings document without saving: the journal
+         * holds the change, the file still holds {}. */
+        let mut settings_document = Document::open(&written.path).unwrap();
+        settings_document.insert(1, " \"keyBindings\": []").unwrap();
+        drop(settings_document);
+        assert_eq!(fs::read_to_string(&written.path).unwrap(), "{}\n");
+
+        let files = load_settings(Some(&document)).unwrap();
+        assert_eq!(files.workspace.text, "{ \"keyBindings\": []}\n");
         let _ = fs::remove_dir_all(&root);
     }
 
