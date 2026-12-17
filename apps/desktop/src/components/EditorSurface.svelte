@@ -1,0 +1,309 @@
+<script lang="ts">
+  /**
+   * @license
+   * Copyright 2026 Scheherazade
+   * SPDX-License-Identifier: Apache-2.0
+   */
+  import Icon from "@/components/Icon.svelte";
+  import { EDITOR_ID, focusEditor } from "@/lib/dom";
+  import { charLength, clamp, fileName } from "@/lib/format";
+  import type { Pos } from "@/lib/format";
+  import { buildLineSegments } from "@/lib/segments";
+  import { editor } from "@/state/editor.svelte";
+  import { keyBindings } from "@/state/keybindings.svelte";
+
+  /* The editor sheet: tabs, breadcrumbs, and a virtualized window
+   * of lines. Only the visible window is in the DOM; Svelte's
+   * compiled each-block reuses row nodes by index as the window
+   * slides, so scrolling touches text nodes, not structure. */
+
+  const LINE_HEIGHT = 20;
+
+  let editorEl: HTMLDivElement | undefined = $state(undefined);
+  let editorHeight = $state(0);
+  let dragging = false;
+  let scrollbarDragging = false;
+  let charWidth = 7.8;
+
+  const breadcrumbs = $derived(
+    editor.stats
+      ? editor.stats.path.split(/[\\/]/).filter(Boolean).slice(0, -1)
+      : [],
+  );
+
+  const thumb = $derived.by(() => {
+    if (!editor.stats || editorHeight === 0) return null;
+    const total = editor.stats.lines;
+    const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
+    const height = Math.max(28, (visible / total) * editorHeight);
+    const maxTop = Math.max(1, total - visible);
+    const top = clamp(
+      (editor.topLine / maxTop) * (editorHeight - height),
+      0,
+      Math.max(0, editorHeight - height),
+    );
+    return { height, top };
+  });
+
+  function measureCharWidth(): number {
+    const canvas = document.createElement("canvas").getContext("2d");
+    if (!canvas) return charWidth;
+    canvas.font = "13px 'JetBrains Mono', ui-monospace, monospace";
+    charWidth = canvas.measureText("M").width || charWidth;
+    return charWidth;
+  }
+
+  function positionFromEvent(event: MouseEvent): Pos | null {
+    if (!editorEl || !editor.stats) return null;
+    const rect = editorEl.getBoundingClientRect();
+    const line =
+      editor.topLine + Math.floor((event.clientY - rect.top - 6) / LINE_HEIGHT);
+    const clampedLine = clamp(line, 0, editor.stats.lines - 1);
+    const text = editor.lines[clampedLine - editor.topLine] ?? "";
+    const column = Math.round(
+      (event.clientX - rect.left - 70) / measureCharWidth(),
+    );
+    return {
+      line: clampedLine,
+      column: clamp(column, 0, charLength(text)),
+    };
+  }
+
+  function onMouseDown(event: MouseEvent): void {
+    const pos = positionFromEvent(event);
+    if (!pos) return;
+    dragging = true;
+    void editor.mouseDown(pos, event.shiftKey);
+    focusEditor();
+  }
+
+  function onMouseMove(event: MouseEvent): void {
+    if (!dragging) return;
+    const pos = positionFromEvent(event);
+    if (pos) void editor.mouseDrag(pos);
+  }
+
+  function scrollbarJump(event: MouseEvent): void {
+    if (!editor.stats) return;
+    const track = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const ratio = clamp((event.clientY - track.top) / track.height, 0, 1);
+    const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
+    void editor.scrollTo(
+      Math.floor(ratio * Math.max(0, editor.stats.lines - visible)),
+    );
+  }
+
+  $effect(() => {
+    if (!editorEl) return;
+    const el = editorEl;
+    const observer = new ResizeObserver(() => {
+      editorHeight = el.clientHeight;
+      editor.setViewportLines(Math.floor(el.clientHeight / LINE_HEIGHT));
+    });
+    observer.observe(el);
+    const onWheel = (event: WheelEvent): void => {
+      if (!editor.stats) return;
+      event.preventDefault();
+      void editor.scrollBy(Math.sign(event.deltaY) * 3);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    const onMouseUp = (): void => {
+      dragging = false;
+      scrollbarDragging = false;
+      editor.mouseUp();
+    };
+    const onWindowMouseMove = (event: MouseEvent): void => {
+      if (scrollbarDragging) {
+        const track = document
+          .getElementById("palim-scrollbar")
+          ?.getBoundingClientRect();
+        if (track && editor.stats) {
+          const ratio = clamp((event.clientY - track.top) / track.height, 0, 1);
+          const visible = Math.max(1, Math.floor(editorHeight / LINE_HEIGHT));
+          void editor.scrollTo(
+            Math.floor(ratio * Math.max(0, editor.stats.lines - visible)),
+          );
+        }
+      }
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("mousemove", onWindowMouseMove);
+    return () => {
+      observer.disconnect();
+      el.removeEventListener("wheel", onWheel);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("mousemove", onWindowMouseMove);
+    };
+  });
+</script>
+
+<section class="editor-column">
+  <div class="card editor-card">
+    <div class="tab-row">
+      <div class="tabs" role="tablist">
+        {#each editor.docs as doc (doc.path)}
+          {@const active = Boolean(
+            editor.stats && fileName(editor.stats.path) === doc.name,
+          )}
+          <div
+            class="tab"
+            class:active
+            role="tab"
+            aria-selected={active}
+            tabindex="-1"
+            onclick={() => void editor.activateTab(doc.name).then(focusEditor)}
+            onkeydown={() => {}}
+          >
+            <Icon name="file" class="tab-icon" />
+            <span>{doc.name}</span>
+            {#if active && editor.stats?.dirty}
+              <span class="dirty-dot"></span>
+            {:else}
+              <button
+                class="tab-close"
+                title="Close"
+                aria-label="Close {doc.name}"
+                onclick={(event) => {
+                  event.stopPropagation();
+                  void editor.closeDocument(doc.name);
+                }}
+              >
+                <Icon name="close" />
+              </button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+      <div class="tab-actions">
+        <button
+          class="icon-btn small"
+          title="Undo ({keyBindings.hintFor('undo')})"
+          aria-label="Undo"
+          disabled={!editor.stats?.canUndo}
+          onclick={() => void editor.undo()}
+        >
+          <Icon name="undo" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="Redo ({keyBindings.hintFor('redo')})"
+          aria-label="Redo"
+          disabled={!editor.stats?.canRedo}
+          onclick={() => void editor.redo()}
+        >
+          <Icon name="redo" />
+        </button>
+        <button
+          class="icon-btn small"
+          title="Save ({keyBindings.hintFor('save')})"
+          aria-label="Save"
+          disabled={!editor.stats}
+          onclick={() => void editor.save()}
+        >
+          <Icon name="save" />
+        </button>
+      </div>
+    </div>
+
+    <div class="breadcrumbs">
+      {#each breadcrumbs as part, index (index)}
+        {#if index > 0}<span class="sep">›</span>{/if}
+        <span class="crumb">{part}</span>
+      {/each}
+    </div>
+
+    <div class="editor-row">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        id={EDITOR_ID}
+        class="editor"
+        bind:this={editorEl}
+        tabindex="0"
+        role="textbox"
+        aria-label="Editor surface"
+        aria-multiline="true"
+        onmousedown={onMouseDown}
+        onmousemove={onMouseMove}
+      >
+        <div class="lines">
+          {#each editor.lines as text, index}
+            {@const lineNo = editor.topLine + index}
+            <div class="line" class:current={lineNo === editor.cursor.line}>
+              <span class="gutter">
+                {#if editor.changedLines.includes(lineNo)}
+                  <span class="change-mark"></span>
+                {/if}
+                {lineNo + 1}
+              </span>
+              <span class="text">
+                {#each buildLineSegments({
+                  text,
+                  lineNo,
+                  cursor: editor.cursor,
+                  selection: editor.selection,
+                  matches: editor.matches,
+                  matchQuery: editor.matchQuery,
+                }) as segment}
+                  {#if segment.kind === "caret"}
+                    <span class="caret"></span>
+                  {:else}
+                    <span class={segment.className}>{segment.text}</span>
+                  {/if}
+                {/each}
+              </span>
+            </div>
+          {/each}
+        </div>
+        {#if !editor.stats}
+          <div class="welcome">
+            <div class="welcome-sheets" aria-hidden="true">
+              <div class="sheet sheet-back"></div>
+              <div class="sheet sheet-mid"></div>
+              <div class="sheet sheet-front"><Icon name="logo" /></div>
+            </div>
+            <p class="welcome-tag">Text that is never lost.</p>
+            <div class="welcome-keys">
+              <span><kbd>{keyBindings.hintFor("palette")}</kbd> commands</span>
+              <span><kbd>{keyBindings.hintFor("normalMode")}</kbd> normal mode</span>
+              <span><kbd>{keyBindings.hintFor("leader")}</kbd> leader keys</span>
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        id="palim-scrollbar"
+        class="scrollbar"
+        title="Scroll"
+        onmousedown={(event) => {
+          scrollbarDragging = true;
+          scrollbarJump(event);
+        }}
+      >
+        {#if editor.stats}
+          <div class="scroll-marks">
+            {#each editor.matches.slice(0, 400) as match}
+              <div
+                class="scroll-mark"
+                style:top="{(match.line / editor.stats.lines) * editorHeight}px"
+              ></div>
+            {/each}
+            <div
+              class="scroll-mark cursor"
+              style:top="{(editor.cursor.line / editor.stats.lines) *
+                editorHeight}px"
+            ></div>
+          </div>
+          {#if thumb}
+            <div
+              class="scroll-thumb"
+              style:height="{thumb.height}px"
+              style:top="{thumb.top}px"
+            ></div>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  </div>
+</section>

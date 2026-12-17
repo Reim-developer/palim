@@ -1,0 +1,285 @@
+<script lang="ts">
+  /**
+   * @license
+   * Copyright 2026 Scheherazade
+   * SPDX-License-Identifier: Apache-2.0
+   */
+  import {
+    focusEditor,
+    focusFindQuery,
+    focusPathInput,
+    focusReplacement,
+  } from "@/lib/dom";
+  import { fuzzyScore } from "@/lib/format";
+  import { editor } from "@/state/editor.svelte";
+  import { keyBindings } from "@/state/keybindings.svelte";
+
+  /* Command palette: every action, file, and heading in one place. */
+
+  interface PaletteItem {
+    kind: string;
+    label: string;
+    hint: string;
+    /** False when the action focuses a panel input itself. */
+    refocusEditor: boolean;
+    run: () => void | Promise<void>;
+  }
+
+  let query = $state("");
+  let index = $state(0);
+  let inputEl: HTMLInputElement | undefined = $state(undefined);
+  let listEl: HTMLDivElement | undefined = $state(undefined);
+
+  function actions(): PaletteItem[] {
+    const hint = keyBindings.hintFor.bind(keyBindings);
+    const items: PaletteItem[] = [
+      {
+        kind: "command",
+        label: "Open file by path",
+        hint: "Files panel",
+        refocusEditor: false,
+        run: () => {
+          editor.showPanel("files");
+          focusPathInput();
+        },
+      },
+      {
+        kind: "command",
+        label: "Save",
+        hint: hint("save"),
+        refocusEditor: true,
+        run: () => editor.save(),
+      },
+      {
+        kind: "command",
+        label: "Undo",
+        hint: hint("undo"),
+        refocusEditor: true,
+        run: () => editor.undo(),
+      },
+      {
+        kind: "command",
+        label: "Redo",
+        hint: hint("redo"),
+        refocusEditor: true,
+        run: () => editor.redo(),
+      },
+      {
+        kind: "command",
+        label: "Find in file",
+        hint: hint("find"),
+        refocusEditor: false,
+        run: () => {
+          editor.showPanel("find");
+          focusFindQuery();
+        },
+      },
+      {
+        kind: "command",
+        label: "Replace all in file",
+        hint: "Find panel",
+        refocusEditor: false,
+        run: () => {
+          editor.showPanel("find");
+          focusReplacement();
+        },
+      },
+      {
+        kind: "command",
+        label: "Change encoding (reopen or convert)",
+        hint: "",
+        refocusEditor: true,
+        run: () => {
+          editor.encodingMenu = "encoding";
+        },
+      },
+      {
+        kind: "command",
+        label: "Change line ending",
+        hint: "",
+        refocusEditor: true,
+        run: () => {
+          editor.encodingMenu = "eol";
+        },
+      },
+      {
+        kind: "command",
+        label: "Toggle Files panel",
+        hint: hint("panelFiles"),
+        refocusEditor: true,
+        run: () => editor.togglePanel("files"),
+      },
+      {
+        kind: "command",
+        label: "Toggle Layers panel",
+        hint: hint("panelLayers"),
+        refocusEditor: true,
+        run: () => editor.togglePanel("layers"),
+      },
+      {
+        kind: "command",
+        label: "Toggle Outline",
+        hint: hint("panelOutline"),
+        refocusEditor: true,
+        run: () => editor.toggleOutline(),
+      },
+      {
+        kind: "command",
+        label: "Open Settings",
+        hint: hint("settings"),
+        refocusEditor: false,
+        run: () => editor.showPanel("settings"),
+      },
+      {
+        kind: "command",
+        label: "Toggle Focus mode",
+        hint: hint("focusMode"),
+        refocusEditor: true,
+        run: () => editor.toggleFocusMode(),
+      },
+      {
+        kind: "command",
+        label:
+          editor.mode === "insert"
+            ? "Enter Normal mode"
+            : "Enter Insert mode",
+        hint: `${hint("normalMode")} / ${hint("insertMode")}`,
+        refocusEditor: true,
+        run: () =>
+          editor.setMode(editor.mode === "insert" ? "normal" : "insert"),
+      },
+      {
+        kind: "command",
+        label: "Go to top",
+        hint: hint("goTop"),
+        refocusEditor: true,
+        run: () => editor.goTo(0, 0),
+      },
+      {
+        kind: "command",
+        label: "Go to bottom",
+        hint: hint("goBottom"),
+        refocusEditor: true,
+        run: () =>
+          editor.stats
+            ? editor.goTo(editor.stats.lines - 1, 0)
+            : undefined,
+      },
+    ];
+    if (editor.backendKind === "memory") {
+      for (const doc of editor.docs) {
+        items.push({
+          kind: "file",
+          label: doc.name,
+          hint: doc.path,
+          refocusEditor: true,
+          run: () => editor.activateTab(doc.name),
+        });
+      }
+    }
+    for (const entry of editor.outline) {
+      items.push({
+        kind: "heading",
+        label: entry.label,
+        hint: `line ${entry.line + 1}`,
+        refocusEditor: true,
+        run: () => editor.goTo(entry.line, 0),
+      });
+    }
+    return items;
+  }
+
+  const items = $derived(
+    actions()
+      .map((item) => ({ item, score: fuzzyScore(query.trim(), item.label) }))
+      .filter((entry) => entry.score >= 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.item),
+  );
+
+  $effect(() => {
+    if (editor.paletteOpen) {
+      query = "";
+      index = 0;
+      inputEl?.focus();
+    }
+  });
+
+  $effect(() => {
+    listEl?.children[index]?.scrollIntoView({ block: "nearest" });
+  });
+
+  async function runItem(at: number): Promise<void> {
+    const item = items[at];
+    editor.paletteOpen = false;
+    if (item) await item.run();
+    if (!item || item.refocusEditor) focusEditor();
+  }
+
+  function onKeyDown(event: KeyboardEvent): void {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      index = Math.min(items.length - 1, index + 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      index = Math.max(0, index - 1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      void runItem(index);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      editor.paletteOpen = false;
+      focusEditor();
+    }
+  }
+</script>
+
+{#if editor.paletteOpen}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="palette"
+    onmousedown={(event) => {
+      if (event.target === event.currentTarget) editor.paletteOpen = false;
+    }}
+  >
+    <div class="palette-card" role="dialog" aria-label="Command palette">
+      <input
+        class="palette-input"
+        type="text"
+        placeholder="Type a command, file, or heading"
+        spellcheck="false"
+        aria-label="Command palette"
+        bind:this={inputEl}
+        bind:value={query}
+        oninput={() => (index = 0)}
+        onkeydown={onKeyDown}
+      />
+      <div class="palette-list" bind:this={listEl}>
+        {#if items.length === 0}
+          <div class="palette-empty">
+            No matching command, file, or heading.
+          </div>
+        {:else}
+          {#each items as item, at}
+            <button
+              type="button"
+              class="palette-row"
+              class:selected={at === index}
+              onclick={() => void runItem(at)}
+              onmouseenter={() => (index = at)}
+            >
+              <span class="kind">{item.kind}</span>
+              <span class="label">{item.label}</span>
+              <span class="hint">{item.hint}</span>
+            </button>
+          {/each}
+        {/if}
+      </div>
+      <div class="palette-foot">
+        <span><kbd>↑↓</kbd> navigate</span>
+        <span><kbd>Enter</kbd> run</span>
+        <span><kbd>Esc</kbd> close</span>
+      </div>
+    </div>
+  </div>
+{/if}

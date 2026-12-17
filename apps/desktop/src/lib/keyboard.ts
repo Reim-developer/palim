@@ -1,0 +1,356 @@
+/**
+ * @license
+ * Copyright 2026 Scheherazade
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import {
+  eventToKeys,
+  findBinding,
+  hasSequencePrefix,
+} from "@palim/keybindings";
+import type { BindingScope, CommandId } from "@palim/keybindings";
+import { focusEditor, focusFindQuery, isEditableTarget } from "@/lib/dom";
+import { editor } from "@/state/editor.svelte";
+import { keyBindings } from "@/state/keybindings.svelte";
+
+/* Keyboard dispatch.
+ *
+ * Every command goes through the binding list: global commands in
+ * both modes, normal-scope commands in Normal mode, and sequences
+ * ("space e", "g g") through a pending-prefix state shown in the
+ * status bar. Rebinding in Settings therefore rebinds dispatch.
+ *
+ * Hardcoded, deliberately not bindings: the editing primitives
+ * (arrows, Home/End, PageUp/PageDown, Enter, Backspace, Delete,
+ * Tab, typing) and the clipboard/select-all chords ctrl+a/c/x/v
+ * plus ctrl+y redo. The normal-mode line motions "0" and "$" are
+ * also primitives; they have no command in the binding list. */
+
+const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
+  "palette",
+  "focusMode",
+  "settings",
+  "save",
+]);
+
+const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
+  "palette",
+  "focusMode",
+  "settings",
+  "panelFiles",
+  "panelLayers",
+  "panelOutline",
+]);
+
+function dispatch(command: CommandId): void {
+  const { line, column } = editor.cursor;
+  const extend = editor.selecting;
+  const lastLine = editor.stats ? editor.stats.lines - 1 : 0;
+  switch (command) {
+    case "palette":
+      editor.paletteOpen = !editor.paletteOpen;
+      break;
+    case "save":
+      void editor.save();
+      break;
+    case "undo":
+    case "undoNormal":
+      void editor.undo();
+      break;
+    case "redo":
+    case "redoNormal":
+      void editor.redo();
+      break;
+    case "find":
+    case "panelFind":
+      editor.showPanel("find");
+      focusFindQuery();
+      break;
+    case "focusMode":
+      editor.toggleFocusMode();
+      focusEditor();
+      break;
+    case "settings":
+      editor.togglePanel("settings");
+      break;
+    case "panelFiles":
+      editor.showPanel("files");
+      break;
+    case "panelLayers":
+      editor.showPanel("layers");
+      break;
+    case "panelOutline":
+      editor.toggleOutline();
+      break;
+    case "normalMode":
+      if (editor.mode === "insert") editor.setMode("normal");
+      else editor.clearSelection();
+      break;
+    case "insertMode":
+      editor.setMode("insert");
+      break;
+    case "appendMode":
+      void editor.moveCursor(line, column + 1, false);
+      editor.setMode("insert");
+      break;
+    case "moveLeft":
+      void editor.moveCursor(line, Math.max(0, column - 1), extend);
+      break;
+    case "moveRight":
+      void editor.moveCursor(line, column + 1, extend);
+      break;
+    case "moveUp":
+      void editor.moveCursor(Math.max(0, line - 1), column, extend);
+      break;
+    case "moveDown":
+      void editor.moveCursor(Math.min(lastLine, line + 1), column, extend);
+      break;
+    case "wordForward":
+      void editor.wordMove(1);
+      break;
+    case "wordBack":
+      void editor.wordMove(-1);
+      break;
+    case "goTop":
+      void editor.moveCursor(0, 0, extend);
+      break;
+    case "goBottom":
+      void editor.moveCursor(lastLine, 0, extend);
+      break;
+    case "toggleSelect":
+      editor.toggleSelect();
+      break;
+    case "deleteChar":
+      void editor.deleteChar();
+      break;
+    case "leader":
+      /* Prefix only: sequences carry the actions. The pending
+       * state in the status bar is the feedback. */
+      break;
+  }
+}
+
+/** Attach the window keydown dispatcher; returns a detach function. */
+export function attachKeyboard(): () => void {
+  let pending = "";
+  const setPending = (keys: string): void => {
+    pending = keys;
+    editor.pendingKeys = keys;
+  };
+  const scope = (): BindingScope =>
+    editor.mode === "normal" ? "normal" : "global";
+
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (keyBindings.capturing) return; // Settings capture owns keys.
+    const chord = eventToKeys(event);
+    const mod = event.ctrlKey || event.metaKey;
+
+    if (editor.paletteOpen) {
+      if (
+        chord &&
+        findBinding(keyBindings.bindings, chord, scope())?.command ===
+          "palette"
+      ) {
+        event.preventDefault();
+        editor.paletteOpen = false;
+        focusEditor();
+      } else if (
+        event.key === "Escape" &&
+        !isEditableTarget(event.target)
+      ) {
+        event.preventDefault();
+        editor.paletteOpen = false;
+        focusEditor();
+      }
+      return; // The palette input handles its own keys.
+    }
+
+    if (isEditableTarget(event.target)) {
+      /* Inputs keep their keys; a few global commands still work. */
+      if (chord) {
+        const binding = findBinding(keyBindings.bindings, chord, "global");
+        if (binding && EDITABLE_GLOBAL.has(binding.command)) {
+          event.preventDefault();
+          dispatch(binding.command);
+        }
+      }
+      return;
+    }
+
+    if (!editor.stats) {
+      /* Welcome sheet: global commands that need no document. */
+      if (chord) {
+        const binding = findBinding(keyBindings.bindings, chord, scope());
+        if (binding && WELCOME_COMMANDS.has(binding.command)) {
+          event.preventDefault();
+          dispatch(binding.command);
+        }
+      }
+      return;
+    }
+
+    /* Complete a pending sequence ("space e", "g g"). An unknown
+     * completion is swallowed, never typed. */
+    if (pending) {
+      event.preventDefault();
+      const candidate = `${pending} ${chord}`;
+      setPending("");
+      const binding = chord
+        ? findBinding(keyBindings.bindings, candidate, scope())
+        : undefined;
+      if (binding) dispatch(binding.command);
+      return;
+    }
+
+    /* Start a sequence when this chord prefixes one. This makes
+     * the leader binding itself a pure prefix while any sequence
+     * uses it. */
+    if (
+      editor.mode === "normal" &&
+      chord &&
+      hasSequencePrefix(keyBindings.bindings, chord, "normal")
+    ) {
+      event.preventDefault();
+      setPending(chord);
+      return;
+    }
+
+    if (chord) {
+      const binding = findBinding(keyBindings.bindings, chord, scope());
+      if (binding) {
+        event.preventDefault();
+        dispatch(binding.command);
+        return;
+      }
+    }
+
+    /* Editing primitives (hardcoded; see the header note). */
+    const { line, column } = editor.cursor;
+    const extend = event.shiftKey || editor.selecting;
+    const lastLine = editor.stats.lines - 1;
+    const currentText = editor.lines[line - editor.topLine] ?? "";
+    const handled = (run: () => void): void => {
+      event.preventDefault();
+      run();
+    };
+
+    if (mod) {
+      switch (event.key.toLowerCase()) {
+        case "a":
+          handled(() => void editor.selectAll());
+          return;
+        case "c":
+          void editor.copySelection();
+          return;
+        case "x":
+          handled(() => void editor.cutSelection());
+          return;
+        case "v":
+          handled(() => void editor.paste());
+          return;
+        case "y":
+          handled(() => void editor.redo());
+          return;
+        default:
+          /* Unbound modifier chords never reach the browser
+           * (ctrl+r must not reload the editor). */
+          event.preventDefault();
+          return;
+      }
+    }
+
+    switch (event.key) {
+      case "ArrowLeft":
+        handled(() => void editor.moveCursor(line, Math.max(0, column - 1), extend));
+        return;
+      case "ArrowRight":
+        handled(() => void editor.moveCursor(line, column + 1, extend));
+        return;
+      case "ArrowUp":
+        handled(() => void editor.moveCursor(Math.max(0, line - 1), column, extend));
+        return;
+      case "ArrowDown":
+        handled(
+          () => void editor.moveCursor(Math.min(lastLine, line + 1), column, extend),
+        );
+        return;
+      case "Home":
+        handled(() => void editor.moveCursor(line, 0, extend));
+        return;
+      case "End":
+        handled(
+          () => void editor.moveCursor(line, Array.from(currentText).length, extend),
+        );
+        return;
+      case "PageDown":
+        handled(
+          () =>
+            void editor.moveCursor(
+              Math.min(lastLine, line + editor.viewportLines),
+              column,
+              extend,
+            ),
+        );
+        return;
+      case "PageUp":
+        handled(
+          () =>
+            void editor.moveCursor(
+              Math.max(0, line - editor.viewportLines),
+              column,
+              extend,
+            ),
+        );
+        return;
+      case "Escape":
+        if (editor.mode === "normal") {
+          handled(() => editor.clearSelection());
+        }
+        return;
+      default:
+        break;
+    }
+
+    if (editor.mode === "normal") {
+      if (event.key === "0") {
+        handled(() => void editor.moveCursor(line, 0, editor.selecting));
+      } else if (event.key === "$") {
+        handled(
+          () =>
+            void editor.moveCursor(
+              line,
+              Array.from(currentText).length,
+              editor.selecting,
+            ),
+        );
+      } else if (event.key.length === 1) {
+        event.preventDefault(); // Unbound keys never insert text.
+      }
+      return;
+    }
+
+    /* Insert mode primitives. */
+    switch (event.key) {
+      case "Enter":
+        handled(() => void editor.insertText("\n"));
+        return;
+      case "Backspace":
+        handled(() => void editor.backspace());
+        return;
+      case "Delete":
+        handled(() => void editor.deleteChar());
+        return;
+      case "Tab":
+        handled(() => void editor.insertText("    "));
+        return;
+      default:
+        if (event.key.length === 1 && !event.altKey) {
+          handled(() => void editor.insertText(event.key));
+        }
+    }
+  };
+
+  window.addEventListener("keydown", onKeyDown, { capture: true });
+  return () =>
+    window.removeEventListener("keydown", onKeyDown, { capture: true });
+}
