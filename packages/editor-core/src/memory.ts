@@ -153,38 +153,43 @@ function utf8Length(text: string): number {
 /** Opens the browser file or directory picker and resolves
  * with the picked files, or null on cancel. The input is
  * attached to the document (some browsers ignore clicks on
- * detached inputs), and cancel resolves even where the
- * `cancel` event is unsupported: when focus returns to the
- * window with no selection, the picker was dismissed. A
- * picker promise that never settles would block every
- * operation queued behind it. */
+ * detached inputs). Where the `cancel` event is supported it
+ * is the only cancel signal: focus can return to the window
+ * before the browser finishes enumerating a picked directory
+ * and fires `change`, so focus must not read as a cancel
+ * there. Only without `cancel` does focus return with no
+ * selection settle the promise, after a grace period for a
+ * late `change`; a picker promise that never settles would
+ * block every operation queued behind it. */
 function pickFiles(directory: boolean): Promise<File[] | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
     if (directory) input.setAttribute("webkitdirectory", "");
     input.style.display = "none";
+    const cancelSupported = "oncancel" in input;
     let settled = false;
+    let focusTimer: number | undefined;
     const settle = (files: File[] | null): void => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(focusTimer);
       window.removeEventListener("focus", onFocus);
       input.remove();
       resolve(files);
     };
     const onFocus = (): void => {
-      /* Focus returns when the picker closes; a selection
-       * fires `change` first, so no files here means cancel. */
-      window.setTimeout(() => {
+      focusTimer = window.setTimeout(() => {
         if (!input.files || input.files.length === 0) settle(null);
-      }, 300);
+      }, 1000);
     };
     input.onchange = () => {
-      const files = Array.from(input.files ?? []);
-      settle(files.length > 0 ? files : null);
+      /* An empty selection is a selection (an empty folder),
+       * not a cancel; callers decide what it means. */
+      settle(Array.from(input.files ?? []));
     };
     input.oncancel = () => settle(null);
-    window.addEventListener("focus", onFocus);
+    if (!cancelSupported) window.addEventListener("focus", onFocus);
     document.body.append(input);
     input.click();
   });
@@ -1017,8 +1022,16 @@ export function createMemoryBackend(
     },
     async pickOpenDirectory(): Promise<DirectoryListing | null> {
       const files = await pickFiles(true);
-      const first = files?.[0];
-      if (!files || !first) return null;
+      if (!files) return null;
+      const first = files[0];
+      if (!first) {
+        /* The directory picker reports files only, so an empty
+         * folder has no name or tree to open in the preview.
+         * Say so instead of silently doing nothing. */
+        throw new Error(
+          "the selected folder contains no files; empty folders cannot be opened in the web preview",
+        );
+      }
       const root =
         (first.webkitRelativePath || first.name).split("/")[0] ?? "workspace";
       /* Replacing the workspace replaces only its own tree:

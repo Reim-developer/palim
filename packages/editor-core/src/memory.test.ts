@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createMemoryBackend } from "./memory";
 import { tokenize } from "./tokenize";
 import type { SeedDoc } from "./types";
@@ -263,6 +263,95 @@ describe("memory backend", () => {
     expect((await backend.listDocuments()).map((doc) => doc.id)).toContain(
       untitled.id,
     );
+  });
+});
+
+describe("memory backend directory picker", () => {
+  it("keeps a directory selection that arrives after focus returns", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, () => void>();
+    const input = {
+      type: "",
+      style: {} as Record<string, string>,
+      files: null as File[] | null,
+      onchange: null as (() => void) | null,
+      oncancel: null as (() => void) | null,
+      setAttribute: vi.fn(),
+      remove: vi.fn(),
+      click: vi.fn(),
+    };
+    vi.stubGlobal("window", {
+      addEventListener: (name: string, listener: () => void) => {
+        listeners.set(name, listener);
+      },
+      removeEventListener: (name: string) => {
+        listeners.delete(name);
+      },
+      setTimeout,
+      clearTimeout,
+      localStorage: { getItem: () => null, setItem: () => undefined },
+    });
+    vi.stubGlobal("document", {
+      createElement: () => input,
+      body: { append: () => undefined },
+    });
+    try {
+      const backend = createMemoryBackend();
+      const picked = backend.pickOpenDirectory();
+      /* The picker dialog closes and focus returns before the
+       * browser finishes enumerating the directory and fires
+       * change; that order must not read as a cancel. */
+      listeners.get("focus")?.();
+      await vi.advanceTimersByTimeAsync(1000);
+      const file = new File(["hello"], "main.ts");
+      Object.defineProperty(file, "webkitRelativePath", {
+        value: "proj/src/main.ts",
+      });
+      input.files = [file];
+      input.onchange?.();
+      const listing = await picked;
+      expect(listing?.path).toBe("proj");
+      expect(listing?.entries.map((entry) => entry.name)).toEqual(["src"]);
+      expect(await backend.workspace()).toEqual(listing);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("memory backend empty directory picker", () => {
+  it("reports an empty folder instead of doing nothing", async () => {
+    const input = {
+      type: "",
+      style: {} as Record<string, string>,
+      files: [] as File[],
+      onchange: null as (() => void) | null,
+      oncancel: null as (() => void) | null,
+      setAttribute: vi.fn(),
+      remove: vi.fn(),
+      click: vi.fn(),
+    };
+    vi.stubGlobal("window", {
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      setTimeout,
+      clearTimeout,
+      localStorage: { getItem: () => null, setItem: () => undefined },
+    });
+    vi.stubGlobal("document", {
+      createElement: () => input,
+      body: { append: () => undefined },
+    });
+    try {
+      const backend = createMemoryBackend();
+      const picked = backend.pickOpenDirectory();
+      input.onchange?.();
+      await expect(picked).rejects.toThrow("contains no files");
+      expect(await backend.workspace()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

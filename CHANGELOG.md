@@ -148,3 +148,6 @@
   workspace subfolders, so a search scopes to a subfolder
   without the tree context menu. Subfolder roots are covered
   by tests in both backends.
+- Preview directory picker: a selection whose `change` event
+  arrives after focus returns is kept, and an empty folder is
+  reported instead of silently doing nothing.
