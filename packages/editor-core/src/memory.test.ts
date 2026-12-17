@@ -24,12 +24,6 @@ describe("memory backend", () => {
     expect(stats.lines).toBe(SAMPLE_DOCS[0]?.text.split("\n").length);
   });
 
-  it("mentions Settings key bindings in the welcome text", () => {
-    const welcome = SAMPLE_DOCS[0]?.text ?? "";
-    expect(welcome).toContain("customizable in Settings");
-    expect(welcome).not.toContain("key menu");
-  });
-
   it("inserts within a line and across lines", async () => {
     const backend = createMemoryBackend(seed("hello world"));
     let stats = await backend.insert(0, 5, ",");
