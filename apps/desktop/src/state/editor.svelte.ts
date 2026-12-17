@@ -12,6 +12,7 @@ import type {
   Backend,
   DirectoryEntry,
   DirectoryListing,
+  ImageData,
   LspCompletion,
   LspStatus,
   Match,
@@ -106,6 +107,11 @@ export class EditorStore {
    * discards unsaved edits. */
   pendingEncodingReopen = $state<string | null>(null);
   outline = $state<OutlineEntry[]>([]);
+  /** Image bytes for the active image document, loaded once
+   * per document and cached across tab switches. */
+  imageData = $state<ImageData | null>(null);
+  /** Why the active image cannot be shown, when it cannot. */
+  imageError = $state("");
   /** Diagnostics for the active document: settings schema
    * problems, or language-server diagnostics. One list, one
    * rendering path. */
@@ -151,6 +157,8 @@ export class EditorStore {
     this.filterTotal ?? this.stats?.lines ?? 0,
   );
   filtered: boolean = $derived(this.filterTotal !== null);
+  /** The active document is a read-only image view. */
+  isImage: boolean = $derived(this.stats?.kind === "image");
 
   readonly backendKind: "tauri" | "memory";
   #backend: Backend;
@@ -158,6 +166,7 @@ export class EditorStore {
   #booted = false;
   #listeners = new Set<DocumentListener>();
   #workspaceListeners = new Set<WorkspaceListener>();
+  #imageCache = new Map<number, ImageData>();
   /** Cursor and scroll per tab, restored on switch. */
   #viewStates = new Map<
     number,
@@ -200,7 +209,7 @@ export class EditorStore {
   }
 
   async #refresh(mode: RefreshMode = "cursor"): Promise<void> {
-    if (!this.stats) {
+    if (!this.stats || this.stats.kind === "image") {
       this.lines = [];
       this.rowLines = [];
       return;
@@ -252,7 +261,7 @@ export class EditorStore {
   }
 
   async #refreshOutline(stats: StatsView): Promise<void> {
-    if (!treeSitterLanguage(stats.path ?? stats.name)) {
+    if (stats.kind === "image" || !treeSitterLanguage(stats.path ?? stats.name)) {
       this.outlineSupported = false;
       this.outline = [];
       return;
@@ -285,6 +294,30 @@ export class EditorStore {
     const stats = normalizeStats(raw);
     this.stats = stats;
     this.docs = this.#docsFromBackend();
+    if (stats.kind === "image") {
+      this.outline = [];
+      this.outlineSupported = false;
+      this.diagnostics = [];
+      this.lspStatus = null;
+      this.lines = [];
+      this.rowLines = [];
+      this.imageData = this.#imageCache.get(stats.id) ?? null;
+      this.imageError = "";
+      if (!this.imageData) {
+        try {
+          const data = await this.#backend.imageData(stats.id);
+          this.#imageCache.set(stats.id, data);
+          if (this.stats?.id === stats.id) this.imageData = data;
+        } catch (error) {
+          if (this.stats?.id === stats.id) {
+            this.imageError = String(error).replace(/^Error:\s*/, "");
+          }
+        }
+      }
+      return;
+    }
+    this.imageData = null;
+    this.imageError = "";
     if (options.outline) {
       await this.#refreshOutline(stats);
     } else if (this.rightOpen) {
@@ -324,6 +357,10 @@ export class EditorStore {
     this.filterQuery = "";
     this.filterTotal = null;
     this.rowLines = [];
+    this.imageData = null;
+    this.imageError = "";
+    this.findOpen = false;
+    this.findReplaceOpen = false;
     this.#stopFollowTail();
   }
 
@@ -499,7 +536,9 @@ export class EditorStore {
       this.topLine = saved.topLine;
     }
     this.#setMessage("");
-    await this.#backend.setFilter(raw.id, null).catch(() => undefined);
+    if (raw.kind === "text") {
+      await this.#backend.setFilter(raw.id, null).catch(() => undefined);
+    }
     await this.#applyStats(raw, { outline: true });
   }
 
@@ -640,6 +679,7 @@ export class EditorStore {
   }
 
   async #closeNow(id: number, discard: boolean): Promise<void> {
+    this.#imageCache.delete(id);
     const wasActive = Boolean(this.stats && this.stats.id === id);
     const index = this.docs.findIndex((entry) => entry.id === id);
     this.#viewStates.delete(id);
@@ -659,6 +699,8 @@ export class EditorStore {
 
   #clearDocument(): void {
     this.stats = null;
+    this.imageData = null;
+    this.imageError = "";
     this.diagnostics = [];
     this.lines = [];
     this.docs = this.#docsFromBackend();
@@ -673,7 +715,7 @@ export class EditorStore {
 
   save(): Promise<void> {
     return this.#enqueue(async () => {
-      if (!this.stats) return;
+      if (!this.stats || this.isImage) return;
       if (this.stats.path === null) {
         await this.#saveAsLocked(this.stats.id, false);
         return;
@@ -698,7 +740,9 @@ export class EditorStore {
 
   saveAs(): Promise<void> {
     return this.#enqueue(async () => {
-      if (this.stats) await this.#saveAsLocked(this.stats.id, false);
+      if (this.stats && !this.isImage) {
+        await this.#saveAsLocked(this.stats.id, false);
+      }
     });
   }
 
@@ -839,6 +883,7 @@ export class EditorStore {
 
   undo(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || this.#blockedByFilter()) return;
       this.#stopFollowTail();
       this.#invalidateFind();
@@ -850,6 +895,7 @@ export class EditorStore {
 
   redo(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || this.#blockedByFilter()) return;
       this.#stopFollowTail();
       this.#invalidateFind();
@@ -883,6 +929,7 @@ export class EditorStore {
     this.completion = null;
     this.hover = null;
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || this.#blockedByFilter()) return;
       this.#stopFollowTail();
       this.#invalidateFind();
@@ -913,6 +960,7 @@ export class EditorStore {
 
   backspace(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || this.#blockedByFilter()) return;
       this.#stopFollowTail();
       this.#invalidateFind();
@@ -944,6 +992,7 @@ export class EditorStore {
 
   deleteChar(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || this.#blockedByFilter()) return;
       this.#stopFollowTail();
       this.#invalidateFind();
@@ -967,6 +1016,7 @@ export class EditorStore {
 
   moveCursor(line: number, column: number, extend: boolean): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       this.anchor = extend ? (this.anchor ?? { ...this.cursor }) : null;
       let target = clamp(line, 0, this.stats.lines - 1);
@@ -1000,6 +1050,7 @@ export class EditorStore {
 
   goTo(line: number, column: number): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (this.stats && this.filtered) {
         const row = await this.#backend.rowOfLine(this.stats.id, line);
         if (row === null) await this.#clearFilterLocked();
@@ -1013,6 +1064,7 @@ export class EditorStore {
 
   wordMove(direction: 1 | -1): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       /* Fetch a window around the cursor, never the whole
        * document: word motion in a huge log stays O(window).
@@ -1089,6 +1141,7 @@ export class EditorStore {
 
   selectAll(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       const last = await this.#backend.getLines(this.stats.id, this.stats.lines - 1, 1);
       this.anchor = { line: 0, column: 0 };
@@ -1130,6 +1183,7 @@ export class EditorStore {
 
   cutSelection(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (this.#blockedByFilter()) return;
       this.#invalidateFind();
       const text = await this.#selectedText();
@@ -1142,6 +1196,7 @@ export class EditorStore {
 
   paste(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (navigator.clipboard?.readText) {
         const text = await navigator.clipboard.readText();
         if (text) {
@@ -1177,6 +1232,7 @@ export class EditorStore {
 
   scrollBy(deltaLines: number): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       if (deltaLines < 0) this.#stopFollowTail();
       this.topLine = clamp(
@@ -1190,6 +1246,7 @@ export class EditorStore {
 
   scrollTo(topLine: number): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (topLine < this.viewRows - this.viewportLines) {
         this.#stopFollowTail();
       }
@@ -1204,6 +1261,7 @@ export class EditorStore {
 
   openFilter(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       this.filterOpen = true;
       if (this.filterQuery) await this.#applyFilterLocked(this.filterQuery);
@@ -1263,6 +1321,7 @@ export class EditorStore {
   }
 
   toggleFollowTail(): void {
+    if (this.isImage) return;
     if (this.followTail) {
       this.#stopFollowTail();
       return;
@@ -1332,7 +1391,7 @@ export class EditorStore {
   #startLspPoll(): void {
     if (this.backendKind !== "tauri" || this.#lspTimer) return;
     this.#lspTimer = setInterval(() => {
-      if (document.hidden || !this.stats?.path) return;
+      if (document.hidden || !this.stats?.path || this.isImage) return;
       if (isSettingsPath(this.stats.path)) return;
       const id = this.stats.id;
       void (async () => {
@@ -1366,6 +1425,7 @@ export class EditorStore {
   /** Completion at the cursor (Ctrl+Space, or after a dot). */
   triggerCompletion(): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || this.filtered) return;
       const { line, column } = this.cursor;
       try {
@@ -1451,6 +1511,7 @@ export class EditorStore {
   /** Hover at a position (default: the cursor). */
   showHover(pos?: Pos): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       const target = pos ?? this.cursor;
       try {
@@ -1486,6 +1547,7 @@ export class EditorStore {
    * Opens the target file in a tab when it is another file. */
   goToDefinition(pos?: Pos): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       const target = pos ?? this.cursor;
       try {
@@ -1528,6 +1590,7 @@ export class EditorStore {
    * becomes the query; an explicit query wins over both. */
   openFind(options: { replace?: boolean; query?: string } = {}): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       this.findOpen = true;
       if (options.replace) this.findReplaceOpen = true;
@@ -1551,7 +1614,7 @@ export class EditorStore {
 
   async #runFindLocked(query: string, jump: boolean): Promise<void> {
     this.findQuery = query;
-    if (!this.stats || !query) {
+    if (!this.stats || this.isImage || !query) {
       this.matches = [];
       this.matchQuery = query;
       this.currentMatch = -1;
@@ -1593,6 +1656,7 @@ export class EditorStore {
 
   findStep(direction: 1 | -1): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats) return;
       if (!this.findOpen || this.matches.length === 0) {
         this.findOpen = true;
@@ -1608,6 +1672,7 @@ export class EditorStore {
 
   replaceAll(query: string, replacement: string): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       if (!this.stats || !query || this.#blockedByFilter()) return;
       const result = await this.#backend.replaceAll(this.stats.id, query, replacement);
       await this.#applyStats(result.stats);
@@ -1625,6 +1690,7 @@ export class EditorStore {
     mode: "convert" | "reopen",
   ): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       this.#invalidateFind();
       this.encodingMenu = null;
       if (mode === "reopen" && this.stats?.dirty) {
@@ -1658,6 +1724,7 @@ export class EditorStore {
 
   applyLineEnding(lineEnding: string): Promise<void> {
     return this.#enqueue(async () => {
+      if (this.isImage) return;
       this.encodingMenu = null;
       if (!this.stats) return;
       await this.#applyStats(

@@ -78,3 +78,8 @@
   documents are listed there, and save-as into the workspace
   refreshes and expands the ancestor chain so the file is
   visible in the tree.
+- Raster images (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) open as
+  read-only image documents with fit and actual-size zoom,
+  decoded by the webview from bytes the Rust backend reads;
+  the empty Files panel states "No folder opened" instead of
+  repeating the Open Directory command as a button.

@@ -41,6 +41,7 @@
   function menus(): Menu[] {
     const hint = keyBindings.hintFor.bind(keyBindings);
     const hasDocument = editor.stats !== null;
+    const hasTextDocument = hasDocument && !editor.isImage;
     return [
       {
         id: "file",
@@ -68,14 +69,14 @@
           {
             label: "Save",
             hint: hint("save"),
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: true,
             run: () => editor.save(),
           },
           {
             label: "Save As",
             hint: hint("saveAs"),
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: true,
             run: () => editor.saveAs(),
           },
@@ -137,14 +138,14 @@
           {
             label: "Paste",
             hint: hint("paste"),
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: true,
             run: () => editor.paste(),
           },
           {
             label: "Select All",
             hint: hint("selectAll"),
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: true,
             run: () => editor.selectAll(),
           },
@@ -152,7 +153,7 @@
           {
             label: "Find",
             hint: hint("find"),
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: false,
             run: async () => {
               await editor.openFind();
@@ -162,7 +163,7 @@
           {
             label: "Replace…",
             hint: hint("replace"),
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: false,
             run: async () => {
               await editor.openFind({ replace: true });
@@ -209,7 +210,7 @@
             label: "Filter Lines…",
             hint: hint("filterLines"),
             checked: editor.filterOpen,
-            disabled: !hasDocument,
+            disabled: !hasTextDocument,
             refocusEditor: false,
             run: async () => {
               await editor.openFilter();
@@ -221,7 +222,7 @@
             hint: hint("followTail"),
             checked: editor.followTail,
             disabled:
-              !hasDocument ||
+              !hasTextDocument ||
               editor.backendKind !== "tauri" ||
               editor.stats?.path === null ||
               editor.stats?.dirty === true,

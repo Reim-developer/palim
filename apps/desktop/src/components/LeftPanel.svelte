@@ -6,6 +6,7 @@
    */
   import Icon from "@/components/Icon.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
+  import { imageMimeForName } from "@palim/editor-core";
   import type { DirectoryEntry } from "@palim/editor-core";
   import { focusEditor } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
@@ -109,7 +110,10 @@
             onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
           >
             <span class="twisty"></span>
-            <Icon name="file" class="node-icon file" />
+            <Icon
+              name={doc.kind === "image" ? "image" : "file"}
+              class="node-icon file"
+            />
             <span>{doc.name}</span>
             {#if doc.dirty}<span class="dirty-dot" title="Unsaved"></span>{/if}
           </button>
@@ -157,7 +161,11 @@
                   : ""}
               </span>
               <Icon
-                name={entry.isDirectory ? "folder" : "file"}
+                name={entry.isDirectory
+                  ? "folder"
+                  : imageMimeForName(entry.name)
+                    ? "image"
+                    : "file"}
                 class="node-icon {entry.isDirectory ? 'dir' : 'file'}"
               />
               <span>{entry.name}</span>
@@ -187,6 +195,8 @@
     <div class="strata">
       {#if !editor.stats}
         <div class="stratum empty">no document</div>
+      {:else if editor.isImage}
+        <div class="stratum empty">read-only image</div>
       {:else}
         <div
           class="stratum"

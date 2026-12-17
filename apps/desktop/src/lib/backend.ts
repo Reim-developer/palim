@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { ENCODINGS, createBackend } from "@palim/editor-core";
-import type { Backend, DocumentSummary, Stats } from "@palim/editor-core";
+import type {
+  Backend,
+  DocumentKind,
+  DocumentSummary,
+  Stats,
+} from "@palim/editor-core";
 
 /* View shape for backend stats.
  *
@@ -20,6 +25,8 @@ import type { Backend, DocumentSummary, Stats } from "@palim/editor-core";
 
 export interface StatsView {
   id: number;
+  kind: DocumentKind;
+  imageMime: string | null;
   name: string;
   path: string | null;
   bytes: number;
@@ -43,6 +50,8 @@ export type DocEntry = DocumentSummary;
 export function normalizeStats(stats: Stats): StatsView {
   return {
     id: stats.id,
+    kind: stats.kind,
+    imageMime: stats.image_mime,
     name: stats.name,
     path: stats.path,
     bytes: stats.bytes,
@@ -55,10 +64,10 @@ export function normalizeStats(stats: Stats): StatsView {
     exists: stats.exists,
     undoDepth: stats.undo_depth,
     redoDepth: stats.redo_depth,
-    encoding: stats.encoding || "UTF-8",
+    encoding: stats.encoding,
     detection: stats.detection,
     decodeErrors: stats.decode_errors,
-    lineEnding: stats.line_ending || "LF",
+    lineEnding: stats.line_ending,
   };
 }
 

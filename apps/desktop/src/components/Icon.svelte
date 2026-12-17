@@ -17,6 +17,7 @@
     | "redo"
     | "save"
     | "file"
+    | "image"
     | "folder"
     | "plus"
     | "open"
@@ -66,6 +67,10 @@
       <path d="M1.5 13.5v-9a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1v1.5M3.5 13.5 5 8h9.5l-1.5 5.5Z" />
     {:else if name === "refresh"}
       <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.7 1.8v3h-3" />
+    {:else if name === "image"}
+      <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.5" />
+      <circle cx="5.2" cy="6" r="1.1" />
+      <path d="m2.5 12.5 3.5-3.5 2.5 2.5 2-2 3 3" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}

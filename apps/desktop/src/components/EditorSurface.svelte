@@ -6,6 +6,7 @@
    */
   import { isSettingsPath } from "@palim/settings";
   import Icon from "@/components/Icon.svelte";
+  import ImageViewer from "@/components/ImageViewer.svelte";
   import {
     EDITOR_ID,
     FILTER_QUERY_ID,
@@ -380,7 +381,7 @@
             onclick={() => void editor.activateTab(doc.id).then(focusEditor)}
             onkeydown={() => {}}
           >
-            <Icon name="file" class="tab-icon" />
+            <Icon name={doc.kind === "image" ? "image" : "file"} class="tab-icon" />
             <span>{doc.name}</span>
             {#if doc.dirty}
               <span class="dirty-dot" title="Unsaved"></span>
@@ -438,7 +439,7 @@
           class="icon-btn small"
           title="Save ({keyBindings.hintFor('save')})"
           aria-label="Save"
-          disabled={!editor.stats}
+          disabled={!editor.stats || editor.isImage}
           onclick={() => void editor.save()}
         >
           <Icon name="save" />
@@ -480,6 +481,9 @@
       </div>
     {/if}
 
+    {#if editor.isImage}
+      <ImageViewer />
+    {:else}
     <div class="editor-row">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -613,7 +617,8 @@
         {/if}
       </div>
     </div>
-    {#if editor.completion && editor.stats}
+    {/if}
+    {#if editor.completion && editor.stats && !editor.isImage}
       {@const anchor = popupAnchor(editor.completion)}
       <div
         class="completion-popup"

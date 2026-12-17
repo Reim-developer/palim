@@ -36,9 +36,11 @@
     {/if}
     {#if editor.outline.length === 0}
       <div class="panel-note">
-        {editor.outlineSupported
-          ? "No definitions found."
-          : "No tree-sitter grammar for this file type yet."}
+        {editor.isImage
+          ? "Image document."
+          : editor.outlineSupported
+            ? "No definitions found."
+            : "No tree-sitter grammar for this file type yet."}
       </div>
     {:else}
       {#each editor.outline as entry (entry.line + "-" + entry.label)}

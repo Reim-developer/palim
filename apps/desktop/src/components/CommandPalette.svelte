@@ -267,6 +267,28 @@
       ]) {
         unavailable.add(label);
       }
+    } else if (editor.isImage) {
+      for (const label of [
+        "Save",
+        "Save as",
+        "Undo",
+        "Redo",
+        "Find in file",
+        "Replace…",
+        "Change encoding (reopen or convert)",
+        "Change line ending",
+        "Go to top",
+        "Go to bottom",
+        "Filter lines",
+        "Follow tail",
+        "Go to definition",
+        "Hover",
+        "Completion",
+        "Enter Normal mode",
+        "Enter Insert mode",
+      ]) {
+        unavailable.add(label);
+      }
     } else {
       if (!editor.lspStatus) {
         unavailable.add("Go to definition");

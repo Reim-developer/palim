@@ -421,6 +421,35 @@ kbd {
 .welcome-keys { display: flex; gap: 18px; margin-top: 22px; font-size: 12px; color: var(--ink-faint); }
 .welcome-keys span { display: inline-flex; gap: 6px; align-items: center; }
 
+/* image viewer: checkerboard shows transparency honestly */
+.image-viewer { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.image-scroll { flex: 1; overflow: auto; min-height: 0; padding: 18px; }
+.image-scroll.fit { display: grid; place-items: center; }
+.image-sheet {
+  display: block; margin: auto; cursor: zoom-in;
+  background:
+    repeating-conic-gradient(#2a251b 0% 25%, #211d15 0% 50%) 0 0 / 16px 16px;
+  box-shadow: var(--shadow);
+}
+.image-sheet.fit {
+  max-width: 100%; max-height: 100%; object-fit: contain;
+}
+.image-sheet:not(.fit) { cursor: zoom-out; max-width: none; }
+.image-bar {
+  flex: none; display: flex; align-items: center; justify-content: space-between;
+  padding: 4px 14px 8px; color: var(--ink-faint); font-size: 11.5px;
+}
+.image-zoom { display: flex; align-items: center; gap: 2px; }
+.image-zoom-label {
+  min-width: 44px; height: 26px; padding: 0 6px; border-radius: 8px;
+  color: var(--ink-muted); font-size: 11.5px;
+}
+.image-zoom-label:hover { background: var(--sheet-hover); color: var(--ink); }
+.image-note {
+  margin: auto; padding: 18px; color: var(--ink-muted);
+  font-size: 12.5px; text-align: center; max-width: 520px;
+}
+
 /* ---------- status bar ---------- */
 .statusbar {
   height: 28px; flex: none; display: flex; align-items: center; gap: 14px;

@@ -28,6 +28,9 @@ unsaved state.
   bundled; install them once with `npm install -g pyright`
   and `npm install -g @vtsls/language-server`, or let Palim
   find them in the project's `node_modules/.bin`.
+- Raster images (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) open
+  as read-only views with fit and actual-size zoom. SVG stays
+  editable text.
 - Encoding detection and conversion: UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR, plus
   LF/CRLF conversion.

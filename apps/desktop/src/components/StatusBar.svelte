@@ -33,14 +33,14 @@
 <!-- The one place that reports state: mode, saved state, message,
      cursor, encoding, line ending, line count. Each datum once. -->
 <footer class="statusbar">
-  {#if editor.stats}
+  {#if editor.stats && !editor.isImage}
     <span class="status-mode">{editor.mode.toUpperCase()}</span>
   {/if}
   {#if editor.pendingKeys}
     <span class="status-pending"><kbd>{formatKeys(editor.pendingKeys)}</kbd></span>
   {/if}
   <span class="status-group">
-    {#if editor.stats}
+    {#if editor.stats && !editor.isImage}
       <span class="status-item">{savedLabel}</span>
       {#if editor.stats.recoveredTransactions > 0}
         <span class="status-item warn">
@@ -61,7 +61,7 @@
   </span>
   <span class="status-message" title={editor.message}>{editor.message}</span>
   <span class="status-spacer"></span>
-  {#if editor.stats}
+  {#if editor.stats && !editor.isImage}
     <span class="status-group">
       <span class="status-item" title="Character column">
         Ln {editor.cursor.line + 1}, Col {editor.cursor.column + 1}
