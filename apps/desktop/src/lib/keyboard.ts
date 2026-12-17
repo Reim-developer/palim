@@ -13,6 +13,7 @@ import {
   focusEditor,
   focusFilterQuery,
   focusFindQuery,
+  focusSearchQuery,
   isEditableTarget,
 } from "@/lib/dom";
 import { editor } from "@/state/editor.svelte";
@@ -35,6 +36,7 @@ import { settings } from "@/state/settings.svelte";
 
 const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
   "palette",
+  "searchFolder",
   "focusMode",
   "settings",
   "save",
@@ -51,7 +53,9 @@ const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
   "palette",
   "focusMode",
   "settings",
+  "searchFolder",
   "panelFiles",
+  "panelSearch",
   "panelLayers",
   "panelOutline",
 ]);
@@ -135,6 +139,10 @@ function dispatch(command: CommandId): void {
       break;
     case "settings":
       editor.togglePanel("settings");
+      break;
+    case "searchFolder":
+    case "panelSearch":
+      void editor.openSearch().then(focusSearchQuery);
       break;
     case "panelFiles":
       editor.togglePanel("files");

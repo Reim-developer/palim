@@ -7,10 +7,11 @@
   import ContextMenu from "@/components/ContextMenu.svelte";
   import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
+  import SearchPanel from "@/components/SearchPanel.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
   import { imageMimeForName } from "@palim/editor-core";
   import type { DirectoryEntry } from "@palim/editor-core";
-  import { focusEditor } from "@/lib/dom";
+  import { focusEditor, focusSearchQuery } from "@/lib/dom";
   import { fileIconClass } from "@/lib/file-icons";
   import { collectDroppedFiles, PALIM_PATHS_TYPE } from "@/lib/drop";
   import { editor } from "@/state/editor.svelte";
@@ -20,6 +21,7 @@
 
   const PANEL_TITLES: Record<PanelId, string> = {
     files: "Files",
+    search: "Search",
     layers: "Layers",
     settings: "Settings",
   };
@@ -192,6 +194,15 @@
       });
       items.push({ label: "", separator: true });
     }
+    if (entry.isDirectory) {
+      items.push({
+        label: "Find in Folder…",
+        icon: "search",
+        action: () =>
+          void editor.openSearch(entry.path).then(focusSearchQuery),
+      });
+      items.push({ label: "", separator: true });
+    }
     items.push(
       {
         label: "New File",
@@ -287,6 +298,13 @@
     const root = editor.workspacePath;
     const items: ContextMenuItem[] = root
       ? [
+          {
+            label: "Find in Folder…",
+            icon: "search",
+            action: () =>
+              void editor.openSearch(root).then(focusSearchQuery),
+          },
+          { label: "", separator: true },
           {
             label: "New File",
             icon: "new-file",
@@ -514,7 +532,7 @@
   }
 </script>
 
-<!-- Left card: Files, Layers, or Settings. Bodies stay
+<!-- Left card: Files, Search, Layers, or Settings. Bodies stay
      mounted while hidden so input values survive panel switches. -->
 <aside
   class="card side-panel left-panel"
@@ -794,6 +812,13 @@
            panel does not repeat it as a button. -->
       <div class="tree-section tree-empty">No folder opened</div>
     {/if}
+  </section>
+
+  <section
+    class="panel-body search-body"
+    hidden={editor.panel !== "search"}
+  >
+    <SearchPanel />
   </section>
 
   <section class="panel-body" hidden={editor.panel !== "layers"}>

@@ -12,6 +12,8 @@ import type {
   Backend,
   DirectoryEntry,
   DirectoryListing,
+  FolderMatch,
+  FolderSearchResult,
   ImageData,
   LspCompletion,
   LspStatus,
@@ -46,7 +48,7 @@ import type { Notification } from "@/state/notifications.svelte";
  * only ever holds the visible window of lines (`lines` at
  * `topLine`). */
 
-export type PanelId = "files" | "layers" | "settings";
+export type PanelId = "files" | "search" | "layers" | "settings";
 export type Mode = "insert" | "normal";
 export type EncodingMenuFocus = "encoding" | "eol";
 
@@ -145,6 +147,14 @@ export class EditorStore {
   directoryEntries = $state<Record<string, DirectoryEntry[]>>({});
   truncatedDirectories = $state<string[]>([]);
   expandedDirectories = $state<string[]>([]);
+  /** Search in folder (Ctrl+Shift+F). Scope null searches the
+   * whole workspace; a path scopes to that folder. */
+  searchQuery = $state("");
+  searchCaseSensitive = $state(false);
+  searchWholeWord = $state(false);
+  searchScope = $state<string | null>(null);
+  searchResult = $state<FolderSearchResult | null>(null);
+  searchBusy = $state(false);
 
   selection: SelectionRange | null = $derived(
     selectionRange(this.anchor, this.cursor),
@@ -547,6 +557,8 @@ export class EditorStore {
   }
 
   #adoptWorkspace(listing: DirectoryListing): void {
+    this.searchScope = null;
+    this.searchResult = null;
     this.workspacePath = listing.path;
     this.workspaceName = listing.name;
     this.directoryEntries = { [listing.path]: listing.entries };
@@ -1656,6 +1668,96 @@ export class EditorStore {
     await this.#refresh("scroll");
   }
 
+
+  /* ------------------------------------------------------------ */
+  /* Search in folder                                              */
+  /* ------------------------------------------------------------ */
+
+  #searchGeneration = 0;
+  #searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Opens the Search panel. A scope path limits the search
+   * to that folder; null searches the workspace; omitting it
+   * keeps the current scope. A single-line selection becomes
+   * the query. */
+  openSearch(scope?: string | null): Promise<void> {
+    this.focusMode = false;
+    if (scope !== undefined) this.searchScope = scope;
+    this.showPanel("search");
+    return this.#enqueue(async () => {
+      const selected = await this.#selectedText();
+      if (selected && !selected.includes("\n")) {
+        this.searchQuery = selected;
+      }
+      if (this.searchQuery) void this.runFolderSearch();
+    });
+  }
+
+  /** Debounced search while typing in the panel. */
+  scheduleFolderSearch(): void {
+    if (this.#searchTimer) clearTimeout(this.#searchTimer);
+    this.#searchTimer = setTimeout(() => {
+      this.#searchTimer = null;
+      void this.runFolderSearch();
+    }, 250);
+  }
+
+  /** Runs the folder search in the backend. Not serialized
+   * with edits: a large tree must not block typing, and a
+   * stale result never overwrites a newer query. */
+  async runFolderSearch(): Promise<void> {
+    const root = this.searchScope ?? this.workspacePath;
+    const query = this.searchQuery;
+    if (!root || !query) {
+      this.searchResult = null;
+      this.searchBusy = false;
+      return;
+    }
+    const generation = ++this.#searchGeneration;
+    this.searchBusy = true;
+    try {
+      const result = await this.#backend.searchFolder(root, query, {
+        caseSensitive: this.searchCaseSensitive,
+        wholeWord: this.searchWholeWord,
+      });
+      if (generation !== this.#searchGeneration) return;
+      this.searchResult = result;
+    } catch (error) {
+      if (generation !== this.#searchGeneration) return;
+      this.searchResult = null;
+      this.#setMessage(String(error), true);
+    } finally {
+      if (generation === this.#searchGeneration) {
+        this.searchBusy = false;
+      }
+    }
+  }
+
+  toggleSearchCase(): void {
+    this.searchCaseSensitive = !this.searchCaseSensitive;
+    void this.runFolderSearch();
+  }
+
+  toggleSearchWholeWord(): void {
+    this.searchWholeWord = !this.searchWholeWord;
+    void this.runFolderSearch();
+  }
+
+  clearSearchScope(): void {
+    this.searchScope = null;
+    void this.runFolderSearch();
+  }
+
+  /** Opens a search match and selects it in the editor. */
+  openSearchMatch(match: FolderMatch): Promise<void> {
+    return this.#enqueue(async () => {
+      await this.#switchTo(await this.#backend.open(match.path));
+      this.anchor = { line: match.line, column: match.column };
+      this.cursor = { line: match.line, column: match.endColumn };
+      this.selecting = false;
+      await this.#refresh("recenter");
+    });
+  }
 
   /* ------------------------------------------------------------ */
   /* Language server                                               */

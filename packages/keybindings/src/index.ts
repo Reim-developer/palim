@@ -41,6 +41,7 @@ export type CommandId =
   | "replace"
   | "findNext"
   | "findPrevious"
+  | "searchFolder"
   | "focusMode"
   | "filterLines"
   | "completion"
@@ -49,6 +50,7 @@ export type CommandId =
   | "followTail"
   | "settings"
   | "panelFiles"
+  | "panelSearch"
   | "panelLayers"
   | "panelOutline"
   | "normalMode"
@@ -111,6 +113,7 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "replace",
   "findNext",
   "findPrevious",
+  "searchFolder",
   "focusMode",
   "filterLines",
   "completion",
@@ -119,6 +122,7 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "followTail",
   "settings",
   "panelFiles",
+  "panelSearch",
   "panelLayers",
   "panelOutline",
   "normalMode",
@@ -160,7 +164,8 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "replace", label: "Replace", keys: "ctrl+h", scope: "global" },
   { command: "findNext", label: "Find next", keys: "ctrl+g", scope: "global" },
   { command: "findPrevious", label: "Find previous", keys: "ctrl+shift+g", scope: "global" },
-  { command: "focusMode", label: "Focus mode", keys: "ctrl+shift+f", scope: "global" },
+  { command: "searchFolder", label: "Search in folder", keys: "ctrl+shift+f", scope: "global" },
+  { command: "focusMode", label: "Focus mode", keys: "ctrl+alt+f", scope: "global" },
   { command: "filterLines", label: "Filter lines", keys: "ctrl+shift+l", scope: "global" },
   { command: "completion", label: "Completion", keys: "ctrl+space", scope: "global" },
   { command: "hover", label: "Hover", keys: "ctrl+shift+h", scope: "global" },
@@ -168,6 +173,7 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
+  { command: "panelSearch", label: "Search panel", keys: "space s", scope: "normal" },
   { command: "panelLayers", label: "Layers panel", keys: "space l", scope: "normal" },
   { command: "panelOutline", label: "Outline panel", keys: "space o", scope: "normal" },
   { command: "followTail", label: "Follow tail", keys: "space t", scope: "normal" },

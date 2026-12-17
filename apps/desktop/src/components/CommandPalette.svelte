@@ -5,7 +5,12 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import SymbolIcon from "@/components/SymbolIcon.svelte";
-  import { focusEditor, focusFilterQuery, focusFindQuery } from "@/lib/dom";
+  import {
+    focusEditor,
+    focusFilterQuery,
+    focusFindQuery,
+    focusSearchQuery,
+  } from "@/lib/dom";
   import { fuzzyRank, type OutlineKind } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
@@ -107,6 +112,16 @@
         run: async () => {
           await editor.openFind({ replace: true });
           focusFindQuery();
+        },
+      },
+      {
+        kind: "command",
+        label: "Search in folder",
+        hint: hint("searchFolder"),
+        refocusEditor: false,
+        run: async () => {
+          await editor.openSearch();
+          focusSearchQuery();
         },
       },
       {

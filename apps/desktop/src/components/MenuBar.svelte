@@ -4,7 +4,12 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { focusEditor, focusFilterQuery, focusFindQuery } from "@/lib/dom";
+  import {
+    focusEditor,
+    focusFilterQuery,
+    focusFindQuery,
+    focusSearchQuery,
+  } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
@@ -182,6 +187,16 @@
             checked: editor.leftOpen && editor.panel === "files",
             refocusEditor: true,
             run: () => editor.togglePanel("files"),
+          },
+          {
+            label: "Search",
+            hint: hint("searchFolder"),
+            checked: editor.leftOpen && editor.panel === "search",
+            refocusEditor: false,
+            run: async () => {
+              await editor.openSearch();
+              focusSearchQuery();
+            },
           },
           {
             label: "Layers",
