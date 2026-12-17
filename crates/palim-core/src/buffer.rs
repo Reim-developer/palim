@@ -3,9 +3,10 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use memmap2::{Advice, Mmap, UncheckedAdvice};
+use memmap2::{Advice, Mmap};
 
 use crate::error::{Error, Result};
+use crate::source::{ByteSource, Original};
 
 /// One primitive edit. A delete carries the removed text so the edit is
 /// invertible and can be journaled for undo after recovery.
@@ -76,26 +77,6 @@ struct LineIndex {
     lines: usize,
 }
 
-enum Original {
-    Owned(Vec<u8>),
-    Mapped(Mmap),
-}
-
-impl Original {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-            Self::Mapped(map) => map,
-        }
-    }
-}
-
-/// Mapped originals at least this large release their resident
-/// pages after a full-document scan. Faulting a 256 MiB log in
-/// to count its lines must not leave 256 MiB resident; pages
-/// re-fault from the file on demand for the visible window.
-const RELEASE_PAGES_BYTES: usize = 16 * 1024 * 1024;
-
 /// Full-document scans run in chunks this large, releasing
 /// each chunk's mapped pages before moving on, so peak RSS
 /// during a scan is bounded by the chunk, not the file.
@@ -121,7 +102,6 @@ pub struct PieceTable {
     line_index: Option<LineIndex>,
 }
 
-
 /// Newlines in `from..to` over a piece list, without borrowing
 /// the table, so streaming match callbacks can count lines.
 fn count_newlines_in(
@@ -143,8 +123,7 @@ fn count_newlines_in(
             let start = from.saturating_sub(offset);
             let end = (to - offset).min(piece.length);
             count +=
-                memchr::memchr_iter(b'\n', &slice[piece.start + start..piece.start + end])
-                    .count();
+                memchr::memchr_iter(b'\n', &slice[piece.start + start..piece.start + end]).count();
         }
         offset = piece_end;
         if offset >= to {
@@ -244,31 +223,37 @@ impl PieceTable {
         self.pieces.len()
     }
 
-    /// Drops resident pages for `start..start + length` of a
-    /// large mapped original; a no-op for owned buffers, small
-    /// files, and platforms without madvise.
-    fn release_mapped_range(&self, start: usize, length: usize) {
-        #[cfg(unix)]
-        if let Original::Mapped(map) = &*self.original {
-            if map.len() >= RELEASE_PAGES_BYTES && start < map.len() {
-                let length = length.min(map.len() - start);
-                // SAFETY: the mapping is file-backed and read-only,
-                // so dropped pages re-fault with the file content;
-                // the anonymous-mapping zeroing hazard that makes
-                // DontNeed unchecked does not apply.
-                let _ = unsafe {
-                    map.unchecked_advise_range(UncheckedAdvice::DontNeed, start, length)
-                };
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (start, length);
-    }
-
     fn source_slice(&self, source: Source) -> &[u8] {
         match source {
             Source::Original => self.original.as_slice(),
             Source::Add => &self.add,
+        }
+    }
+
+    /// Visits the document in scan chunks, in order, as
+    /// (document offset, bytes). Pieces split at
+    /// `SCAN_CHUNK_BYTES` and each original chunk's mapped
+    /// pages release after the visit, so a full-document scan
+    /// holds at most one chunk resident on a huge log.
+    fn for_each_chunk(&self, mut visit: impl FnMut(usize, &[u8])) {
+        let mut offset = 0_usize;
+        for piece in &self.pieces {
+            let mut done = 0_usize;
+            while done < piece.length {
+                let take = SCAN_CHUNK_BYTES.min(piece.length - done);
+                {
+                    let slice = self.source_slice(piece.source);
+                    visit(
+                        offset + done,
+                        &slice[piece.start + done..piece.start + done + take],
+                    );
+                }
+                if piece.source == Source::Original {
+                    self.original.release_range(piece.start + done, take);
+                }
+                done += take;
+            }
+            offset += piece.length;
         }
     }
 
@@ -570,9 +555,9 @@ impl PieceTable {
                 let removed_lines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
                 let end = position + text.len();
                 let index = self.line_index.as_mut().expect("checked above");
-                index.checkpoints.retain(|(_, offset)| {
-                    *offset <= *position || *offset >= end
-                });
+                index
+                    .checkpoints
+                    .retain(|(_, offset)| *offset <= *position || *offset >= end);
                 for (line, offset) in &mut index.checkpoints {
                     if *offset >= end && *offset > *position {
                         *offset -= text.len();
@@ -728,33 +713,17 @@ impl PieceTable {
         }
         let mut checkpoints = vec![(0, 0)];
         let mut lines = 1_usize;
-        let mut offset = 0_usize;
         let mut last_checkpoint = 0_usize;
-        for index in 0..self.pieces.len() {
-            let piece = self.pieces[index];
-            let mut done = 0_usize;
-            while done < piece.length {
-                let take = SCAN_CHUNK_BYTES.min(piece.length - done);
-                {
-                    let slice = self.source_slice(piece.source);
-                    let bytes =
-                        &slice[piece.start + done..piece.start + done + take];
-                    for at in memchr::memchr_iter(b'\n', bytes) {
-                        lines += 1;
-                        let start = offset + done + at + 1;
-                        if start - last_checkpoint >= CHECKPOINT_BYTES {
-                            checkpoints.push((lines - 1, start));
-                            last_checkpoint = start;
-                        }
-                    }
+        self.for_each_chunk(|offset, bytes| {
+            for at in memchr::memchr_iter(b'\n', bytes) {
+                lines += 1;
+                let start = offset + at + 1;
+                if start - last_checkpoint >= CHECKPOINT_BYTES {
+                    checkpoints.push((lines - 1, start));
+                    last_checkpoint = start;
                 }
-                if piece.source == Source::Original {
-                    self.release_mapped_range(piece.start + done, take);
-                }
-                done += take;
             }
-            offset += piece.length;
-        }
+        });
         self.line_index = Some(LineIndex { checkpoints, lines });
     }
 
@@ -763,7 +732,9 @@ impl PieceTable {
     /// memory stays proportional to bytes, not lines.
     pub fn line_index_checkpoints(&mut self) -> usize {
         self.ensure_line_index();
-        self.line_index.as_ref().map_or(0, |index| index.checkpoints.len())
+        self.line_index
+            .as_ref()
+            .map_or(0, |index| index.checkpoints.len())
     }
 
     /// Number of lines. An empty document is one empty line, and a
@@ -809,7 +780,9 @@ impl PieceTable {
     /// Zero-based line containing byte `offset`.
     pub fn line_at_offset(&mut self, offset: usize) -> usize {
         self.ensure_line_index();
-        let Some(index) = self.line_index.as_ref() else { return 0 };
+        let Some(index) = self.line_index.as_ref() else {
+            return 0;
+        };
         let at = index
             .checkpoints
             .partition_point(|(_, start)| *start <= offset);
@@ -904,65 +877,47 @@ impl PieceTable {
         let finder = memchr::memmem::Finder::new(needle.as_bytes());
         let mut carry: Vec<u8> = Vec::new();
         let mut carry_start = 0_usize;
-        let mut offset = 0_usize;
         let mut next_allowed = 0_usize;
         /* Segments are pieces split into scan chunks, so mapped
          * pages release chunk by chunk and peak RSS stays
          * bounded on a huge log. The carry logic treats every
          * segment boundary the same. */
-        for piece in &self.pieces {
-            let mut done = 0_usize;
-            while done < piece.length {
-                let take = SCAN_CHUNK_BYTES.min(piece.length - done);
-                {
-                    let slice = self.source_slice(piece.source);
-                    let bytes =
-                        &slice[piece.start + done..piece.start + done + take];
-                    if !carry.is_empty() {
-                        /* Matches spanning the boundary start in
-                         * the carry and end inside this head. */
-                        let head = (needle.len() - 1).min(bytes.len());
-                        let mut window =
-                            Vec::with_capacity(carry.len() + head);
-                        window.extend_from_slice(&carry);
-                        window.extend_from_slice(&bytes[..head]);
-                        for at in finder.find_iter(&window) {
-                            let position = carry_start + at;
-                            if position >= next_allowed && position < offset {
-                                visit(position);
-                                next_allowed = position + needle.len();
-                            }
-                        }
-                    }
-                    for at in finder.find_iter(bytes) {
-                        let position = offset + at;
-                        if position >= next_allowed {
-                            visit(position);
-                            next_allowed = position + needle.len();
-                        }
-                    }
-                    let keep = (needle.len() - 1).min(carry.len() + bytes.len());
-                    if keep > 0 {
-                        let mut tail = Vec::with_capacity(keep);
-                        if bytes.len() >= keep {
-                            tail.extend_from_slice(&bytes[bytes.len() - keep..]);
-                        } else {
-                            tail.extend_from_slice(
-                                &carry[carry.len() - (keep - bytes.len())..],
-                            );
-                            tail.extend_from_slice(bytes);
-                        }
-                        carry_start = offset + bytes.len() - keep;
-                        carry = tail;
+        self.for_each_chunk(|offset, bytes| {
+            if !carry.is_empty() {
+                /* Matches spanning the boundary start in
+                 * the carry and end inside this head. */
+                let head = (needle.len() - 1).min(bytes.len());
+                let mut window = Vec::with_capacity(carry.len() + head);
+                window.extend_from_slice(&carry);
+                window.extend_from_slice(&bytes[..head]);
+                for at in finder.find_iter(&window) {
+                    let position = carry_start + at;
+                    if position >= next_allowed && position < offset {
+                        visit(position);
+                        next_allowed = position + needle.len();
                     }
                 }
-                if piece.source == Source::Original {
-                    self.release_mapped_range(piece.start + done, take);
-                }
-                offset += take;
-                done += take;
             }
-        }
+            for at in finder.find_iter(bytes) {
+                let position = offset + at;
+                if position >= next_allowed {
+                    visit(position);
+                    next_allowed = position + needle.len();
+                }
+            }
+            let keep = (needle.len() - 1).min(carry.len() + bytes.len());
+            if keep > 0 {
+                let mut tail = Vec::with_capacity(keep);
+                if bytes.len() >= keep {
+                    tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+                } else {
+                    tail.extend_from_slice(&carry[carry.len() - (keep - bytes.len())..]);
+                    tail.extend_from_slice(bytes);
+                }
+                carry_start = offset + bytes.len() - keep;
+                carry = tail;
+            }
+        });
     }
 
     /// Zero-based numbers of lines containing `needle`, ascending,
@@ -1096,12 +1051,18 @@ mod tests {
         assert_eq!(table.line_count(), 20_001);
         /* Sparse: far fewer checkpoints than lines. */
         assert!(table.line_index_checkpoints() < 20);
-        assert_eq!(table.line_text(19_999).unwrap().unwrap(), "line 19999 ERROR");
+        assert_eq!(
+            table.line_text(19_999).unwrap().unwrap(),
+            "line 19999 ERROR"
+        );
         /* Edit near the start: index shifts, no rescan needed. */
         table.insert(0, "header\n").unwrap();
         assert_eq!(table.line_count(), 20_002);
         assert_eq!(table.line_text(1).unwrap().unwrap(), "line 0 ERROR");
-        assert_eq!(table.line_text(20_000).unwrap().unwrap(), "line 19999 ERROR");
+        assert_eq!(
+            table.line_text(20_000).unwrap().unwrap(),
+            "line 19999 ERROR"
+        );
         table.delete(0..7).unwrap();
         assert_eq!(table.line_count(), 20_001);
         /* Tail appends extend the index incrementally. */

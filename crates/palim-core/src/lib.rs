@@ -25,6 +25,7 @@ mod encoding;
 mod error;
 mod journal;
 mod settings;
+mod source;
 
 pub use buffer::{Edit, PieceTable};
 pub use document::{Document, Recovery, TailPoll};
@@ -36,3 +37,4 @@ pub use settings::{
     workspace_settings_path, write_settings, SettingsFile, SettingsFiles, SettingsScope,
     SETTINGS_TEMPLATE,
 };
+pub use source::ByteSource;
