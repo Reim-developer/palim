@@ -27,11 +27,16 @@ export type CommandId =
   | "palette"
   | "newFile"
   | "openFile"
+  | "openDirectory"
   | "save"
   | "saveAs"
   | "closeTab"
   | "undo"
   | "redo"
+  | "selectAll"
+  | "cut"
+  | "copy"
+  | "paste"
   | "find"
   | "focusMode"
   | "settings"
@@ -85,11 +90,16 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "palette",
   "newFile",
   "openFile",
+  "openDirectory",
   "save",
   "saveAs",
   "closeTab",
   "undo",
   "redo",
+  "selectAll",
+  "cut",
+  "copy",
+  "paste",
   "find",
   "focusMode",
   "settings",
@@ -122,11 +132,16 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "palette", label: "Command palette", keys: "ctrl+k", scope: "global" },
   { command: "newFile", label: "New file", keys: "ctrl+n", scope: "global" },
   { command: "openFile", label: "Open file", keys: "ctrl+o", scope: "global" },
+  { command: "openDirectory", label: "Open directory", keys: "ctrl+shift+o", scope: "global" },
   { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
   { command: "saveAs", label: "Save as", keys: "ctrl+shift+s", scope: "global" },
   { command: "closeTab", label: "Close tab", keys: "ctrl+w", scope: "global" },
   { command: "undo", label: "Undo", keys: "ctrl+z", scope: "global" },
   { command: "redo", label: "Redo", keys: "ctrl+shift+z", scope: "global" },
+  { command: "selectAll", label: "Select all", keys: "ctrl+a", scope: "global" },
+  { command: "cut", label: "Cut", keys: "ctrl+x", scope: "global" },
+  { command: "copy", label: "Copy", keys: "ctrl+c", scope: "global" },
+  { command: "paste", label: "Paste", keys: "ctrl+v", scope: "global" },
   { command: "find", label: "Find", keys: "ctrl+f", scope: "global" },
   { command: "focusMode", label: "Focus mode", keys: "ctrl+shift+f", scope: "global" },
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },

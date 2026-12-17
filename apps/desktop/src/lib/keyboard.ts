@@ -23,8 +23,9 @@ import { settings } from "@/state/settings.svelte";
  *
  * Hardcoded, deliberately not bindings: the editing primitives
  * (arrows, Home/End, PageUp/PageDown, Enter, Backspace, Delete,
- * Tab, typing) and the clipboard/select-all chords ctrl+a/c/x/v
- * plus ctrl+y redo. The normal-mode line motions "0" and "$" are
+ * Tab, typing) plus ctrl+y redo. Clipboard and select-all are
+ * bindings like every other command. The normal-mode line
+ * motions "0" and "$" are
  * also primitives; they have no command in the binding list. */
 
 const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
@@ -34,11 +35,13 @@ const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
   "save",
   "newFile",
   "openFile",
+  "openDirectory",
 ]);
 
 const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
   "newFile",
   "openFile",
+  "openDirectory",
   "palette",
   "focusMode",
   "settings",
@@ -61,6 +64,9 @@ function dispatch(command: CommandId): void {
     case "openFile":
       void editor.openFile().then(focusEditor);
       break;
+    case "openDirectory":
+      void editor.openDirectory().then(focusEditor);
+      break;
     case "save":
       void editor.save();
       break;
@@ -77,6 +83,18 @@ function dispatch(command: CommandId): void {
     case "redo":
     case "redoNormal":
       void editor.redo();
+      break;
+    case "selectAll":
+      void editor.selectAll();
+      break;
+    case "cut":
+      void editor.cutSelection();
+      break;
+    case "copy":
+      void editor.copySelection();
+      break;
+    case "paste":
+      void editor.paste();
       break;
     case "find":
     case "panelFind":
@@ -269,18 +287,6 @@ export function attachKeyboard(): () => void {
 
     if (mod) {
       switch (event.key.toLowerCase()) {
-        case "a":
-          handled(() => void editor.selectAll());
-          return;
-        case "c":
-          void editor.copySelection();
-          return;
-        case "x":
-          handled(() => void editor.cutSelection());
-          return;
-        case "v":
-          handled(() => void editor.paste());
-          return;
         case "y":
           handled(() => void editor.redo());
           return;

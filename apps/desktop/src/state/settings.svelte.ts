@@ -134,6 +134,10 @@ export class SettingsStore {
     workspace: emptyParsed(),
   };
   #workspaceHint: string | undefined = undefined;
+  /** Root of the directory the user opened, when they opened
+   * one. Workspace settings stay bound to it even when a file
+   * outside the directory is opened afterwards. */
+  #workspaceRoot: string | undefined = undefined;
   #queue: Promise<void> = Promise.resolve();
 
   effective: EffectiveSettings = $derived(
@@ -147,6 +151,10 @@ export class SettingsStore {
   constructor() {
     editor.addDocumentListener((path, text) => {
       this.#onDocumentChanged(path, text);
+    });
+    editor.addWorkspaceListener((root) => {
+      this.#workspaceRoot = root;
+      void this.load(`${root}/.palim/settings.json`);
     });
   }
 
@@ -237,6 +245,7 @@ export class SettingsStore {
     );
     if (
       this.loaded &&
+      !this.#workspaceRoot &&
       workspaceRoot &&
       !path.startsWith(workspaceRoot) &&
       path !== this.#workspaceHint

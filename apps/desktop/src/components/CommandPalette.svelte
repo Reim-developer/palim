@@ -4,12 +4,7 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import {
-    focusEditor,
-    focusFindQuery,
-    focusPathInput,
-    focusReplacement,
-  } from "@/lib/dom";
+  import { focusEditor, focusFindQuery, focusReplacement } from "@/lib/dom";
   import { fuzzyScore } from "@/lib/format";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
@@ -50,13 +45,10 @@
       },
       {
         kind: "command",
-        label: "Open file by path",
-        hint: "Files panel",
-        refocusEditor: false,
-        run: () => {
-          editor.showPanel("files");
-          focusPathInput();
-        },
+        label: "Open directory",
+        hint: hint("openDirectory"),
+        refocusEditor: true,
+        run: () => editor.openDirectory(),
       },
       {
         kind: "command",

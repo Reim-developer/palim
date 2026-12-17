@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { FIND_LIMIT } from "@palim/editor-core";
-import type { Backend, Match, Stats } from "@palim/editor-core";
+import type {
+  Backend,
+  DirectoryEntry,
+  DirectoryListing,
+  Match,
+  Stats,
+} from "@palim/editor-core";
 import { isSettingsPath } from "@palim/settings";
 import type { Diagnostic } from "@palim/settings";
 import { backend, normalizeStats } from "@/lib/backend";
@@ -43,6 +49,10 @@ type RefreshMode = "cursor" | "scroll" | "recenter";
  * documents report null so the webview never holds them whole. */
 export type DocumentListener = (path: string, text: string | null) => void;
 
+/** Notified when the user opens a workspace directory. Settings
+ * reloads workspace scope from the new root. */
+export type WorkspaceListener = (path: string) => void;
+
 const FIND_RESULT_LIMIT = 200;
 
 export class EditorStore {
@@ -80,6 +90,13 @@ export class EditorStore {
   /** Pending leader/sequence prefix, shown once in the status bar. */
   pendingKeys = $state("");
   viewportLines = $state(40);
+  /** Open workspace directory, or null before one is opened. */
+  workspacePath = $state<string | null>(null);
+  workspaceName = $state("");
+  /** Directory listings by path, fetched lazily on expansion. */
+  directoryEntries = $state<Record<string, DirectoryEntry[]>>({});
+  truncatedDirectories = $state<string[]>([]);
+  expandedDirectories = $state<string[]>([]);
 
   selection: SelectionRange | null = $derived(
     selectionRange(this.anchor, this.cursor),
@@ -90,6 +107,7 @@ export class EditorStore {
   #queue: Promise<void> = Promise.resolve();
   #booted = false;
   #listeners = new Set<DocumentListener>();
+  #workspaceListeners = new Set<WorkspaceListener>();
   /** Cursor, scroll, and change marks per tab, restored on switch. */
   #viewStates = new Map<
     number,
@@ -104,6 +122,11 @@ export class EditorStore {
   addDocumentListener(listener: DocumentListener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+
+  addWorkspaceListener(listener: WorkspaceListener): () => void {
+    this.#workspaceListeners.add(listener);
+    return () => this.#workspaceListeners.delete(listener);
   }
 
   /* ------------------------------------------------------------ */
@@ -205,6 +228,8 @@ export class EditorStore {
     if (this.#booted) return Promise.resolve();
     this.#booted = true;
     return this.#enqueue(async () => {
+      const workspace = await this.#backend.workspace();
+      if (workspace) this.#adoptWorkspace(workspace);
       this.docs = (await this.#backend.listDocuments()).map((doc) => ({
         ...doc,
       }));
@@ -320,6 +345,62 @@ export class EditorStore {
       const stats = await this.#backend.pickOpenFile();
       if (stats) await this.#switchTo(stats);
     });
+  }
+
+  #adoptWorkspace(listing: DirectoryListing): void {
+    this.workspacePath = listing.path;
+    this.workspaceName = listing.name;
+    this.directoryEntries = { [listing.path]: listing.entries };
+    this.truncatedDirectories = listing.truncated ? [listing.path] : [];
+    this.expandedDirectories = [listing.path];
+  }
+
+  /** Native open-directory dialog. The chosen directory becomes
+   * the workspace: the Files tree lists it and workspace
+   * settings resolve from its .palim/settings.json. */
+  openDirectory(): Promise<void> {
+    return this.#enqueue(async () => {
+      const listing = await this.#backend.pickOpenDirectory();
+      if (!listing) return;
+      this.#adoptWorkspace(listing);
+      this.panel = "files";
+      this.leftOpen = true;
+      for (const listener of this.#workspaceListeners) {
+        listener(listing.path);
+      }
+      await this.#refresh();
+    });
+  }
+
+  /** Expands or collapses one tree directory, listing it on
+   * first expansion only. */
+  toggleDirectory(path: string): Promise<void> {
+    return this.#enqueue(async () => {
+      if (this.expandedDirectories.includes(path)) {
+        this.expandedDirectories = this.expandedDirectories.filter(
+          (entry) => entry !== path,
+        );
+        return;
+      }
+      this.expandedDirectories = [...this.expandedDirectories, path];
+      if (!this.directoryEntries[path]) {
+        const listing = await this.#backend.listDirectory(path);
+        this.directoryEntries = {
+          ...this.directoryEntries,
+          [path]: listing.entries,
+        };
+        if (listing.truncated) {
+          this.truncatedDirectories = [...this.truncatedDirectories, path];
+        }
+      }
+    });
+  }
+
+  /** Tree entry activation: directories expand, files open. */
+  openEntry(entry: DirectoryEntry): Promise<void> {
+    return entry.isDirectory
+      ? this.toggleDirectory(entry.path)
+      : this.openPath(entry.path);
   }
 
   activateTab(id: number): Promise<void> {
@@ -470,6 +551,17 @@ export class EditorStore {
       this.changedLines = [];
       this.message = "";
       await this.#applyStats(stats, { outline: true });
+    }
+    /* A save-as into the workspace tree appears without
+     * reopening the directory. */
+    const separator = path.includes("\\") ? "\\" : "/";
+    const parent = path.slice(0, path.lastIndexOf(separator));
+    if (parent && this.directoryEntries[parent]) {
+      const listing = await this.#backend.listDirectory(parent);
+      this.directoryEntries = {
+        ...this.directoryEntries,
+        [parent]: listing.entries,
+      };
     }
     if (closeAfter) await this.#closeNow(id, false);
   }
