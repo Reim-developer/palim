@@ -12,6 +12,7 @@ import {
   fileName,
   fuzzyScore,
   selectionRange,
+  windowLines,
 } from "@/lib/format";
 
 describe("charLength and clamp", () => {
@@ -24,6 +25,15 @@ describe("charLength and clamp", () => {
     expect(clamp(5, 0, 10)).toBe(5);
     expect(clamp(-1, 0, 10)).toBe(0);
     expect(clamp(11, 0, 10)).toBe(10);
+  });
+
+  it("bounds the lazy line window to 25-50 lines", () => {
+    expect(windowLines(10)).toBe(25);
+    expect(windowLines(25)).toBe(25);
+    expect(windowLines(40)).toBe(40);
+    expect(windowLines(50)).toBe(50);
+    expect(windowLines(200)).toBe(50);
+    expect(windowLines(Number.NaN)).toBe(40);
   });
 });
 

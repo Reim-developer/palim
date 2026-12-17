@@ -19,7 +19,13 @@ import { isSettingsPath } from "@palim/settings";
 import type { Diagnostic } from "@palim/settings";
 import { backend, normalizeStats } from "@/lib/backend";
 import type { DocEntry, StatsView } from "@/lib/backend";
-import { charLength, clamp, selectionRange } from "@/lib/format";
+import {
+  charLength,
+  clamp,
+  MAX_WINDOW_LINES,
+  selectionRange,
+  windowLines,
+} from "@/lib/format";
 import { extractOutline } from "@/lib/outline";
 import { treeSitterLanguage } from "@/lib/treesitter";
 import type { OutlineEntry, Pos, SelectionRange } from "@/lib/format";
@@ -37,12 +43,6 @@ export type PanelId = "files" | "layers" | "settings";
 export type Mode = "insert" | "normal";
 export type EncodingMenuFocus = "encoding" | "eol";
 
-export interface FindResult {
-  line: number;
-  column: number;
-  text: string;
-}
-
 type RefreshMode = "cursor" | "scroll" | "recenter";
 
 /** Notified after document operations. `text` carries the full
@@ -54,7 +54,6 @@ export type DocumentListener = (path: string, text: string | null) => void;
  * reloads workspace scope from the new root. */
 export type WorkspaceListener = (path: string) => void;
 
-const FIND_RESULT_LIMIT = 200;
 const OUTLINE_LINE_LIMIT = 10000;
 
 export class EditorStore {
@@ -77,8 +76,6 @@ export class EditorStore {
   followTail = $state(false);
   matches = $state<Match[]>([]);
   matchQuery = $state("");
-  findSummary = $state("");
-  findResults = $state<FindResult[]>([]);
   /** In-editor find bar (Ctrl+F), not a side panel. */
   findOpen = $state(false);
   findReplaceOpen = $state(false);
@@ -183,7 +180,7 @@ export class EditorStore {
       this.rowLines = [];
       return;
     }
-    const count = Math.max(1, this.viewportLines);
+    const count = windowLines(this.viewportLines);
     const viewRows = Math.max(1, this.viewRows);
     let topRow = this.topLine;
     if (mode !== "scroll") {
@@ -235,12 +232,21 @@ export class EditorStore {
       this.outline = [];
       return;
     }
-    const head = await this.#backend.getLines(
-      stats.id,
-      0,
-      Math.min(OUTLINE_LINE_LIMIT, stats.lines),
-    );
-    const entries = await extractOutline(head.join("\n"), stats.path ?? stats.name);
+    /* Fetch the outline head in window-sized batches: one
+     * 10,000-line IPC payload would spike webview memory.
+     * The joined text itself is what tree-sitter parses. */
+    const headLines = Math.min(OUTLINE_LINE_LIMIT, stats.lines);
+    const chunks: string[] = [];
+    for (let at = 0; at < headLines; at += MAX_WINDOW_LINES) {
+      const batch = await this.#backend.getLines(
+        stats.id,
+        at,
+        Math.min(MAX_WINDOW_LINES, headLines - at),
+      );
+      if (batch.length === 0) break;
+      chunks.push(batch.join("\n"));
+    }
+    const entries = await extractOutline(chunks.join("\n"), stats.path ?? stats.name);
     this.outlineSupported = entries !== null;
     this.outline = entries ?? [];
   }
@@ -284,8 +290,6 @@ export class EditorStore {
     this.topLine = 0;
     this.matches = [];
     this.matchQuery = "";
-    this.findSummary = "";
-    this.findResults = [];
     this.currentMatch = -1;
     this.diagnostics = [];
     this.filterOpen = false;
@@ -301,8 +305,6 @@ export class EditorStore {
 
   #invalidateFind(): void {
     this.matches = [];
-    this.findResults = [];
-    this.findSummary = "";
     this.currentMatch = -1;
     /* The find bar stays live across edits: re-run shortly
      * after typing pauses instead of showing stale matches. */
@@ -374,8 +376,9 @@ export class EditorStore {
   }
 
   setViewportLines(count: number): void {
-    if (count > 0 && count !== this.viewportLines) {
-      this.viewportLines = count;
+    const bounded = windowLines(count);
+    if (count > 0 && bounded !== this.viewportLines) {
+      this.viewportLines = bounded;
       void this.#enqueue(() => this.#refresh("scroll"));
     }
   }
@@ -944,7 +947,7 @@ export class EditorStore {
       /* Fetch a window around the cursor, never the whole
        * document: word motion in a huge log stays O(window).
        * The window doubles while the target sits on its edge. */
-      let span = 200;
+      let span = MAX_WINDOW_LINES / 2;
       for (;;) {
         const start = Math.max(0, this.cursor.line - span);
         const lines = await this.#backend.getLines(
@@ -1272,8 +1275,6 @@ export class EditorStore {
     this.findReplaceOpen = false;
     this.matches = [];
     this.matchQuery = "";
-    this.findResults = [];
-    this.findSummary = "";
     this.currentMatch = -1;
   }
 
@@ -1282,31 +1283,12 @@ export class EditorStore {
     if (!this.stats || !query) {
       this.matches = [];
       this.matchQuery = query;
-      this.findResults = [];
       this.currentMatch = -1;
-      this.findSummary = "";
       return;
     }
-    const { matches, total } = await this.#backend.find(this.stats.id, query);
-    const previews = new Map<number, string>();
-    const results: FindResult[] = [];
-    for (const match of matches.slice(0, FIND_RESULT_LIMIT)) {
-      if (!previews.has(match.line)) {
-        const lines = await this.#backend.getLines(this.stats.id, match.line, 1);
-        previews.set(match.line, lines[0] ?? "");
-      }
-      results.push({
-        line: match.line,
-        column: match.column,
-        text: previews.get(match.line) ?? "",
-      });
-    }
+    const { matches } = await this.#backend.find(this.stats.id, query);
     this.matches = matches;
     this.matchQuery = query;
-    this.findResults = results;
-    const shown =
-      results.length < total ? `, showing first ${results.length}` : "";
-    this.findSummary = `${total} match${total === 1 ? "" : "es"}${shown}`;
     if (matches.length === 0) {
       this.currentMatch = -1;
       return;

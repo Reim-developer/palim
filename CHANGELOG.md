@@ -51,3 +51,7 @@
   simulates on a shared-buffer clone instead of copying the
   document. The preview backend records inverse edits for
   undo instead of line-array snapshots.
+- Lazy line window bounded to 25-50 lines: the webview fetches
+  and renders only that window however tall it is, outline
+  fetches its head in window-sized batches, and find no longer
+  fetches preview lines it does not display.
