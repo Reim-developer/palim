@@ -432,6 +432,28 @@ describe("memory backend file operations", () => {
     ]);
   });
 
+  it("searches a subfolder as the root", async () => {
+    const backend = createMemoryBackend();
+    await backend.importFiles("proj", [
+      { path: "src/main.ts", file: new File(["const needle = 1;\n"], "main.ts") },
+      { path: "src/nested/deep.ts", file: new File(["// needle deep\n"], "deep.ts") },
+      { path: "notes.md", file: new File(["a needle here\n"], "notes.md") },
+    ]);
+    const result = await backend.searchFolder("proj/src", "needle", {
+      caseSensitive: false,
+      wholeWord: false,
+    });
+    expect(result.total).toBe(2);
+    expect(result.matches.map((match) => match.relativePath)).toEqual([
+      "main.ts",
+      "nested/deep.ts",
+    ]);
+    expect(result.matches.map((match) => match.path)).toEqual([
+      "proj/src/main.ts",
+      "proj/src/nested/deep.ts",
+    ]);
+  });
+
   it("folder search sees unsaved edits, not the saved file", async () => {
     const backend = createMemoryBackend(seed("saved needle\n"));
     const stats = await backend.open("palim/note.md");

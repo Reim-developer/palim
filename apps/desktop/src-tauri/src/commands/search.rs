@@ -734,6 +734,17 @@ mod folder_search_tests {
     }
 
     #[test]
+    fn subfolder_root_searches_only_that_tree() {
+        let root = fixture("subfolder");
+        let result =
+            search_folder_at(&root.join("src"), "needle", false, false, &[]).unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(result.files, 1);
+        assert_eq!(result.matches[0].relative_path, "main.rs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn empty_query_and_missing_root() {
         let root = fixture("empty");
         let result = search_folder_at(&root, "", false, false, &[]).unwrap();

@@ -150,6 +150,46 @@ function utf8Length(text: string): number {
   return bytes;
 }
 
+/** Opens the browser file or directory picker and resolves
+ * with the picked files, or null on cancel. The input is
+ * attached to the document (some browsers ignore clicks on
+ * detached inputs), and cancel resolves even where the
+ * `cancel` event is unsupported: when focus returns to the
+ * window with no selection, the picker was dismissed. A
+ * picker promise that never settles would block every
+ * operation queued behind it. */
+function pickFiles(directory: boolean): Promise<File[] | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    if (directory) input.setAttribute("webkitdirectory", "");
+    input.style.display = "none";
+    let settled = false;
+    const settle = (files: File[] | null): void => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("focus", onFocus);
+      input.remove();
+      resolve(files);
+    };
+    const onFocus = (): void => {
+      /* Focus returns when the picker closes; a selection
+       * fires `change` first, so no files here means cancel. */
+      window.setTimeout(() => {
+        if (!input.files || input.files.length === 0) settle(null);
+      }, 300);
+    };
+    input.onchange = () => {
+      const files = Array.from(input.files ?? []);
+      settle(files.length > 0 ? files : null);
+    };
+    input.oncancel = () => settle(null);
+    window.addEventListener("focus", onFocus);
+    document.body.append(input);
+    input.click();
+  });
+}
+
 export function createMemoryBackend(
   seedDocs: readonly SeedDoc[] = [],
 ): MemoryBackend {
@@ -952,43 +992,22 @@ export function createMemoryBackend(
         filterTotal: doc.filter ? doc.filter.lines.length : null,
       };
     },
-    pickOpenFile(): Promise<Stats | null> {
+    async pickOpenFile(): Promise<Stats | null> {
       /* The preview has no filesystem path to hand back, so the
        * picked file is read into a new in-memory document under
        * an explicit preview path. */
-      return new Promise((resolve) => {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.onchange = () => {
-          const file = input.files?.[0];
-          if (!file) {
-            resolve(null);
-            return;
-          }
-          void file
-            .arrayBuffer()
-            .then((buffer) => {
-              /* Same-name picks get distinct preview paths, so
-               * tabs never alias each other. */
-              let path = `preview/${file.name}`;
-              for (
-                let n = 2;
-                docs.some((entry) => entry.path === path);
-                n += 1
-              ) {
-                path = `preview/${n}/${file.name}`;
-              }
-              resolve(
-                stats(
-                  addBytesDocument(file.name, path, new Uint8Array(buffer)),
-                ),
-              );
-            })
-            .catch(() => resolve(null));
-        };
-        input.oncancel = () => resolve(null);
-        input.click();
-      });
+      const files = await pickFiles(false);
+      const file = files?.[0];
+      if (!file) return null;
+      const buffer = await file.arrayBuffer().catch(() => null);
+      if (!buffer) return null;
+      /* Same-name picks get distinct preview paths, so tabs
+       * never alias each other. */
+      let path = `preview/${file.name}`;
+      for (let n = 2; docs.some((entry) => entry.path === path); n += 1) {
+        path = `preview/${n}/${file.name}`;
+      }
+      return stats(addBytesDocument(file.name, path, new Uint8Array(buffer)));
     },
     async pickSaveFile(): Promise<string | null> {
       return null;
@@ -996,33 +1015,32 @@ export function createMemoryBackend(
     async workspace(): Promise<DirectoryListing | null> {
       return workspaceRoot === null ? null : listDirectory(workspaceRoot);
     },
-    pickOpenDirectory(): Promise<DirectoryListing | null> {
-      return new Promise((resolve) => {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.setAttribute("webkitdirectory", "");
-        input.onchange = () => {
-          const files = Array.from(input.files ?? []);
-          const first = files[0];
-          if (!first) {
-            resolve(null);
-            return;
-          }
-          virtualFiles.clear();
-          virtualDirectories.clear();
-          for (const file of files) {
-            const path = file.webkitRelativePath || file.name;
-            virtualFiles.set(path, file);
-            ensureDirectories(parentOf(path));
-          }
-          workspaceRoot =
-            (first.webkitRelativePath || first.name).split("/")[0] ??
-            "workspace";
-          resolve(listDirectory(workspaceRoot));
-        };
-        input.oncancel = () => resolve(null);
-        input.click();
-      });
+    async pickOpenDirectory(): Promise<DirectoryListing | null> {
+      const files = await pickFiles(true);
+      const first = files?.[0];
+      if (!files || !first) return null;
+      const root =
+        (first.webkitRelativePath || first.name).split("/")[0] ?? "workspace";
+      /* Replacing the workspace replaces only its own tree:
+       * files of a previously opened directory stay addressable
+       * for the documents still open from it. */
+      for (const path of [...virtualFiles.keys()]) {
+        if (path === root || path.startsWith(`${root}/`)) {
+          virtualFiles.delete(path);
+        }
+      }
+      for (const path of [...virtualDirectories]) {
+        if (path === root || path.startsWith(`${root}/`)) {
+          virtualDirectories.delete(path);
+        }
+      }
+      for (const file of files) {
+        const path = file.webkitRelativePath || file.name;
+        virtualFiles.set(path, file);
+        ensureDirectories(parentOf(path));
+      }
+      workspaceRoot = root;
+      return listDirectory(workspaceRoot);
     },
     async listDirectory(path: string): Promise<DirectoryListing> {
       const known =

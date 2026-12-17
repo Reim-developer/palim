@@ -55,16 +55,25 @@
       : [...collapsed, path];
   }
 
-  const scopeLabel = $derived.by((): string => {
-    const scope = editor.searchScope;
-    if (!scope) return "";
+  function relativeScope(path: string): string {
     if (
       editor.workspacePath &&
-      scope.startsWith(`${editor.workspacePath}/`)
+      (path.startsWith(`${editor.workspacePath}/`) ||
+        path.startsWith(`${editor.workspacePath}\\`))
     ) {
-      return scope.slice(editor.workspacePath.length + 1);
+      return path.slice(editor.workspacePath.length + 1);
     }
-    return scope.split(/[\\/]/).filter(Boolean).pop() ?? scope;
+    return path;
+  }
+
+  /* Scope choices: the whole workspace, every subfolder, and
+   * the current scope even before the walk lists it. */
+  const scopeOptions = $derived.by((): string[] => {
+    const options = [...editor.searchScopeOptions];
+    if (editor.searchScope && !options.includes(editor.searchScope)) {
+      options.unshift(editor.searchScope);
+    }
+    return options;
   });
 
   const summary = $derived.by((): string => {
@@ -166,20 +175,25 @@
         <span class="whole-word">ab</span>
       </button>
     </div>
-    {#if editor.searchScope}
-      <div class="search-scope">
-        <span title={editor.searchScope}>in {scopeLabel}</span>
-        <button
-          type="button"
-          class="icon-btn small"
-          title="Search the whole folder"
-          aria-label="Search the whole folder"
-          onclick={() => editor.clearSearchScope()}
-        >
-          <Icon name="close" />
-        </button>
-      </div>
-    {/if}
+    <div class="search-scope">
+      <label class="search-scope-label" for="palim-search-scope">in</label>
+      <select
+        id="palim-search-scope"
+        class="search-scope-select"
+        aria-label="Search scope"
+        title={editor.searchScope ?? editor.workspacePath ?? ""}
+        value={editor.searchScope ?? ""}
+        onchange={(event) =>
+          editor.setSearchScope(event.currentTarget.value || null)}
+      >
+        <option value="">
+          {editor.workspaceName || "Whole folder"}
+        </option>
+        {#each scopeOptions as path (path)}
+          <option value={path}>{relativeScope(path)}</option>
+        {/each}
+      </select>
+    </div>
     {#if summary}
       <div class="search-summary" role="status">{summary}</div>
     {/if}
