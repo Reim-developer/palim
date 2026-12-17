@@ -536,7 +536,6 @@ function renderTabs() {
     if (active && state.stats.dirty) {
       const dot = document.createElement("span");
       dot.className = "dirty-dot";
-      dot.title = "Unsaved (journaled)";
       tab.append(dot);
     } else {
       const close = document.createElement("button");
@@ -725,7 +724,7 @@ function renderStatus() {
   const encodingBtn = document.createElement("button");
   encodingBtn.className = "status-item status-btn";
   encodingBtn.textContent = s.encoding || "UTF-8";
-  encodingBtn.title = `Encoding (${s.detection || "detected"}). Click to reopen or convert.`;
+  encodingBtn.title = "Encoding. Click to reopen or convert.";
   if (s.decode_errors) {
     encodingBtn.classList.add("warn");
     encodingBtn.title += " Invalid sequences were replaced on open.";
@@ -1413,11 +1412,6 @@ async function applyEncoding(encoding, mode) {
   }
   try {
     await applyStats(await backend.setEncoding(encoding, mode));
-    notify(
-      mode === "reopen"
-        ? `Reopened as ${encoding}`
-        : `Will save as ${encoding}`,
-    );
   } catch (error) {
     notify(String(error));
   }
@@ -1428,7 +1422,6 @@ async function applyLineEnding(lineEnding) {
   hideEncodingMenu();
   try {
     await applyStats(await backend.setLineEnding(lineEnding));
-    notify(`Line endings convert to ${lineEnding} on save`);
   } catch (error) {
     notify(String(error));
   }
@@ -1443,15 +1436,13 @@ function toggleEncodingMenu(focus = "encoding") {
   }
   if (!state.stats) return;
   menu.textContent = "";
-  const head = document.createElement("div");
-  head.className = "encoding-head";
-  head.textContent = `${state.stats.encoding} · ${state.stats.line_ending}`;
-  const note = document.createElement("div");
-  note.className = "encoding-note";
-  note.textContent = state.stats.decode_errors
-    ? `Detected by ${state.stats.detection}; invalid sequences were replaced. Reopen with the right encoding to recover them.`
-    : `Detected by ${state.stats.detection}.`;
-  menu.append(head, note);
+  if (state.stats.decode_errors) {
+    const note = document.createElement("div");
+    note.className = "encoding-note";
+    note.textContent =
+      "Invalid sequences were replaced. Reopen with the right encoding to recover them.";
+    menu.append(note);
+  }
   const section = (label) => {
     const el = document.createElement("div");
     el.className = "encoding-section";
@@ -1628,8 +1619,8 @@ function paletteActions() {
     { kind: "command", label: "Redo", hint: "Ctrl+Shift+Z", run: async () => { state.anchor = null; await applyStats(await backend.redo()); } },
     { kind: "command", label: "Find in file", hint: "Ctrl+F", run: () => { showPanel("search"); $("query").focus(); $("query").select(); } },
     { kind: "command", label: "Replace all in file", hint: "Find panel", run: () => { showPanel("search"); $("replacement").focus(); } },
-    { kind: "command", label: "Change encoding (reopen or convert)", hint: state.stats ? state.stats.encoding : "", run: () => toggleEncodingMenu() },
-    { kind: "command", label: "Change line ending", hint: state.stats ? state.stats.line_ending : "", run: () => toggleEncodingMenu("eol") },
+    { kind: "command", label: "Change encoding (reopen or convert)", hint: "", run: () => toggleEncodingMenu() },
+    { kind: "command", label: "Change line ending", hint: "", run: () => toggleEncodingMenu("eol") },
     { kind: "command", label: "Toggle Files panel", hint: "", run: () => (state.leftOpen && state.panel === "project" ? hideLeftPanel() : showPanel("project")) },
     { kind: "command", label: "Toggle Layers panel", hint: "journal", run: () => (state.leftOpen && state.panel === "journal" ? hideLeftPanel() : showPanel("journal")) },
     { kind: "command", label: "Toggle Outline", hint: "", run: () => setRightOpen(!state.rightOpen) },

@@ -366,10 +366,6 @@ body[data-mode="normal"] #status-mode { color: var(--teal); }
   border-radius: 12px; box-shadow: 0 18px 48px rgba(0, 0, 0, .5);
   padding: 8px;
 }
-.encoding-head {
-  font-family: var(--serif); color: var(--ink); font-size: 13px;
-  padding: 4px 8px 2px;
-}
 .encoding-note { color: var(--ink-faint); font-size: 11px; padding: 0 8px 6px; }
 .encoding-section {
   color: var(--ink-faint); font-size: 10.5px; letter-spacing: .08em;
@@ -429,10 +425,6 @@ body[data-mode="normal"] #status-mode { color: var(--teal); }
   z-index: 30; background: var(--sheet-raised);
   border: 1px solid var(--line); border-radius: 14px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, .5); padding: 14px 18px;
-}
-.key-menu-title {
-  font-family: var(--serif); color: var(--ink); font-size: 14px;
-  margin-bottom: 10px;
 }
 .key-grid {
   display: grid; grid-template-columns: repeat(4, auto); gap: 8px 22px;
