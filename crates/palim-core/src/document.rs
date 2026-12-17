@@ -44,6 +44,7 @@ pub struct Document {
     journal: Option<Journal>,
     path: Option<PathBuf>,
     recovery: Recovery,
+    journaled_transactions: usize,
     dirty: bool,
     encoding: TextEncoding,
     detection: Detection,
@@ -95,6 +96,7 @@ impl Document {
             journal: None,
             path: None,
             recovery: Recovery::default(),
+            journaled_transactions: 0,
             dirty: false,
             encoding: TextEncoding::Utf8,
             detection: Detection::ValidUtf8,
@@ -122,6 +124,7 @@ impl Document {
                 transactions,
                 torn_tail: replay.torn_tail,
             },
+            journaled_transactions: transactions,
             dirty: transactions > 0,
             encoding,
             detection,
@@ -185,6 +188,7 @@ impl Document {
         self.detection = detection;
         self.decode_errors = decode_errors;
         self.recovery = Recovery::default();
+        self.journaled_transactions = 0;
         self.dirty = false;
         Ok(())
     }
@@ -263,6 +267,15 @@ impl Document {
         self.dirty
     }
 
+    /// Whether unsaved edits are in the journal. Encoding and
+    /// line-ending conversions dirty the document without
+    /// journaling anything, so this is narrower than
+    /// [`Document::is_dirty`].
+    #[must_use]
+    pub const fn has_journaled_edits(&self) -> bool {
+        self.journaled_transactions > 0
+    }
+
     /// The underlying piece table.
     pub const fn table(&mut self) -> &mut PieceTable {
         &mut self.table
@@ -284,9 +297,13 @@ impl Document {
     /// has one. Untitled documents skip it; nothing is durable
     /// until the first save-as.
     fn journal_append(&mut self, edits: &[Edit]) -> Result<()> {
-        self.journal
-            .as_mut()
-            .map_or(Ok(()), |journal| journal.append(edits))
+        if let Some(journal) = &mut self.journal {
+            journal.append(edits)?;
+            if !edits.is_empty() {
+                self.journaled_transactions += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Inserts `text` at byte `position`, journaling before applying.
@@ -386,6 +403,8 @@ impl Document {
             journal.checkpoint()?;
         }
         self.dirty = false;
+        self.recovery = Recovery::default();
+        self.journaled_transactions = 0;
         self.saved_line_ending = self.line_ending;
         Ok(())
     }
@@ -418,6 +437,8 @@ impl Document {
         self.journal = Some(journal);
         self.path = Some(path.to_path_buf());
         self.dirty = false;
+        self.recovery = Recovery::default();
+        self.journaled_transactions = 0;
         self.saved_line_ending = self.line_ending;
         Ok(())
     }
@@ -434,6 +455,7 @@ impl Document {
         if let Some(journal) = &mut self.journal {
             journal.checkpoint()?;
         }
+        self.journaled_transactions = 0;
         Ok(())
     }
 
@@ -572,8 +594,11 @@ mod tests {
         assert_eq!(document.recovery().transactions, 1);
         assert_eq!(document.table().text().unwrap(), "hello world");
         assert!(document.is_dirty());
+        assert!(document.has_journaled_edits());
         document.save().unwrap();
         assert!(!document.is_dirty());
+        assert!(!document.has_journaled_edits());
+        assert_eq!(document.recovery().transactions, 0);
         drop(document);
         let mut document = Document::open(&path).unwrap();
         assert_eq!(document.recovery().transactions, 0);
@@ -619,6 +644,8 @@ mod tests {
         document.set_encoding(TextEncoding::Utf8Bom);
         document.set_line_ending(LineEnding::CrLf);
         assert!(document.is_dirty());
+        /* Conversions dirty without journaling anything. */
+        assert!(!document.has_journaled_edits());
         document.save().unwrap();
         assert_eq!(
             fs::read(&path).unwrap(),

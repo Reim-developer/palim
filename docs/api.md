@@ -70,7 +70,7 @@ before then.
 | `save()` | Atomic save: temporary file, flush, rename, directory flush, journal checkpoint. `NoPath` while untitled |
 | `save_as(path)` | Atomic save under `path` and bind to it; journaling moves to the new path, old and stale target journals are checkpointed |
 | `discard_journal()` | Checkpoint the journal without saving, so reopening does not recover unsaved edits |
-| `recovery()`, `is_dirty()`, `path()`, `is_untitled()`, `len()`, `is_empty()`, `table()` | State accessors; `path()` is `None` while untitled |
+| `recovery()`, `is_dirty()`, `has_journaled_edits()`, `path()`, `is_untitled()`, `len()`, `is_empty()`, `table()` | State accessors; `path()` is `None` while untitled |
 
 ## Encoding
 

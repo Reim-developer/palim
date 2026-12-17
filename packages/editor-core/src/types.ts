@@ -25,6 +25,8 @@ export interface Stats {
    * report the same count for the same text. */
   lines: number;
   dirty: boolean;
+  /** Unsaved edits are in the journal (desktop only). */
+  journaled: boolean;
   recovered_transactions: number;
   torn_tail: boolean;
   /** Undo steps available; zero means undo is unavailable. */
@@ -32,6 +34,8 @@ export interface Stats {
   /** Redo steps available; zero means redo is unavailable. */
   redo_depth: number;
   encoding: string;
+  /** Basis of the encoding decision; a guess says so. */
+  detection: string;
   decode_errors: boolean;
   line_ending: string;
 }

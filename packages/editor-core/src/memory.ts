@@ -19,11 +19,12 @@ import { SETTINGS_TEMPLATE } from "@palim/settings";
 import {
   applyLineEnding,
   decodeBytes,
-  detectEncoding,
+  detectEncodingInfo,
   detectLineEnding,
   encodeText,
 } from "./encoding";
 import { ENCODINGS, FIND_LIMIT } from "./types";
+import type { Detection } from "./encoding";
 import type {
   Backend,
   DirectoryEntry,
@@ -90,6 +91,7 @@ export interface MemoryDocument extends DocumentSummary {
   undoStack: string[][];
   redoStack: string[][];
   encoding: Encoding;
+  detection: Detection;
   decodeErrors: boolean;
   lineEnding: LineEnding;
   /** Bytes as last opened or saved; reopen reinterprets these. */
@@ -103,6 +105,7 @@ export interface MemoryBackend extends Backend {
 
 interface DocumentInit {
   encoding?: Encoding;
+  detection?: Detection;
   decodeErrors?: boolean;
   lineEnding?: LineEnding;
   savedBytes?: Uint8Array;
@@ -198,11 +201,13 @@ export function createMemoryBackend(
       bytes: encodeText(doc.lines.join("\n"), "UTF-8").length,
       lines: doc.lines.length,
       dirty: doc.dirty,
+      journaled: false,
       recovered_transactions: 0,
       torn_tail: false,
       undo_depth: doc.undoStack.length,
       redo_depth: doc.redoStack.length,
       encoding: doc.encoding,
+      detection: doc.detection,
       decode_errors: doc.decodeErrors,
       line_ending: doc.lineEnding,
     };
@@ -233,6 +238,7 @@ export function createMemoryBackend(
       redoStack: [],
       dirty: false,
       encoding: init.encoding ?? "UTF-8",
+      detection: init.detection ?? "valid UTF-8",
       decodeErrors: init.decodeErrors ?? false,
       lineEnding,
       savedBytes:
@@ -251,10 +257,11 @@ export function createMemoryBackend(
     path: string,
     bytes: Uint8Array,
   ): MemoryDocument => {
-    const encoding = detectEncoding(bytes);
+    const { encoding, detection } = detectEncodingInfo(bytes);
     const { text, decodeErrors } = decodeBytes(bytes, encoding);
     return addDocument(name, path, text, {
       encoding,
+      detection,
       decodeErrors,
       savedBytes: bytes,
     });
@@ -428,6 +435,7 @@ export function createMemoryBackend(
          * discarding unsaved edits, as the desktop does. */
         const { text, decodeErrors } = decodeBytes(doc.savedBytes, target);
         doc.encoding = target;
+        doc.detection = "chosen by user";
         doc.decodeErrors = decodeErrors;
         doc.lineEnding = detectLineEnding(text);
         doc.lines = applyLineEnding(text, "LF").split("\n");
@@ -436,6 +444,7 @@ export function createMemoryBackend(
         doc.dirty = false;
       } else if (target !== doc.encoding) {
         doc.encoding = target;
+        doc.detection = "chosen by user";
         doc.dirty = true;
       }
       return stats(doc);

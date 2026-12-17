@@ -25,11 +25,13 @@ export interface StatsView {
   bytes: number;
   lines: number;
   dirty: boolean;
+  journaled: boolean;
   recoveredTransactions: number;
   tornTail: boolean;
   undoDepth: number;
   redoDepth: number;
   encoding: string;
+  detection: string;
   decodeErrors: boolean;
   lineEnding: string;
 }
@@ -44,11 +46,13 @@ export function normalizeStats(stats: Stats): StatsView {
     bytes: stats.bytes,
     lines: stats.lines,
     dirty: stats.dirty,
+    journaled: stats.journaled,
     recoveredTransactions: stats.recovered_transactions,
     tornTail: stats.torn_tail,
     undoDepth: stats.undo_depth,
     redoDepth: stats.redo_depth,
     encoding: stats.encoding || "UTF-8",
+    detection: stats.detection,
     decodeErrors: stats.decode_errors,
     lineEnding: stats.line_ending || "LF",
   };

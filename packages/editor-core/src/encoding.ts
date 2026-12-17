@@ -31,14 +31,38 @@ function startsWith(bytes: Uint8Array, prefix: readonly number[]): boolean {
   return prefix.every((byte, index) => bytes[index] === byte);
 }
 
+/** How an encoding decision was reached, mirroring the Rust
+ * core's Detection labels. */
+export type Detection =
+  | "byte order mark"
+  | "valid UTF-8"
+  | "detected, may be wrong"
+  | "chosen by user";
+
+export interface DetectedEncoding {
+  encoding: Encoding;
+  detection: Detection;
+}
+
 /** Detects the encoding of a byte sample, as the Rust core does. */
 export function detectEncoding(sample: Uint8Array): Encoding {
-  if (startsWith(sample, [0xff, 0xfe, 0x00, 0x00])) return "UTF-32 LE";
-  if (startsWith(sample, [0x00, 0x00, 0xfe, 0xff])) return "UTF-32 BE";
-  if (startsWith(sample, [0xef, 0xbb, 0xbf])) return "UTF-8 BOM";
-  if (startsWith(sample, [0xff, 0xfe])) return "UTF-16 LE";
-  if (startsWith(sample, [0xfe, 0xff])) return "UTF-16 BE";
-  if (sample.length === 0) return "UTF-8";
+  return detectEncodingInfo(sample).encoding;
+}
+
+/** Detection with its basis, so a guess is never shown as fact. */
+export function detectEncodingInfo(sample: Uint8Array): DetectedEncoding {
+  const bom = (encoding: Encoding): DetectedEncoding => ({
+    encoding,
+    detection: "byte order mark",
+  });
+  if (startsWith(sample, [0xff, 0xfe, 0x00, 0x00])) return bom("UTF-32 LE");
+  if (startsWith(sample, [0x00, 0x00, 0xfe, 0xff])) return bom("UTF-32 BE");
+  if (startsWith(sample, [0xef, 0xbb, 0xbf])) return bom("UTF-8 BOM");
+  if (startsWith(sample, [0xff, 0xfe])) return bom("UTF-16 LE");
+  if (startsWith(sample, [0xfe, 0xff])) return bom("UTF-16 BE");
+  if (sample.length === 0) {
+    return { encoding: "UTF-8", detection: "valid UTF-8" };
+  }
   const pairs = Math.floor(sample.length / 2);
   if (pairs >= 8) {
     let evenZeros = 0;
@@ -47,14 +71,18 @@ export function detectEncoding(sample: Uint8Array): Encoding {
       if (sample[i * 2] === 0) evenZeros += 1;
       if (sample[i * 2 + 1] === 0) oddZeros += 1;
     }
-    if (oddZeros * 2 > pairs && evenZeros * 8 < pairs) return "UTF-16 LE";
-    if (evenZeros * 2 > pairs && oddZeros * 8 < pairs) return "UTF-16 BE";
+    if (oddZeros * 2 > pairs && evenZeros * 8 < pairs) {
+      return { encoding: "UTF-16 LE", detection: "detected, may be wrong" };
+    }
+    if (evenZeros * 2 > pairs && oddZeros * 8 < pairs) {
+      return { encoding: "UTF-16 BE", detection: "detected, may be wrong" };
+    }
   }
   try {
     new TextDecoder("utf-8", { fatal: true }).decode(sample);
-    return "UTF-8";
+    return { encoding: "UTF-8", detection: "valid UTF-8" };
   } catch {
-    return "Windows-1252";
+    return { encoding: "Windows-1252", detection: "detected, may be wrong" };
   }
 }
 

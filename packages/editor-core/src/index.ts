@@ -33,10 +33,12 @@ export { createMemoryBackend } from "./memory";
 export type { MemoryBackend, MemoryDocument } from "./memory";
 export { createTauriBackend, hasTauri } from "./tauri";
 export type { TauriBackend } from "./tauri";
+export type { DetectedEncoding, Detection } from "./encoding";
 export {
   applyLineEnding,
   decodeBytes,
   detectEncoding,
+  detectEncodingInfo,
   detectLineEnding,
   encodeText,
 } from "./encoding";
