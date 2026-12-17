@@ -42,7 +42,11 @@
                         "type": "string",
                         "enum": [
                             "palette",
+                            "newFile",
+                            "openFile",
                             "save",
+                            "saveAs",
+                            "closeTab",
                             "undo",
                             "redo",
                             "find",
