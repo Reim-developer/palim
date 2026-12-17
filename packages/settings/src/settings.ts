@@ -36,6 +36,8 @@ import {
   validateKeys,
 } from "@palim/keybindings";
 import type { BindingScope, CommandId, KeyBinding } from "@palim/keybindings";
+import { applyEdits, modify } from "jsonc-parser";
+import { distance } from "fastest-levenshtein";
 import { findProperty, makeDiagnostic, parseJsonc } from "./jsonc";
 import type { Diagnostic, JsonNode, JsonProperty } from "./jsonc";
 
@@ -102,32 +104,14 @@ const SCOPES = ["global", "normal"] as const;
 /* Typo suggestions                                                  */
 /* ---------------------------------------------------------------- */
 
-function editDistance(a: string, b: string): number {
-  const rows = a.length + 1;
-  const cols = b.length + 1;
-  let previous = Array.from({ length: cols }, (_, index) => index);
-  for (let row = 1; row < rows; row += 1) {
-    const current = [row];
-    for (let col = 1; col < cols; col += 1) {
-      current[col] = Math.min(
-        (previous[col] ?? 0) + 1,
-        (current[col - 1] ?? 0) + 1,
-        (previous[col - 1] ?? 0) + (a[row - 1] === b[col - 1] ? 0 : 1),
-      );
-    }
-    previous = current;
-  }
-  return previous[cols - 1] ?? 0;
-}
-
 /** The closest known spelling, when one is plausibly intended. */
 export function suggest(value: string, known: readonly string[]): string | undefined {
   let best: string | undefined;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const candidate of known) {
-    const distance = editDistance(value.toLowerCase(), candidate.toLowerCase());
-    if (distance < bestDistance) {
-      bestDistance = distance;
+    const candidateDistance = distance(value.toLowerCase(), candidate.toLowerCase());
+    if (candidateDistance < bestDistance) {
+      bestDistance = candidateDistance;
       best = candidate;
     }
   }
@@ -533,78 +517,37 @@ export function mergeSettings(layers: readonly SettingsLayer[]): EffectiveSettin
 /* Rewriting one value, preserving comments and formatting           */
 /* ---------------------------------------------------------------- */
 
-function indentOf(text: string): string {
-  const match = /\n([ \t]+)"/.exec(text);
-  return match?.[1] ?? "    ";
+/* Comment-preserving edits are jsonc-parser's modify/applyEdits,
+ * the same machinery VS Code uses for settings.json. Palim only
+ * chooses the JSON path and value; formatting follows the file's
+ * existing indent and line ending. */
+
+function formattingOptions(text: string): {
+  tabSize: number;
+  insertSpaces: boolean;
+  eol: string;
+} {
+  const indent = /\n([ \t]+)"/.exec(text)?.[1] ?? "    ";
+  return {
+    tabSize: indent.includes("\t") ? 4 : Math.max(1, indent.length),
+    insertSpaces: !indent.includes("\t"),
+    eol: text.includes("\r\n") ? "\r\n" : "\n",
+  };
 }
 
-function lineIndentAt(text: string, offset: number): string {
-  const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
-  const match = /^[ \t]*/.exec(text.slice(lineStart, offset));
-  return match?.[0] ?? "";
-}
-
-function replaceRange(text: string, start: number, end: number, replacement: string): string {
-  return text.slice(0, start) + replacement + text.slice(end);
-}
-
-/* Inserts `"key": value` into an object node, keeping existing
- * comments and the trailing-comma style of the file. */
-function insertProperty(
+function modifyText(
   text: string,
-  object: JsonNode,
-  key: string,
-  valueText: string,
+  path: (string | number)[],
+  value: unknown,
+  isArrayInsertion = false,
 ): string {
-  const indent = indentOf(text);
-  const closingIndent = lineIndentAt(text, object.end - 1);
-  const properties = object.properties ?? [];
-  const entry = `${JSON.stringify(key)}: ${valueText}`;
-  if (properties.length === 0) {
-    const inner = text.slice(object.start + 1, object.end - 1);
-    if (inner.includes("\n")) {
-      return replaceRange(
-        text,
-        object.start + 1,
-        object.end - 1,
-        `\n${indent}${entry},\n${closingIndent}`,
-      );
-    }
-    return replaceRange(text, object.start, object.end, `{ ${entry} }`);
-  }
-  const last = properties[properties.length - 1];
-  if (!last) return text;
-  const between = text.slice(last.value.end, object.end - 1);
-  const propertyIndent = lineIndentAt(text, last.keyStart) || indent;
-  if (between.includes(",")) {
-    /* Trailing comma present: append after it, keep the style. */
-    const commaAt = last.value.end + between.indexOf(",");
-    return replaceRange(
-      text,
-      commaAt + 1,
-      commaAt + 1,
-      `\n${propertyIndent}${entry},`,
-    );
-  }
-  return replaceRange(
+  return applyEdits(
     text,
-    last.value.end,
-    last.value.end,
-    `,\n${propertyIndent}${entry}`,
+    modify(text, path, value, {
+      formattingOptions: formattingOptions(text),
+      isArrayInsertion,
+    }),
   );
-}
-
-function setObjectProperty(
-  text: string,
-  object: JsonNode,
-  key: string,
-  valueText: string,
-): string {
-  const existing = findProperty(object, key);
-  if (existing) {
-    return replaceRange(text, existing.value.start, existing.value.end, valueText);
-  }
-  return insertProperty(text, object, key, valueText);
 }
 
 function parseForUpdate(text: string): JsonNode {
@@ -624,15 +567,6 @@ function parseForUpdate(text: string): JsonNode {
   return root;
 }
 
-function bindingEntryText(entry: SettingsKeyBinding): string {
-  const parts = [
-    `"command": ${JSON.stringify(entry.command)}`,
-    `"keys": ${JSON.stringify(entry.keys)}`,
-  ];
-  if (entry.scope !== undefined) parts.push(`"scope": ${JSON.stringify(entry.scope)}`);
-  return `{ ${parts.join(", ")} }`;
-}
-
 /**
  * Sets one key binding in settings text, preserving comments and
  * formatting. An existing entry for the command is updated in
@@ -643,98 +577,30 @@ export function setKeyBindingInText(text: string, entry: SettingsKeyBinding): st
   const root = parseForUpdate(text);
   const arrayProperty = findProperty(root, "keyBindings");
   if (!arrayProperty) {
-    const indent = indentOf(text);
-    return insertProperty(
-      text,
-      root,
-      "keyBindings",
-      `[\n${indent}${indent}${bindingEntryText(entry)},\n${indent}]`,
-    );
+    return modifyText(text, ["keyBindings"], [entry]);
   }
   const array = arrayProperty.value;
   if (array.kind !== "array" || !array.items) {
     throw new Error('"keyBindings" is not an array; fix the file before using the Settings UI.');
   }
-  for (const item of array.items) {
+  const index = array.items.findIndex((item) => {
     const command = findProperty(item, "command")?.value;
-    if (command?.kind === "string" && command.value === entry.command) {
-      let next = text;
-      const keysProperty = findProperty(item, "keys");
-      if (keysProperty) {
-        next = replaceRange(
-          next,
-          keysProperty.value.start,
-          keysProperty.value.end,
-          JSON.stringify(entry.keys),
-        );
-      }
-      if (entry.scope !== undefined) {
-        /* Re-parse: offsets moved with the keys replacement. */
-        const reparsed = parseForUpdate(next);
-        const reparsedArray = findProperty(reparsed, "keyBindings")?.value;
-        const reparsedItem = reparsedArray?.items?.find((candidate) => {
-          const candidateCommand = findProperty(candidate, "command")?.value;
-          return (
-            candidateCommand?.kind === "string" &&
-            candidateCommand.value === entry.command
-          );
-        });
-        if (reparsedItem) {
-          next = setObjectProperty(
-            next,
-            reparsedItem,
-            "scope",
-            JSON.stringify(entry.scope),
-          );
-        }
-      }
-      return next;
-    }
+    return command?.kind === "string" && command.value === entry.command;
+  });
+  if (index === -1) {
+    return modifyText(text, ["keyBindings", array.items.length], entry, true);
   }
-  const indent = indentOf(text);
-  const items = array.items;
-  if (items.length === 0) {
-    const inner = text.slice(array.start + 1, array.end - 1);
-    if (inner.includes("\n")) {
-      return replaceRange(
-        text,
-        array.start + 1,
-        array.end - 1,
-        `\n${indent}${indent}${bindingEntryText(entry)},\n${indent}`,
-      );
-    }
-    return replaceRange(
-      text,
-      array.start,
-      array.end,
-      `[${bindingEntryText(entry)}]`,
-    );
+  let next = modifyText(text, ["keyBindings", index, "keys"], entry.keys);
+  if (entry.scope !== undefined) {
+    next = modifyText(next, ["keyBindings", index, "scope"], entry.scope);
   }
-  const last = items[items.length - 1];
-  if (!last) return text;
-  const between = text.slice(last.end, array.end - 1);
-  const itemIndent = lineIndentAt(text, last.start) || `${indent}${indent}`;
-  if (between.includes(",")) {
-    const commaAt = last.end + between.indexOf(",");
-    return replaceRange(
-      text,
-      commaAt + 1,
-      commaAt + 1,
-      `\n${itemIndent}${bindingEntryText(entry)},`,
-    );
-  }
-  return replaceRange(
-    text,
-    last.end,
-    last.end,
-    `,\n${itemIndent}${bindingEntryText(entry)}`,
-  );
+  return next;
 }
 
 /** Clears every key binding override in settings text. */
 export function clearKeyBindingsInText(text: string): string {
-  const root = parseForUpdate(text);
-  return setObjectProperty(text, root, "keyBindings", "[]");
+  parseForUpdate(text);
+  return modifyText(text, ["keyBindings"], []);
 }
 
 /** Sets one `editor.*` value in settings text, preserving comments. */
@@ -745,24 +611,10 @@ export function setEditorSettingInText<K extends keyof EditorSettings>(
 ): string {
   const root = parseForUpdate(text);
   const editorProperty = findProperty(root, "editor");
-  if (!editorProperty) {
-    const indent = indentOf(text);
-    return insertProperty(
-      text,
-      root,
-      "editor",
-      `{\n${indent}${indent}${JSON.stringify(key)}: ${JSON.stringify(value)},\n${indent}}`,
-    );
-  }
-  if (editorProperty.value.kind !== "object") {
+  if (editorProperty && editorProperty.value.kind !== "object") {
     throw new Error('"editor" is not an object; fix the file before using the Settings UI.');
   }
-  return setObjectProperty(
-    text,
-    editorProperty.value,
-    key,
-    JSON.stringify(value),
-  );
+  return modifyText(text, ["editor", key], value);
 }
 
 /* ---------------------------------------------------------------- */
