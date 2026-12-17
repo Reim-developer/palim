@@ -17,6 +17,13 @@ export type LineSegment =
   | { kind: "text"; text: string; className: string; title?: string }
   | { kind: "caret" };
 
+/** One syntax span on a line, in character columns. */
+export interface SyntaxSpan {
+  start: number;
+  end: number;
+  className: string;
+}
+
 export interface LineBodyInput {
   text: string;
   lineNo: number;
@@ -26,6 +33,9 @@ export interface LineBodyInput {
   matchQuery: string;
   diagnostics?: readonly Diagnostic[];
   language?: TokenizeLanguage;
+  /* Tree-sitter spans for this line. When present (even empty,
+   * while the grammar loads) they replace regex tinting. */
+  syntax?: readonly SyntaxSpan[] | undefined;
 }
 
 export function buildLineSegments(input: LineBodyInput): LineSegment[] {
@@ -83,7 +93,17 @@ export function buildLineSegments(input: LineBodyInput): LineSegment[] {
   };
 
   const synClass: string[] = new Array<string>(chars.length).fill("");
-  if (!isHeading) {
+  if (input.syntax) {
+    for (const span of input.syntax) {
+      for (
+        let col = Math.max(0, span.start);
+        col < Math.min(chars.length, span.end);
+        col += 1
+      ) {
+        synClass[col] = span.className;
+      }
+    }
+  } else if (!isHeading) {
     let col = 0;
     for (const token of tokenize(text, input.language ?? "generic")) {
       const length = charLength(token.text);

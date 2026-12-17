@@ -9,7 +9,10 @@
   import { EDITOR_ID, FIND_QUERY_ID, FIND_REPLACEMENT_ID, focusEditor, focusFindQuery } from "@/lib/dom";
   import { charLength, clamp } from "@/lib/format";
   import type { Pos } from "@/lib/format";
+  import { highlightLines } from "@/lib/highlight";
   import { buildLineSegments } from "@/lib/segments";
+  import type { SyntaxSpan } from "@/lib/segments";
+  import { treeSitterLanguage } from "@/lib/treesitter";
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
 
@@ -29,6 +32,29 @@
   let dragging = false;
   let scrollbarDragging = false;
   let charWidth = 7.8;
+
+  /* Tree-sitter spans for the visible window. Null while no
+   * grammar applies; an empty array per line while loading,
+   * so Python/JS/TS never flash regex tinting. */
+  let syntaxSpans = $state<SyntaxSpan[][] | null>(null);
+  let highlightToken = 0;
+  $effect(() => {
+    const path = editor.stats?.path ?? editor.stats?.name;
+    const lines = [...editor.lines];
+    const token = ++highlightToken;
+    if (!treeSitterLanguage(path)) {
+      syntaxSpans = null;
+      return;
+    }
+    syntaxSpans = lines.map(() => []);
+    void highlightLines(lines, path)
+      .then((spans) => {
+        if (token === highlightToken) syntaxSpans = spans;
+      })
+      .catch(() => {
+        if (token === highlightToken) syntaxSpans = lines.map(() => []);
+      });
+  });
 
   const breadcrumbs = $derived.by((): string[] => {
     const path = editor.stats?.path;
@@ -422,6 +448,7 @@
                     editor.stats?.path && isSettingsPath(editor.stats.path)
                       ? "jsonc"
                       : "generic",
+                  syntax: syntaxSpans?.[index],
                 }) as segment}
                   {#if segment.kind === "caret"}
                     <span class="caret"></span>

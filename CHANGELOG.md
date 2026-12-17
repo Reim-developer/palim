@@ -35,3 +35,7 @@
   queries for Python, JavaScript, and TypeScript/TSX, replacing
   the Markdown/Rust regex scan. Other file types report that no
   grammar ships yet; LSP document symbols come later.
+- Syntax highlighting from upstream tree-sitter highlights
+  queries for Python, JavaScript, and TypeScript/TSX, replacing
+  regex tinting for those languages. Grammars are shared with
+  the outline and load lazily as WASM assets.

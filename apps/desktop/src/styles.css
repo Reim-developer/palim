@@ -38,6 +38,9 @@
   --syn-number: #6fc3b8;
   --syn-comment: #7d7460;
   --syn-heading: #f0c297;
+  --syn-function: #d9b45c;
+  --syn-type: #5fb3a1;
+  --syn-constant: #c792ea;
   --mono: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
   --sans: Inter, -apple-system, "Segoe UI", system-ui, sans-serif;
   --serif: Georgia, "Times New Roman", serif;
@@ -381,6 +384,11 @@ kbd {
 .syn-comment { color: var(--syn-comment); font-style: italic; }
 .syn-heading { color: var(--syn-heading); font-weight: 600; }
 .syn-punct { color: #a89a7d; }
+.syn-function { color: var(--syn-function); }
+.syn-type { color: var(--syn-type); }
+.syn-constant { color: var(--syn-constant); }
+.syn-operator { color: #c9b896; }
+.syn-variable { color: #e6dcc4; }
 
 .scrollbar { width: 14px; flex: none; position: relative; cursor: pointer; }
 .scroll-thumb {

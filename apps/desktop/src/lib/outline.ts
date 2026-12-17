@@ -3,91 +3,18 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import { Language, Parser, Query } from "web-tree-sitter";
-import runtimeWasmUrl from "web-tree-sitter/web-tree-sitter.wasm?url";
-import pythonWasmUrl from "tree-sitter-python/tree-sitter-python.wasm?url";
-import pythonTags from "tree-sitter-python/queries/tags.scm?raw";
-import javascriptWasmUrl from "tree-sitter-javascript/tree-sitter-javascript.wasm?url";
-import javascriptTags from "tree-sitter-javascript/queries/tags.scm?raw";
-import typescriptWasmUrl from "tree-sitter-typescript/tree-sitter-typescript.wasm?url";
-import tsxWasmUrl from "tree-sitter-typescript/tree-sitter-tsx.wasm?url";
-import typescriptTags from "tree-sitter-typescript/queries/tags.scm?raw";
-import { clamp, fileName } from "@/lib/format";
+import { Parser } from "web-tree-sitter";
+import { clamp } from "@/lib/format";
 import type { OutlineEntry, OutlineKind } from "@/lib/format";
+import { loadQuery, treeSitterLanguage } from "@/lib/treesitter";
+import type { TreeSitterLanguage } from "@/lib/treesitter";
 
-/* Outline from tree-sitter grammars (WASM), not regex.
- *
- * Each supported language ships its grammar as a .wasm asset
- * and its upstream tags query; definitions are the query's
- * @definition.* captures paired with @name. Grammars load
- * lazily on first use and stay cached. Python, JavaScript,
- * and TypeScript (including TSX/JSX) are supported first;
- * other file types report no grammar instead of guessing.
+/* Outline from tree-sitter tags queries, not regex. Definitions
+ * are the query's @definition.* captures paired with @name.
  * LSP document symbols replace this source later. */
 
-export type OutlineLanguage = "python" | "javascript" | "typescript" | "tsx";
-
-const EXTENSIONS: Record<string, OutlineLanguage> = {
-  py: "python",
-  pyi: "python",
-  js: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  jsx: "tsx",
-  ts: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  tsx: "tsx",
-};
-
-/* Upstream JavaScript tags only mark exported assignments as
- * constants. A const declaration with a non-callable value is
- * the outline constant users expect; const functions and
- * classes keep their more specific definition kind. */
-const JAVASCRIPT_CONSTANTS = `
-(lexical_declaration
-  "const"
-  (variable_declarator
-    name: (identifier) @name
-    value: [
-      (number)
-      (string)
-      (template_string)
-      (true)
-      (false)
-      (null)
-      (undefined)
-      (array)
-      (object)
-      (binary_expression)
-      (call_expression)
-      (new_expression)
-      (member_expression)
-      (identifier)
-      (regex)
-      (unary_expression)
-      (parenthesized_expression)
-    ])) @definition.constant
-`;
-
-const GRAMMARS: Record<
-  OutlineLanguage,
-  { wasmUrl: string; tagsQuery: string }
-> = {
-  python: { wasmUrl: pythonWasmUrl, tagsQuery: pythonTags },
-  javascript: {
-    wasmUrl: javascriptWasmUrl,
-    tagsQuery: `${javascriptTags}\n${JAVASCRIPT_CONSTANTS}`,
-  },
-  typescript: {
-    wasmUrl: typescriptWasmUrl,
-    tagsQuery: `${javascriptTags}\n${typescriptTags}\n${JAVASCRIPT_CONSTANTS}`,
-  },
-  tsx: {
-    wasmUrl: tsxWasmUrl,
-    tagsQuery: `${javascriptTags}\n${typescriptTags}\n${JAVASCRIPT_CONSTANTS}`,
-  },
-};
+export type OutlineLanguage = TreeSitterLanguage;
+export const outlineLanguage = treeSitterLanguage;
 
 const OUTLINE_KINDS = new Set<OutlineKind>([
   "class",
@@ -103,55 +30,6 @@ function outlineKind(captureName: string): OutlineKind {
   return OUTLINE_KINDS.has(kind) ? kind : "definition";
 }
 
-/** Tree-sitter language for a path, or null when no grammar ships. */
-export function outlineLanguage(
-  pathOrName: string | null | undefined,
-): OutlineLanguage | null {
-  if (!pathOrName) return null;
-  const name = fileName(pathOrName).toLowerCase();
-  const dot = name.lastIndexOf(".");
-  if (dot <= 0) return null;
-  return EXTENSIONS[name.slice(dot + 1)] ?? null;
-}
-
-/* Vite serves WASM by URL in the webview; under Node (tests)
- * the same import is a root-relative path the loader must open
- * from disk. */
-function resolveWasm(url: string): string {
-  const proc = (
-    globalThis as { process?: { cwd?: () => string; versions?: { node?: string } } }
-  ).process;
-  if (proc?.versions?.node && url.startsWith("/")) {
-    return `${proc.cwd?.() ?? ""}${url}`;
-  }
-  return url;
-}
-
-let runtimeReady: Promise<void> | null = null;
-const loaded = new Map<
-  OutlineLanguage,
-  Promise<{ language: Language; query: Query }>
->();
-
-function loadGrammar(
-  id: OutlineLanguage,
-): Promise<{ language: Language; query: Query }> {
-  let pending = loaded.get(id);
-  if (!pending) {
-    pending = (async () => {
-      runtimeReady ??= Parser.init({
-        locateFile: () => resolveWasm(runtimeWasmUrl),
-      });
-      await runtimeReady;
-      const grammar = GRAMMARS[id];
-      const language = await Language.load(resolveWasm(grammar.wasmUrl));
-      return { language, query: new Query(language, grammar.tagsQuery) };
-    })();
-    loaded.set(id, pending);
-  }
-  return pending;
-}
-
 /**
  * Definitions in `text` for the file at `pathOrName`, in source
  * order, nested by containment. Returns null when no grammar
@@ -163,7 +41,7 @@ export async function extractOutline(
 ): Promise<OutlineEntry[] | null> {
   const id = outlineLanguage(pathOrName);
   if (!id) return null;
-  const { language, query } = await loadGrammar(id);
+  const { language, query } = await loadQuery(id, "tags");
   const parser = new Parser();
   parser.setLanguage(language);
   const tree = parser.parse(text);
