@@ -17,3 +17,4 @@ tauri-build = "2"
 palim-core = { path = "../../../crates/palim-core" }
 serde = { version = "1", features = ["derive"] }
 tauri = "2"
+tauri-plugin-dialog = "2"

@@ -2,27 +2,101 @@
 //! Palim desktop shell: Tauri commands over `palim-core`.
 //!
 //! The frontend renders a virtualized window of lines and sends edits
-//! as (line, column) operations; the document, journal, and undo
-//! history live here in Rust, so the GUI never holds the whole file.
+//! as (line, column) operations against a document id; every open
+//! document, its journal, and its undo history live here in Rust, so
+//! the GUI never holds a whole file. Opening a path that is already
+//! open activates the existing document instead of opening a second
+//! copy, which would fight over the same journal.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use palim_core::{Document, LineEnding, SettingsFile, SettingsScope, TextEncoding};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+
+/// One open document and, while it is untitled, its display name.
+struct OpenDocument {
+    document: Document,
+    untitled_name: Option<String>,
+}
+
+impl OpenDocument {
+    fn name(&self) -> String {
+        self.document.path().map_or_else(
+            || {
+                self.untitled_name
+                    .clone()
+                    .unwrap_or_else(|| "Untitled".to_owned())
+            },
+            |path| {
+                path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            },
+        )
+    }
+}
+
+/// Every open document, in tab order, keyed by a stable id.
+#[derive(Default)]
+struct Documents {
+    by_id: BTreeMap<u64, OpenDocument>,
+    order: Vec<u64>,
+    next_id: u64,
+    untitled_counter: u64,
+}
+
+impl Documents {
+    fn insert(&mut self, document: Document, untitled_name: Option<String>) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.by_id.insert(
+            id,
+            OpenDocument {
+                document,
+                untitled_name,
+            },
+        );
+        self.order.push(id);
+        id
+    }
+
+    /// Id of the open document bound to `path`, if any. Two
+    /// documents must never share a path: they would share a
+    /// journal and corrupt each other's recovery.
+    fn id_for_path(&self, path: &Path) -> Option<u64> {
+        self.order.iter().copied().find(|id| {
+            self.by_id
+                .get(id)
+                .and_then(|open| open.document.path())
+                .is_some_and(|open_path| same_path(open_path, path))
+        })
+    }
+
+    fn get_mut(&mut self, id: u64) -> Result<&mut OpenDocument, String> {
+        self.by_id
+            .get_mut(&id)
+            .ok_or_else(|| format!("document {id} is not open"))
+    }
+}
 
 /// Editor state shared by commands.
 #[derive(Default)]
 pub struct EditorState {
-    document: Mutex<Option<Document>>,
+    documents: Mutex<Documents>,
 }
 
 /// Document statistics returned to the frontend.
 #[derive(Serialize)]
 #[allow(clippy::struct_excessive_bools)] // Serialized DTO, not state machine.
 pub struct Stats {
-    path: String,
+    id: u64,
+    name: String,
+    path: Option<String>,
     bytes: usize,
     lines: usize,
     dirty: bool,
@@ -36,9 +110,22 @@ pub struct Stats {
     line_ending: String,
 }
 
-fn stats(document: &mut Document) -> Stats {
+/// Tab-strip summary of one open document.
+#[derive(Serialize)]
+pub struct DocumentSummary {
+    id: u64,
+    name: String,
+    path: Option<String>,
+    dirty: bool,
+}
+
+fn stats(id: u64, open: &mut OpenDocument) -> Stats {
+    let name = open.name();
+    let document = &mut open.document;
     Stats {
-        path: document.path().display().to_string(),
+        id,
+        name,
+        path: document.path().map(|path| path.display().to_string()),
         bytes: document.len(),
         lines: document.table().line_count(),
         dirty: document.is_dirty(),
@@ -53,17 +140,38 @@ fn stats(document: &mut Document) -> Stats {
     }
 }
 
+fn summaries(documents: &Documents) -> Vec<DocumentSummary> {
+    documents
+        .order
+        .iter()
+        .filter_map(|id| {
+            documents.by_id.get(id).map(|open| DocumentSummary {
+                id: *id,
+                name: open.name(),
+                path: open.document.path().map(|path| path.display().to_string()),
+                dirty: open.document.is_dirty(),
+            })
+        })
+        .collect()
+}
+
+fn lock<'a>(
+    state: &'a State<'_, EditorState>,
+) -> Result<std::sync::MutexGuard<'a, Documents>, String> {
+    state
+        .documents
+        .lock()
+        .map_err(|_| "editor state lock poisoned".to_owned())
+}
+
 fn with_document<T>(
     state: &State<'_, EditorState>,
-    action: impl FnOnce(&mut Document) -> Result<T, String>,
+    id: u64,
+    action: impl FnOnce(&mut OpenDocument) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = state
-        .document
-        .lock()
-        .map_err(|_| "editor state lock poisoned".to_owned())?;
-    let document = guard.as_mut().ok_or("no document open")?;
-    let result = action(document);
-    drop(guard);
+    let mut documents = lock(state)?;
+    let result = action(documents.get_mut(id)?);
+    drop(documents);
     result
 }
 
@@ -84,17 +192,69 @@ fn offset_of(document: &mut Document, line: usize, column: usize) -> Result<usiz
     Ok(range.start + within)
 }
 
+/// Opens `path`, or activates the document already bound to it.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn open_document(state: State<'_, EditorState>, path: &str) -> Result<Stats, String> {
-    let mut document = Document::open(Path::new(path)).map_err(|error| error.to_string())?;
-    let result = stats(&mut document);
-    let mut guard = state
-        .document
-        .lock()
-        .map_err(|_| "editor state lock poisoned".to_owned())?;
-    *guard = Some(document);
-    drop(guard);
+    let path = Path::new(path);
+    let mut documents = lock(&state)?;
+    if let Some(id) = documents.id_for_path(path) {
+        return Ok(stats(id, documents.get_mut(id)?));
+    }
+    let document = Document::open(path).map_err(|error| error.to_string())?;
+    let id = documents.insert(document, None);
+    Ok(stats(id, documents.get_mut(id)?))
+}
+
+/// Creates a new untitled document.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn new_document(state: State<'_, EditorState>) -> Result<Stats, String> {
+    let mut documents = lock(&state)?;
+    documents.untitled_counter += 1;
+    let name = format!("Untitled-{}", documents.untitled_counter);
+    let id = documents.insert(Document::untitled(), Some(name));
+    Ok(stats(id, documents.get_mut(id)?))
+}
+
+/// Returns statistics for an already open document (tab switch).
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn activate_document(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
+    with_document(&state, id, |open| Ok(stats(id, open)))
+}
+
+/// Every open document in tab order.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn list_documents(state: State<'_, EditorState>) -> Result<Vec<DocumentSummary>, String> {
+    let documents = lock(&state)?;
+    Ok(summaries(&documents))
+}
+
+/// Closes a document. With `discard`, its journal is checkpointed
+/// first so reopening the file does not recover edits the user
+/// explicitly chose not to save; without it, a dirty document's
+/// journal stays on disk and recovery still offers the edits.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn close_document(
+    state: State<'_, EditorState>,
+    id: u64,
+    discard: bool,
+) -> Result<Vec<DocumentSummary>, String> {
+    let mut documents = lock(&state)?;
+    if discard {
+        documents
+            .get_mut(id)?
+            .document
+            .discard_journal()
+            .map_err(|error| error.to_string())?;
+    }
+    documents.by_id.remove(&id);
+    documents.order.retain(|open_id| *open_id != id);
+    let result = summaries(&documents);
+    drop(documents);
     Ok(result)
 }
 
@@ -102,10 +262,12 @@ fn open_document(state: State<'_, EditorState>, path: &str) -> Result<Stats, Str
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn get_lines(
     state: State<'_, EditorState>,
+    id: u64,
     start: usize,
     count: usize,
 ) -> Result<Vec<String>, String> {
-    with_document(&state, |document| {
+    with_document(&state, id, |open| {
+        let document = &mut open.document;
         let total = document.table().line_count();
         let mut lines = Vec::new();
         for line in start..(start + count).min(total) {
@@ -125,16 +287,17 @@ fn get_lines(
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn insert_text(
     state: State<'_, EditorState>,
+    id: u64,
     line: usize,
     column: usize,
     text: &str,
 ) -> Result<Stats, String> {
-    with_document(&state, |document| {
-        let offset = offset_of(document, line, column)?;
-        document
+    with_document(&state, id, |open| {
+        let offset = offset_of(&mut open.document, line, column)?;
+        open.document
             .insert(offset, text)
             .map_err(|error| error.to_string())?;
-        Ok(stats(document))
+        Ok(stats(id, open))
     })
 }
 
@@ -142,46 +305,69 @@ fn insert_text(
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn delete_range(
     state: State<'_, EditorState>,
+    id: u64,
     start_line: usize,
     start_column: usize,
     end_line: usize,
     end_column: usize,
 ) -> Result<Stats, String> {
-    with_document(&state, |document| {
-        let start = offset_of(document, start_line, start_column)?;
-        let end = offset_of(document, end_line, end_column)?;
-        document
+    with_document(&state, id, |open| {
+        let start = offset_of(&mut open.document, start_line, start_column)?;
+        let end = offset_of(&mut open.document, end_line, end_column)?;
+        open.document
             .delete(start..end)
             .map_err(|error| error.to_string())?;
-        Ok(stats(document))
+        Ok(stats(id, open))
     })
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn undo(state: State<'_, EditorState>) -> Result<Stats, String> {
-    with_document(&state, |document| {
-        document.undo().map_err(|error| error.to_string())?;
-        Ok(stats(document))
+fn undo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
+    with_document(&state, id, |open| {
+        open.document.undo().map_err(|error| error.to_string())?;
+        Ok(stats(id, open))
     })
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn redo(state: State<'_, EditorState>) -> Result<Stats, String> {
-    with_document(&state, |document| {
-        document.redo().map_err(|error| error.to_string())?;
-        Ok(stats(document))
+fn redo(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
+    with_document(&state, id, |open| {
+        open.document.redo().map_err(|error| error.to_string())?;
+        Ok(stats(id, open))
     })
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn save(state: State<'_, EditorState>) -> Result<Stats, String> {
-    with_document(&state, |document| {
-        document.save().map_err(|error| error.to_string())?;
-        Ok(stats(document))
+fn save(state: State<'_, EditorState>, id: u64) -> Result<Stats, String> {
+    with_document(&state, id, |open| {
+        open.document.save().map_err(|error| error.to_string())?;
+        Ok(stats(id, open))
     })
+}
+
+/// Saves a document under a new path and binds it there. Refused
+/// when another open document already owns the target path.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn save_as(state: State<'_, EditorState>, id: u64, path: &str) -> Result<Stats, String> {
+    let path = Path::new(path);
+    let mut documents = lock(&state)?;
+    if let Some(owner) = documents.id_for_path(path) {
+        if owner != id {
+            return Err(format!("{} is already open in another tab", path.display()));
+        }
+    }
+    let open = documents.get_mut(id)?;
+    open.document
+        .save_as(path)
+        .map_err(|error| error.to_string())?;
+    open.untitled_name = None;
+    let result = stats(id, open);
+    drop(documents);
+    Ok(result)
 }
 
 /// One search match, located for the frontend result list.
@@ -197,8 +383,9 @@ const FIND_LIMIT: usize = 1000;
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn find(state: State<'_, EditorState>, query: &str) -> Result<Vec<FindMatch>, String> {
-    with_document(&state, |document| {
+fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<Vec<FindMatch>, String> {
+    with_document(&state, id, |open| {
+        let document = &mut open.document;
         let offsets = document.table().find_all(query);
         let mut matches = Vec::new();
         for offset in offsets.into_iter().take(FIND_LIMIT) {
@@ -235,32 +422,38 @@ fn find(state: State<'_, EditorState>, query: &str) -> Result<Vec<FindMatch>, St
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn set_encoding(
     state: State<'_, EditorState>,
+    id: u64,
     encoding: &str,
     mode: &str,
 ) -> Result<Stats, String> {
     let encoding =
         TextEncoding::from_label(encoding).ok_or_else(|| format!("unknown encoding {encoding}"))?;
-    with_document(&state, |document| {
+    with_document(&state, id, |open| {
         match mode {
-            "convert" => document.set_encoding(encoding),
-            "reopen" => document
+            "convert" => open.document.set_encoding(encoding),
+            "reopen" => open
+                .document
                 .reopen_with_encoding(encoding)
                 .map_err(|error| error.to_string())?,
             other => return Err(format!("unknown encoding mode {other}")),
         }
-        Ok(stats(document))
+        Ok(stats(id, open))
     })
 }
 
 /// Converts line endings on the next save.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn set_line_ending(state: State<'_, EditorState>, line_ending: &str) -> Result<Stats, String> {
+fn set_line_ending(
+    state: State<'_, EditorState>,
+    id: u64,
+    line_ending: &str,
+) -> Result<Stats, String> {
     let line_ending = LineEnding::from_label(line_ending)
         .ok_or_else(|| format!("unknown line ending {line_ending}"))?;
-    with_document(&state, |document| {
-        document.set_line_ending(line_ending);
-        Ok(stats(document))
+    with_document(&state, id, |open| {
+        open.document.set_line_ending(line_ending);
+        Ok(stats(id, open))
     })
 }
 
@@ -276,18 +469,57 @@ pub struct ReplaceResult {
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 fn replace_all(
     state: State<'_, EditorState>,
+    id: u64,
     query: &str,
     replacement: &str,
 ) -> Result<ReplaceResult, String> {
-    with_document(&state, |document| {
-        let replaced = document
+    with_document(&state, id, |open| {
+        let replaced = open
+            .document
             .replace_all(query, replacement)
             .map_err(|error| error.to_string())?;
         Ok(ReplaceResult {
-            stats: stats(document),
+            stats: stats(id, open),
             replaced,
         })
     })
+}
+
+/// Native open-file dialog. Returns the chosen path, or `None`
+/// when the user cancels. The callback form keeps the dialog off
+/// the command thread; the result is awaited on a blocking task.
+#[tauri::command]
+async fn pick_open_file(app: AppHandle) -> Result<Option<String>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.dialog().file().pick_file(move |path| {
+        let _ = sender.send(path);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|_| "file dialog closed without a result".to_owned())?;
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.display().to_string()))
+}
+
+/// Native save-file dialog with a suggested file name.
+#[tauri::command]
+async fn pick_save_file(app: AppHandle, default_name: &str) -> Result<Option<String>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_file_name(default_name)
+        .save_file(move |path| {
+            let _ = sender.send(path);
+        });
+    let picked = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|_| "file dialog closed without a result".to_owned())?;
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.display().to_string()))
 }
 
 /// One settings document for the frontend.
@@ -333,25 +565,21 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Refuses a direct settings write over the open document: that
+/// Refuses a direct settings write over an open document: that
 /// document's journal owns its text, and an external replacement
 /// would strand unsaved edits. The frontend edits the open
 /// settings document through the editor instead.
 fn refuse_if_open(state: &State<'_, EditorState>, target: &Path) -> Result<(), String> {
-    let guard = state
-        .document
-        .lock()
-        .map_err(|_| "editor state lock poisoned".to_owned())?;
-    if let Some(document) = guard.as_ref() {
-        if same_path(document.path(), target) {
-            return Err("settings document is open; edit it in the editor".to_owned());
-        }
+    let documents = lock(state)?;
+    let open = documents.id_for_path(target).is_some();
+    drop(documents);
+    if open {
+        return Err("settings document is open; edit it in the editor".to_owned());
     }
-    drop(guard);
     Ok(())
 }
 
-/// Loads user and workspace settings. The hint is the open
+/// Loads user and workspace settings. The hint is an open
 /// document path, used to find the workspace root. Missing files
 /// load empty; nothing is created.
 #[tauri::command]
@@ -421,23 +649,92 @@ fn ensure_settings(
 /// Panics if the Tauri runtime fails to start.
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(EditorState::default())
         .invoke_handler(tauri::generate_handler![
             open_document,
+            new_document,
+            activate_document,
+            list_documents,
+            close_document,
             get_lines,
             insert_text,
             delete_range,
             undo,
             redo,
             save,
+            save_as,
             find,
             set_encoding,
             set_line_ending,
             replace_all,
+            pick_open_file,
+            pick_save_file,
             load_settings,
             write_settings,
             ensure_settings
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Palim");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str, text: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("palim-shell-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("note.txt");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn documents_keep_tab_order_and_find_by_path() {
+        let first = temp_file("order-first", "one");
+        let second = temp_file("order-second", "two");
+        let mut documents = Documents::default();
+        let first_id = documents.insert(Document::open(&first).unwrap(), None);
+        let untitled_id = documents.insert(Document::untitled(), Some("Untitled-1".to_owned()));
+        let second_id = documents.insert(Document::open(&second).unwrap(), None);
+        assert_eq!(documents.order, vec![first_id, untitled_id, second_id]);
+        assert_eq!(documents.id_for_path(&first), Some(first_id));
+        assert_eq!(documents.id_for_path(&second), Some(second_id));
+        let names: Vec<String> = summaries(&documents)
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect();
+        assert_eq!(names, vec!["note.txt", "Untitled-1", "note.txt"]);
+        assert!(documents.get_mut(999).is_err());
+    }
+
+    #[test]
+    fn editing_one_document_leaves_the_other_alone() {
+        let first = temp_file("independent-first", "one");
+        let second = temp_file("independent-second", "two");
+        let mut documents = Documents::default();
+        let first_id = documents.insert(Document::open(&first).unwrap(), None);
+        let second_id = documents.insert(Document::open(&second).unwrap(), None);
+        documents
+            .get_mut(first_id)
+            .unwrap()
+            .document
+            .insert(3, "!")
+            .unwrap();
+        assert!(documents.get_mut(first_id).unwrap().document.is_dirty());
+        assert!(!documents.get_mut(second_id).unwrap().document.is_dirty());
+        assert_eq!(
+            documents
+                .get_mut(second_id)
+                .unwrap()
+                .document
+                .table()
+                .text()
+                .unwrap(),
+            "two"
+        );
+    }
 }
