@@ -13,6 +13,7 @@
 
 import type {
   Backend,
+  DirectoryListing,
   DocumentSummary,
   EncodingMode,
   Match,
@@ -26,6 +27,27 @@ import type {
 interface TauriBridge {
   core: {
     invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
+  };
+}
+
+/** Directory listing as the Rust commands return it. */
+interface DirectoryListingDto {
+  path: string;
+  name: string;
+  entries: { name: string; path: string; is_directory: boolean }[];
+  truncated: boolean;
+}
+
+function normalizeListing(dto: DirectoryListingDto): DirectoryListing {
+  return {
+    path: dto.path,
+    name: dto.name,
+    entries: dto.entries.map((entry) => ({
+      name: entry.name,
+      path: entry.path,
+      isDirectory: entry.is_directory,
+    })),
+    truncated: dto.truncated,
   };
 }
 
@@ -144,6 +166,18 @@ export function createTauriBackend(): TauriBackend {
     },
     pickSaveFile: (defaultName: string) =>
       invoke<string | null>("pick_save_file", { defaultName }),
+    async workspace(): Promise<DirectoryListing | null> {
+      return null;
+    },
+    async pickOpenDirectory(): Promise<DirectoryListing | null> {
+      const path = await invoke<string | null>("pick_open_directory");
+      return path === null ? null : backend.listDirectory(path);
+    },
+    async listDirectory(path: string): Promise<DirectoryListing> {
+      return normalizeListing(
+        await invoke<DirectoryListingDto>("list_directory", { path }),
+      );
+    },
     loadSettings: (workspaceHint?: string) =>
       invoke<SettingsFiles>("load_settings", {
         workspaceHint: workspaceHint ?? null,

@@ -84,6 +84,24 @@ export interface SettingsFiles {
 
 export type LineEnding = "LF" | "CRLF";
 
+/** One entry in a directory listing. Directories expand lazily:
+ * listing a directory never walks its children. */
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+}
+
+/** One directory level, directories first, then name order.
+ * `truncated` is true when the level held more entries than the
+ * listing cap; the rest are omitted, never silently hidden. */
+export interface DirectoryListing {
+  path: string;
+  name: string;
+  entries: DirectoryEntry[];
+  truncated: boolean;
+}
+
 export const ENCODINGS = [
   "UTF-8",
   "UTF-8 BOM",
@@ -147,6 +165,16 @@ export interface Backend {
    * always null in the preview, which has no filesystem: the UI
    * asks for a name itself there. */
   pickSaveFile(defaultName: string): Promise<string | null>;
+  /** The workspace directory opened at startup, if any. The
+   * preview seeds one; the desktop starts with none until the
+   * user opens a directory. */
+  workspace(): Promise<DirectoryListing | null>;
+  /** Native open-directory dialog, then list the chosen
+   * directory. Null when the user cancels. The preview reads
+   * the picked directory into a virtual tree instead. */
+  pickOpenDirectory(): Promise<DirectoryListing | null>;
+  /** List one directory level for tree expansion. */
+  listDirectory(path: string): Promise<DirectoryListing>;
   /** Both settings documents. The hint is an open document path,
    * used to find the workspace root; nothing is created. */
   loadSettings(workspaceHint?: string): Promise<SettingsFiles>;

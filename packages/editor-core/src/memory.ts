@@ -14,6 +14,8 @@ import { SETTINGS_TEMPLATE } from "@palim/settings";
 import { FIND_LIMIT } from "./types";
 import type {
   Backend,
+  DirectoryEntry,
+  DirectoryListing,
   DocumentSummary,
   EncodingMode,
   Match,
@@ -216,6 +218,53 @@ export function createMemoryBackend(
     }
   };
 
+  /* Virtual workspace tree for the preview. The seeded documents
+   * live under "palim/"; opening a directory replaces the tree
+   * with the picked files, kept as File objects and read only
+   * when opened, so picking a large directory reads nothing. */
+  let workspaceRoot = "palim";
+  const virtualFiles = new Map<string, File>();
+  const knownPaths = (): string[] => {
+    const paths = new Set<string>(virtualFiles.keys());
+    if (workspaceRoot === "palim") {
+      for (const doc of docs) if (doc.path) paths.add(doc.path);
+      paths.add("palim/.palim/settings.json");
+    }
+    return [...paths];
+  };
+  const listDirectory = (path: string): DirectoryListing => {
+    const prefix = path.endsWith("/") ? path : `${path}/`;
+    const entries = new Map<string, DirectoryEntry>();
+    for (const known of knownPaths()) {
+      if (!known.startsWith(prefix)) continue;
+      const rest = known.slice(prefix.length);
+      if (!rest) continue;
+      const slash = rest.indexOf("/");
+      const name = slash === -1 ? rest : rest.slice(0, slash);
+      const entryPath = prefix + name;
+      if (!entries.has(entryPath)) {
+        entries.set(entryPath, {
+          name,
+          path: entryPath,
+          isDirectory: slash !== -1,
+        });
+      }
+    }
+    const sorted = [...entries.values()].sort((a, b) =>
+      a.isDirectory === b.isDirectory
+        ? a.name.localeCompare(b.name)
+        : a.isDirectory
+          ? -1
+          : 1,
+    );
+    return {
+      path,
+      name: path.split("/").filter(Boolean).pop() ?? path,
+      entries: sorted.slice(0, 2000),
+      truncated: sorted.length > 2000,
+    };
+  };
+
   const byId = (id: number): MemoryDocument => {
     const doc = docs.find((entry) => entry.id === id);
     if (!doc) throw new Error(`document ${id} is not open`);
@@ -288,9 +337,13 @@ export function createMemoryBackend(
       const name = scope
         ? `settings.json (${scope === "user" ? "User" : "Workspace"})`
         : path.split(/[\\/]/).pop() || path;
-      return stats(
-        addDocument(name, path, scope ? settingsText[scope] : ""),
-      );
+      const virtual = virtualFiles.get(path);
+      const text = scope
+        ? settingsText[scope]
+        : virtual
+          ? (await virtual.text()).replace(/\r\n/g, "\n")
+          : "";
+      return stats(addDocument(name, path, text));
     },
     async newDocument(): Promise<Stats> {
       untitledCounter += 1;
@@ -493,6 +546,37 @@ export function createMemoryBackend(
     },
     async pickSaveFile(): Promise<string | null> {
       return null;
+    },
+    async workspace(): Promise<DirectoryListing | null> {
+      return listDirectory(workspaceRoot);
+    },
+    pickOpenDirectory(): Promise<DirectoryListing | null> {
+      return new Promise((resolve) => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.setAttribute("webkitdirectory", "");
+        input.onchange = () => {
+          const files = [...(input.files ?? [])];
+          const first = files[0];
+          if (!first) {
+            resolve(null);
+            return;
+          }
+          virtualFiles.clear();
+          for (const file of files) {
+            virtualFiles.set(file.webkitRelativePath || file.name, file);
+          }
+          workspaceRoot =
+            (first.webkitRelativePath || first.name).split("/")[0] ??
+            "workspace";
+          resolve(listDirectory(workspaceRoot));
+        };
+        input.oncancel = () => resolve(null);
+        input.click();
+      });
+    },
+    async listDirectory(path: string): Promise<DirectoryListing> {
+      return listDirectory(path);
     },
     async loadSettings(workspaceHint?: string): Promise<SettingsFiles> {
       return {

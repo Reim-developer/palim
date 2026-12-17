@@ -14,6 +14,8 @@ import type { Backend } from "./types";
 export { ENCODINGS, FIND_LIMIT } from "./types";
 export type {
   Backend,
+  DirectoryEntry,
+  DirectoryListing,
   DocumentSummary,
   Encoding,
   EncodingMode,

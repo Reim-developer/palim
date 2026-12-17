@@ -522,6 +522,85 @@ async fn pick_save_file(app: AppHandle, default_name: &str) -> Result<Option<Str
         .map(|path| path.display().to_string()))
 }
 
+/// One entry in a directory listing.
+#[derive(Serialize)]
+pub struct DirectoryEntryDto {
+    name: String,
+    path: String,
+    is_directory: bool,
+}
+
+/// One directory level for the file tree. Directories expand
+/// lazily: listing never walks children, and a level past the cap
+/// reports `truncated` instead of silently omitting entries.
+#[derive(Serialize)]
+pub struct DirectoryListingDto {
+    path: String,
+    name: String,
+    entries: Vec<DirectoryEntryDto>,
+    truncated: bool,
+}
+
+/// Entries returned per directory level.
+const DIRECTORY_LIMIT: usize = 2000;
+
+fn list_directory_at(path: &Path, limit: usize) -> Result<DirectoryListingDto, String> {
+    if !path.is_dir() {
+        return Err(format!("{} is not a directory", path.display()));
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let entry_path = entry.path();
+        entries.push(DirectoryEntryDto {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_directory: entry_path.is_dir(),
+            path: entry_path.display().to_string(),
+        });
+    }
+    entries.sort_by(|left, right| {
+        right
+            .is_directory
+            .cmp(&left.is_directory)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let truncated = entries.len() > limit;
+    entries.truncate(limit);
+    Ok(DirectoryListingDto {
+        name: path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        path: path.display().to_string(),
+        entries,
+        truncated,
+    })
+}
+
+/// Lists one directory level for file-tree expansion.
+#[tauri::command]
+fn list_directory(path: &str) -> Result<DirectoryListingDto, String> {
+    list_directory_at(Path::new(path), DIRECTORY_LIMIT)
+}
+
+/// Native open-directory dialog. Returns the chosen path, or
+/// `None` when the user cancels.
+#[tauri::command]
+async fn pick_open_directory(app: AppHandle) -> Result<Option<String>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.dialog().file().pick_folder(move |path| {
+        let _ = sender.send(path);
+    });
+    let picked = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|_| "directory dialog closed without a result".to_owned())?;
+    Ok(picked
+        .and_then(|path| path.into_path().ok())
+        .map(|path| path.display().to_string()))
+}
+
 /// One settings document for the frontend.
 #[derive(Serialize)]
 pub struct SettingsFileDto {
@@ -670,6 +749,8 @@ pub fn run() {
             replace_all,
             pick_open_file,
             pick_save_file,
+            pick_open_directory,
+            list_directory,
             load_settings,
             write_settings,
             ensure_settings
@@ -709,6 +790,33 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["note.txt", "Untitled-1", "note.txt"]);
         assert!(documents.get_mut(999).is_err());
+    }
+
+    #[test]
+    fn directory_listing_is_one_level_directories_first() {
+        let root =
+            std::env::temp_dir().join(format!("palim-shell-test-{}-listing", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src").join("nested")).unwrap();
+        std::fs::create_dir_all(root.join(".palim")).unwrap();
+        std::fs::write(root.join("README.md"), "hi").unwrap();
+        std::fs::write(root.join("src").join("main.rs"), "fn main() {}").unwrap();
+
+        let listing = list_directory_at(&root, 2000).unwrap();
+        let names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec![".palim", "src", "README.md"]);
+        assert!(listing.entries[1].is_directory);
+        assert!(!listing.truncated);
+
+        let capped = list_directory_at(&root, 2).unwrap();
+        assert_eq!(capped.entries.len(), 2);
+        assert!(capped.truncated);
+        assert!(list_directory_at(&root.join("README.md"), 2000).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

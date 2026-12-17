@@ -180,6 +180,23 @@ describe("memory backend", () => {
     expect(backend.docs).toHaveLength(2);
   });
 
+  it("lists the seeded workspace one level at a time", async () => {
+    const backend = createMemoryBackend();
+    const root = await backend.workspace();
+    expect(root?.path).toBe("palim");
+    expect(root?.entries.map((entry) => entry.name)).toEqual([
+      ".palim",
+      "incident.sql",
+      "welcome.md",
+    ]);
+    expect(root?.entries[0]?.isDirectory).toBe(true);
+    expect(root?.truncated).toBe(false);
+    const nested = await backend.listDirectory("palim/.palim");
+    expect(nested.entries.map((entry) => entry.path)).toEqual([
+      "palim/.palim/settings.json",
+    ]);
+  });
+
   it("creates untitled documents and saves them under a path", async () => {
     const backend = createMemoryBackend();
     const untitled = await backend.newDocument();
