@@ -44,8 +44,9 @@ export const SAMPLE_DOCS: SampleDoc[] = [
       "- Click anywhere and type. The status bar tracks",
       "  unsaved state, encoding, and line ending; Layers",
       "  draws history as strata, one sheet per edit layer.",
-      "- Ctrl+N new file, Ctrl+O open, Ctrl+W close tab;",
-      "  closing a dirty tab asks before discarding.",
+      "- File, Edit, and View menus carry every command;",
+      "  Ctrl+O opens a file, Ctrl+Shift+O a directory,",
+      "  Ctrl+W closes a tab (dirty tabs ask first).",
       "- Ctrl+K opens the command palette: every action,",
       "  file, and heading in one place.",
       "- Esc enters Normal mode (hjkl, w, b, gg, G, v, x, u).",
@@ -556,7 +557,7 @@ export function createMemoryBackend(
         input.type = "file";
         input.setAttribute("webkitdirectory", "");
         input.onchange = () => {
-          const files = [...(input.files ?? [])];
+          const files = Array.from(input.files ?? []);
           const first = files[0];
           if (!first) {
             resolve(null);
