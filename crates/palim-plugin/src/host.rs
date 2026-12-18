@@ -20,12 +20,34 @@ use wasmi::{
 
 use crate::capability::{Capability, CapabilitySet};
 use crate::manifest::Manifest;
-use crate::policy::{MAX_LOG_BYTES, MAX_LOG_MESSAGES, MAX_LOG_MESSAGE_BYTES, MAX_MODULE_BYTES};
+use crate::policy::{
+    MAX_DECLARED_ITEMS, MAX_LOG_BYTES, MAX_LOG_MESSAGES, MAX_LOG_MESSAGE_BYTES, MAX_MODULE_BYTES,
+    MAX_SECTIONS,
+};
 use crate::value::PluginValue;
 use crate::{PluginError, Result};
 
 /// Host import module name for capability functions.
 pub const HOST_MODULE: &str = "palim";
+
+/// Fuel charged for one `palim.log` call, before its
+/// per-byte cost. Host work is not metered by the
+/// interpreter, so an uncharged log call is an
+/// amplification channel: a guest loop of a few
+/// instructions per iteration made the host allocate, copy,
+/// and UTF-8-validate 4 KiB per call -- and invalid UTF-8
+/// never fills the log buffer, so nothing else stopped it.
+/// The charge is taken before any host work, sized to the
+/// claimed message length, and exhausting the budget traps
+/// exactly like guest execution running out of fuel.
+const LOG_FUEL_BASE: u64 = 128;
+/// Fuel charged per claimed log-message byte, capped at
+/// [`MAX_LOG_MESSAGE_BYTES`] claimed bytes.
+const LOG_FUEL_PER_BYTE: u64 = 4;
+/// Fuel charged for one `palim.clock_ms` call: reading a
+/// monotonic clock is host work a tight guest loop could
+/// otherwise repeat unmetered.
+const CLOCK_FUEL: u64 = 64;
 
 /// Most exported functions one plugin may declare.
 pub const MAX_EXPORTS: usize = 1_000;
@@ -82,10 +104,21 @@ impl Plugin {
             ));
         }
 
+        /* Shape caps come from the section headers, before
+         * translation: declared section and item counts
+         * drive load-time work no fuel budget covers. */
+        audit_module_shape(wasm)?;
         let engine = Engine::new(&engine_config());
         let module = Module::new(&engine, wasm)
             .map_err(|error| PluginError::InvalidModule(error.to_string()))?;
         audit_imports(&module, &manifest.capabilities)?;
+        /* Export caps are also checked before instantiation:
+         * a refused module's start function must not run.
+         * Exports are listed in every summary clone, so
+         * their count and total name bytes are capped at
+         * load: a module with 100,000 exports is refused,
+         * not summarized. */
+        let exports = audit_exports(&module)?;
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(manifest.limits.memory_bytes)
@@ -117,25 +150,6 @@ impl Plugin {
             .and_then(|instance| instance.start(&mut store))
             .map_err(|error| map_trap(&error))?;
 
-        /* Exports are listed in every summary clone, so
-         * their count and total name bytes are capped at
-         * load: a module with 100,000 exports is refused,
-         * not summarized. */
-        let mut exports: Vec<String> = Vec::new();
-        let mut export_bytes = 0_usize;
-        for export in module.exports() {
-            if !matches!(export.ty(), ExternType::Func(_)) {
-                continue;
-            }
-            export_bytes += export.name().len();
-            if exports.len() >= MAX_EXPORTS || export_bytes > MAX_EXPORT_NAME_BYTES {
-                return Err(PluginError::InvalidModule(format!(
-                    "module exports more than {MAX_EXPORTS} functions or {MAX_EXPORT_NAME_BYTES} name bytes"
-                )));
-            }
-            exports.push(export.name().to_owned());
-        }
-        exports.sort();
         Ok(Self {
             manifest,
             granted: granted.clone(),
@@ -280,6 +294,107 @@ fn audit_imports(module: &Module, capabilities: &CapabilitySet) -> Result<()> {
     Ok(())
 }
 
+/// Exported function names, sorted, under the count and
+/// name-byte caps. Runs on the translated module, before
+/// instantiation, so a refused module never executes.
+fn audit_exports(module: &Module) -> Result<Vec<String>> {
+    let mut exports: Vec<String> = Vec::new();
+    let mut export_bytes = 0_usize;
+    for export in module.exports() {
+        if !matches!(export.ty(), ExternType::Func(_)) {
+            continue;
+        }
+        export_bytes += export.name().len();
+        if exports.len() >= MAX_EXPORTS || export_bytes > MAX_EXPORT_NAME_BYTES {
+            return Err(PluginError::InvalidModule(format!(
+                "module exports more than {MAX_EXPORTS} functions or {MAX_EXPORT_NAME_BYTES} name bytes"
+            )));
+        }
+        exports.push(export.name().to_owned());
+    }
+    exports.sort();
+    Ok(exports)
+}
+
+/// Section and declared-item caps, read from the section
+/// headers before translation.
+///
+/// Only framing is parsed here: a section id byte, its
+/// LEB128 size, and -- for vector sections -- the declared
+/// item count that starts the payload. Anything malformed
+/// defers to the real parser, which rejects it; this scan
+/// rejects only counts that are unambiguously over a cap,
+/// so it never refuses a module the parser would accept
+/// within the caps, and a hostile count is refused before
+/// the translator allocates for it.
+fn audit_module_shape(wasm: &[u8]) -> Result<()> {
+    /* Header: magic plus version, already checked. */
+    let mut offset = 8_usize;
+    let mut sections = 0_usize;
+    let mut declared_items = 0_u64;
+    while offset < wasm.len() {
+        sections += 1;
+        if sections > MAX_SECTIONS {
+            return Err(PluginError::InvalidModule(format!(
+                "module declares more than {MAX_SECTIONS} sections"
+            )));
+        }
+        let section_id = wasm[offset];
+        offset += 1;
+        let Some((size, next)) = read_leb128(wasm, offset) else {
+            return Ok(());
+        };
+        offset = next;
+        /* Vector sections (type, import, function, table,
+         * memory, global, export, element, code, data) and
+         * the data-count section start their payload with
+         * the declared count. Custom (0) and start (8)
+         * sections declare no items. An unknown id defers
+         * to the parser, which rejects it in order. */
+        if matches!(section_id, 1..=7 | 9..=13) {
+            let Some((count, _)) = read_leb128(wasm, offset) else {
+                return Ok(());
+            };
+            declared_items = declared_items.saturating_add(count);
+            if declared_items > MAX_DECLARED_ITEMS {
+                return Err(PluginError::InvalidModule(format!(
+                    "module declares more than {MAX_DECLARED_ITEMS} items in total"
+                )));
+            }
+        } else if section_id > 13 {
+            return Ok(());
+        }
+        let Some(end) = usize::try_from(size)
+            .ok()
+            .and_then(|size| offset.checked_add(size))
+        else {
+            return Ok(());
+        };
+        if end > wasm.len() {
+            return Ok(());
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+/// One unsigned LEB128 value of at most five bytes (the
+/// `u32` framing every section header uses), with the
+/// offset just past it. `None` for a truncated or
+/// overlong encoding, which the real parser rejects.
+fn read_leb128(bytes: &[u8], mut offset: usize) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(offset)?;
+        offset += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, offset));
+        }
+    }
+    None
+}
+
 fn signature_matches(ty: &ExternType, params: &[ValType], results: &[ValType]) -> bool {
     match ty {
         ExternType::Func(func) => func.params() == params && func.results() == results,
@@ -293,7 +408,10 @@ fn define_capabilities(linker: &mut Linker<HostState>, capabilities: &Capability
             .func_wrap(
                 HOST_MODULE,
                 "log",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
+                |mut caller: Caller<'_, HostState>,
+                 ptr: i32,
+                 len: i32|
+                 -> std::result::Result<i32, wasmi::Error> {
                     host_log(&mut caller, ptr, len)
                 },
             )
@@ -304,8 +422,10 @@ fn define_capabilities(linker: &mut Linker<HostState>, capabilities: &Capability
             .func_wrap(
                 HOST_MODULE,
                 "clock_ms",
-                |caller: Caller<'_, HostState>| -> i64 {
-                    i64::try_from(caller.data().loaded_at.elapsed().as_millis()).unwrap_or(i64::MAX)
+                |mut caller: Caller<'_, HostState>| -> std::result::Result<i64, wasmi::Error> {
+                    charge_fuel(&mut caller, CLOCK_FUEL)?;
+                    Ok(i64::try_from(caller.data().loaded_at.elapsed().as_millis())
+                        .unwrap_or(i64::MAX))
                 },
             )
             .map_err(|error| PluginError::Instantiation(error.to_string()))?;
@@ -313,15 +433,43 @@ fn define_capabilities(linker: &mut Linker<HostState>, capabilities: &Capability
     Ok(())
 }
 
+/// Deducts `cost` from the call's remaining fuel, trapping
+/// out-of-fuel when the budget cannot cover it. The trap
+/// carries the interpreter's own out-of-fuel code, so
+/// callers see [`PluginError::FuelExhausted`], not a
+/// distinct host failure.
+fn charge_fuel(
+    caller: &mut Caller<'_, HostState>,
+    cost: u64,
+) -> std::result::Result<(), wasmi::Error> {
+    let remaining = caller.get_fuel()?;
+    let Some(left) = remaining.checked_sub(cost) else {
+        return Err(wasmi::core::TrapCode::OutOfFuel.into());
+    };
+    caller.set_fuel(left)
+}
+
 /// `palim.log`: copies a bounded UTF-8 message out of guest
 /// memory. Returns 0 on success, -1 on any invalid input;
 /// invalid input never traps the plugin or panics the host.
-fn host_log(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
+/// The one trap is fuel: the call is charged for the host
+/// work before doing it, sized to the claimed length, so
+/// flooding -- valid, invalid-UTF-8, or dropped messages
+/// alike -- spends the caller's budget instead of host
+/// time.
+fn host_log(
+    caller: &mut Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+) -> std::result::Result<i32, wasmi::Error> {
+    let claimed = u64::try_from(len).unwrap_or(0);
+    let charged_bytes = claimed.min(u64::try_from(MAX_LOG_MESSAGE_BYTES).unwrap_or(u64::MAX));
+    charge_fuel(caller, LOG_FUEL_BASE + charged_bytes * LOG_FUEL_PER_BYTE)?;
     let (Ok(ptr), Ok(len)) = (usize::try_from(ptr), usize::try_from(len)) else {
-        return -1;
+        return Ok(-1);
     };
     if len > MAX_LOG_MESSAGE_BYTES {
-        return -1;
+        return Ok(-1);
     }
     /* The cap check comes before the copy: a plugin
      * flooding the log must not make the host allocate and
@@ -330,18 +478,18 @@ fn host_log(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
         let state = caller.data_mut();
         if state.log.len() >= MAX_LOG_MESSAGES || state.log_bytes + len > MAX_LOG_BYTES {
             state.dropped_log_messages = state.dropped_log_messages.saturating_add(1);
-            return -1;
+            return Ok(-1);
         }
     }
     let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
-        return -1;
+        return Ok(-1);
     };
     let mut buffer = vec![0u8; len];
     if memory.read(&*caller, ptr, &mut buffer).is_err() {
-        return -1;
+        return Ok(-1);
     }
     let Ok(message) = String::from_utf8(buffer) else {
-        return -1;
+        return Ok(-1);
     };
     let state = caller.data_mut();
     /* Count and bytes both bound the buffer: empty messages
@@ -349,11 +497,11 @@ fn host_log(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
      * flood of them grows the vector without limit. */
     if state.log.len() >= MAX_LOG_MESSAGES || state.log_bytes + message.len() > MAX_LOG_BYTES {
         state.dropped_log_messages = state.dropped_log_messages.saturating_add(1);
-        return -1;
+        return Ok(-1);
     }
     state.log_bytes += message.len();
     state.log.push(message);
-    0
+    Ok(0)
 }
 
 pub fn map_trap(error: &wasmi::Error) -> PluginError {

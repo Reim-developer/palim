@@ -15,8 +15,14 @@
 //! the same directory with the same grants. Uninstalling
 //! removes the record entirely. None of this touches the
 //! plugin's files on disk.
+//!
+//! Duplicate, capacity, and aggregate-memory refusals are
+//! decided from the manifest and reserved before
+//! instantiation, so a refused plugin never runs its
+//! start function and concurrent loads cannot race past
+//! the aggregate cap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -50,6 +56,84 @@ pub struct PluginState {
 struct Registry {
     by_id: BTreeMap<u64, Entry>,
     next_id: u64,
+    /// Declared memory of installs and enables that have
+    /// passed the aggregate check but not yet published.
+    /// Reserving before instantiation is what makes the
+    /// check mean anything: instantiating first and
+    /// checking after runs the start function and allocates
+    /// the memory of a plugin that is then refused, and
+    /// concurrent loads could each pass a check that only
+    /// counted published plugins.
+    reserved_memory_bytes: usize,
+    /// Installs in flight, counted against the installed
+    /// cap alongside published entries.
+    reserved_installs: usize,
+    /// Names of installs in flight, counted as duplicates
+    /// alongside published entries.
+    reserved_names: BTreeSet<String>,
+}
+
+impl Registry {
+    /// Declared memory of enabled plugins plus reservations
+    /// for loads in flight: the aggregate the cap bounds.
+    fn committed_memory_bytes(&self) -> usize {
+        self.by_id
+            .values()
+            .filter(|entry| entry.plugin.is_some())
+            .map(|entry| entry.memory_bytes)
+            .sum::<usize>()
+            + self.reserved_memory_bytes
+    }
+
+    fn check_aggregate_memory(&self, additional: usize) -> Result<(), String> {
+        if self.committed_memory_bytes() + additional > MAX_AGGREGATE_MEMORY_BYTES {
+            return Err(format!(
+                "enabled plugins may declare at most {} MiB of memory in aggregate; disable one first",
+                MAX_AGGREGATE_MEMORY_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserves an install slot, name, and declared memory
+    /// before instantiation. Every refusal an install can
+    /// meet -- duplicate, capacity, aggregate memory -- is
+    /// decided here, so a refused plugin never runs.
+    fn reserve_install(&mut self, name: &str, memory_bytes: usize) -> Result<(), String> {
+        if self.reserved_names.contains(name)
+            || self.by_id.values().any(|entry| entry.summary.name == name)
+        {
+            return Err(format!("plugin {name} is already installed"));
+        }
+        if self.by_id.len() + self.reserved_installs >= MAX_INSTALLED_PLUGINS {
+            return Err(format!(
+                "at most {MAX_INSTALLED_PLUGINS} plugins can be installed at once"
+            ));
+        }
+        self.check_aggregate_memory(memory_bytes)?;
+        self.reserved_installs += 1;
+        self.reserved_names.insert(name.to_owned());
+        self.reserved_memory_bytes += memory_bytes;
+        Ok(())
+    }
+
+    fn release_install(&mut self, name: &str, memory_bytes: usize) {
+        self.reserved_installs = self.reserved_installs.saturating_sub(1);
+        self.reserved_names.remove(name);
+        self.reserved_memory_bytes = self.reserved_memory_bytes.saturating_sub(memory_bytes);
+    }
+
+    /// Reserves declared memory for an enable, before
+    /// instantiation, against the same aggregate.
+    fn reserve_memory(&mut self, memory_bytes: usize) -> Result<(), String> {
+        self.check_aggregate_memory(memory_bytes)?;
+        self.reserved_memory_bytes += memory_bytes;
+        Ok(())
+    }
+
+    const fn release_memory(&mut self, memory_bytes: usize) {
+        self.reserved_memory_bytes = self.reserved_memory_bytes.saturating_sub(memory_bytes);
+    }
 }
 
 /// One installed plugin. Manifest facts are immutable, so
@@ -232,39 +316,27 @@ fn install_plugin(
     granted: &[String],
 ) -> Result<PluginSummary, String> {
     let (root, manifest) = read_manifest(directory)?;
-    /* Compiling and instantiating runs unlocked: the
-     * registry lock is taken only to publish the result,
-     * where the duplicate and capacity checks are repeated
-     * against whatever installed in the meantime. */
-    let plugin = instantiate(&root, manifest, granted)?;
+    /* Duplicate, capacity, and aggregate-memory checks all
+     * run against the manifest, before instantiation, and
+     * reserve their slot: a refused plugin's start
+     * function never runs, and a concurrent install or
+     * enable counts this reservation instead of racing
+     * past the same check. Compiling and instantiating
+     * then runs unlocked. */
+    let name = manifest.name.clone();
+    let memory_bytes = manifest.limits.memory_bytes;
+    state.registry()?.reserve_install(&name, memory_bytes)?;
+    let plugin = match instantiate(&root, manifest, granted) {
+        Ok(plugin) => plugin,
+        Err(error) => {
+            if let Ok(mut registry) = state.registry() {
+                registry.release_install(&name, memory_bytes);
+            }
+            return Err(error);
+        }
+    };
     let mut registry = state.registry()?;
-    let duplicate = registry
-        .by_id
-        .values()
-        .any(|installed| installed.summary.name == plugin.manifest().name);
-    if duplicate {
-        return Err(format!(
-            "plugin {} is already installed",
-            plugin.manifest().name
-        ));
-    }
-    if registry.by_id.len() >= MAX_INSTALLED_PLUGINS {
-        return Err(format!(
-            "at most {MAX_INSTALLED_PLUGINS} plugins can be installed at once"
-        ));
-    }
-    let aggregate: usize = registry
-        .by_id
-        .values()
-        .filter(|entry| entry.plugin.is_some())
-        .map(|entry| entry.memory_bytes)
-        .sum();
-    if aggregate + plugin.manifest().limits.memory_bytes > MAX_AGGREGATE_MEMORY_BYTES {
-        return Err(format!(
-            "enabled plugins may declare at most {} MiB of memory in aggregate; disable one first",
-            MAX_AGGREGATE_MEMORY_BYTES / (1024 * 1024)
-        ));
-    }
+    registry.release_install(&name, memory_bytes);
     registry.next_id += 1;
     let id = registry.next_id;
     let result = summary(id, directory, granted, &plugin);
@@ -330,6 +402,112 @@ pub async fn plugin_list(state: State<'_, PluginState>) -> Result<Vec<PluginSumm
     .await
 }
 
+fn enable_plugin(state: &PluginState, id: u64) -> Result<PluginSummary, String> {
+    /* Claim the enable under the lock: a second enable
+     * is refused instead of instantiating a rival, and
+     * the generation tells this enable whether a
+     * disable landed while it was loading. */
+    let (directory, granted, name, generation) = {
+        let mut registry = state.registry()?;
+        let entry = registry
+            .by_id
+            .get_mut(&id)
+            .ok_or_else(|| format!("plugin {id} is not installed"))?;
+        if entry.plugin.is_some() {
+            return Ok(entry.summary.clone());
+        }
+        if entry.enabling {
+            return Err(format!(
+                "plugin {} is already being enabled",
+                entry.summary.name
+            ));
+        }
+        entry.enabling = true;
+        entry.generation += 1;
+        let claimed = (
+            entry.directory.clone(),
+            entry.granted.clone(),
+            entry.summary.name.clone(),
+            entry.generation,
+        );
+        drop(registry);
+        claimed
+    };
+    let loaded = load_for_enable(state, id, generation, &directory, &granted, &name);
+    let mut registry = state.registry()?;
+    /* The memory reservation is held until this lock
+     * publishes the entry, so no concurrent load can take
+     * the aggregate room in between. */
+    if let Ok((_, reserved)) = &loaded {
+        registry.release_memory(*reserved);
+    }
+    let Some(entry) = registry.by_id.get_mut(&id) else {
+        return Err(format!("plugin {id} is not installed"));
+    };
+    entry.enabling = false;
+    if entry.generation != generation || entry.plugin.is_some() {
+        /* A disable or uninstall won the race; the
+         * freshly loaded instance is dropped, never
+         * published over it. */
+        return Err(format!("plugin {name} was disabled while enabling"));
+    }
+    let (plugin, _) = loaded?;
+    entry.summary = summary(id, &directory, &granted, &plugin);
+    entry.memory_bytes = plugin.manifest().limits.memory_bytes;
+    entry.plugin = Some(Arc::new(Mutex::new(plugin)));
+    let summary = entry.summary.clone();
+    drop(registry);
+    Ok(summary)
+}
+
+/// Reads the manifest, reserves the declared memory
+/// against the aggregate cap, and only then instantiates:
+/// an enable refused for aggregate memory never runs the
+/// plugin's start function. On success the reservation
+/// stays held and its size is returned with the plugin;
+/// the caller releases it under the publish lock, where
+/// the entry itself starts counting. On failure the
+/// reservation is already released.
+fn load_for_enable(
+    state: &PluginState,
+    id: u64,
+    generation: u64,
+    directory: &str,
+    granted: &[String],
+    name: &str,
+) -> Result<(Plugin, usize), String> {
+    let (root, manifest) = read_manifest(directory)?;
+    if manifest.name != name {
+        return Err(format!(
+            "directory now holds plugin {}, not {name}; uninstall and install again",
+            manifest.name
+        ));
+    }
+    let memory_bytes = manifest.limits.memory_bytes;
+    {
+        let mut registry = state.registry()?;
+        /* A disable that landed while the manifest was
+         * being read wins before anything instantiates. */
+        let current = registry
+            .by_id
+            .get(&id)
+            .is_some_and(|entry| entry.generation == generation && entry.plugin.is_none());
+        if !current {
+            return Err(format!("plugin {name} was disabled while enabling"));
+        }
+        registry.reserve_memory(memory_bytes)?;
+    }
+    match instantiate(&root, manifest, granted) {
+        Ok(plugin) => Ok((plugin, memory_bytes)),
+        Err(error) => {
+            if let Ok(mut registry) = state.registry() {
+                registry.release_memory(memory_bytes);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Enables an installed plugin by reloading it from its
 /// directory with the grants chosen at install time. A
 /// plugin whose files changed since install loads the new
@@ -341,82 +519,7 @@ pub async fn plugin_enable(
     id: u64,
 ) -> Result<PluginSummary, String> {
     let state = state.inner().clone();
-    blocking(move || {
-        /* Claim the enable under the lock: a second enable
-         * is refused instead of instantiating a rival, and
-         * the generation tells this enable whether a
-         * disable landed while it was loading. */
-        let (directory, granted, name, generation) = {
-            let mut registry = state.registry()?;
-            let entry = registry
-                .by_id
-                .get_mut(&id)
-                .ok_or_else(|| format!("plugin {id} is not installed"))?;
-            if entry.plugin.is_some() {
-                let summary = entry.summary.clone();
-                drop(registry);
-                return Ok(summary);
-            }
-            if entry.enabling {
-                return Err(format!("plugin {} is already being enabled", entry.summary.name));
-            }
-            entry.enabling = true;
-            entry.generation += 1;
-            let found = (
-                entry.directory.clone(),
-                entry.granted.clone(),
-                entry.summary.name.clone(),
-                entry.generation,
-            );
-            drop(registry);
-            found
-        };
-        let loaded = (|| {
-            let (root, manifest) = read_manifest(&directory)?;
-            if manifest.name != name {
-                return Err(format!(
-                    "directory now holds plugin {}, not {name}; uninstall and install again",
-                    manifest.name
-                ));
-            }
-            instantiate(&root, manifest, &granted)
-        })();
-        let mut registry = state.registry()?;
-        let Some(entry) = registry.by_id.get_mut(&id) else {
-            return Err(format!("plugin {id} is not installed"));
-        };
-        entry.enabling = false;
-        if entry.generation != generation || entry.plugin.is_some() {
-            /* A disable or uninstall won the race; the
-             * freshly loaded instance is dropped, never
-             * published over it. */
-            return Err(format!("plugin {name} was disabled while enabling"));
-        }
-        let plugin = loaded?;
-        let aggregate: usize = registry
-            .by_id
-            .iter()
-            .filter(|(other, entry)| **other != id && entry.plugin.is_some())
-            .map(|(_, entry)| entry.memory_bytes)
-            .sum();
-        if aggregate + plugin.manifest().limits.memory_bytes > MAX_AGGREGATE_MEMORY_BYTES {
-            return Err(format!(
-                "enabled plugins may declare at most {} MiB of memory in aggregate; disable one first",
-                MAX_AGGREGATE_MEMORY_BYTES / (1024 * 1024)
-            ));
-        }
-        let entry = registry
-            .by_id
-            .get_mut(&id)
-            .ok_or_else(|| format!("plugin {id} is not installed"))?;
-        entry.summary = summary(id, &directory, &granted, &plugin);
-        entry.memory_bytes = plugin.manifest().limits.memory_bytes;
-        entry.plugin = Some(Arc::new(Mutex::new(plugin)));
-        let summary = entry.summary.clone();
-        drop(registry);
-        Ok(summary)
-    })
-    .await
+    blocking(move || enable_plugin(&state, id)).await
 }
 
 /// Disables an installed plugin, dropping its instance and
@@ -545,4 +648,128 @@ pub async fn plugin_call_text(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        enable_plugin, install_plugin, PluginState, Registry, MAX_AGGREGATE_MEMORY_BYTES,
+        MAX_INSTALLED_PLUGINS,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const MIB: usize = 1024 * 1024;
+    /// A module with no sections: loads, exports nothing.
+    const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+    /// A module whose start function spins forever: if it
+    /// is instantiated, loading ends in fuel exhaustion
+    /// rather than any refusal decided before it.
+    const SPINNING_START: &[u8] = &[
+        0, b'a', b's', b'm', 1, 0, 0, 0, // header
+        1, 4, 1, 0x60, 0, 0, // type: () -> ()
+        3, 2, 1, 0, // function of type 0
+        8, 1, 0, // start function 0
+        10, 9, 1, 7, 0, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b, // loop { br 0 }
+    ];
+
+    fn plugin_dir(name: &str, memory_mib: usize, wasm: &[u8]) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "palim-plugin-test-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"name":"{name}","version":"0.1.0","api":1,"entry":"plugin.wasm",
+                    "limits":{{"memory_bytes":{},"fuel_per_call":100000}}}}"#,
+                memory_mib * MIB
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("plugin.wasm"), wasm).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reservations_count_against_every_cap_until_released() {
+        let mut registry = Registry::default();
+        /* Aggregate: reservations alone can fill it. */
+        registry
+            .reserve_install("big", MAX_AGGREGATE_MEMORY_BYTES)
+            .unwrap();
+        assert!(registry.reserve_install("other", MIB).is_err());
+        assert!(registry.reserve_memory(MIB).is_err());
+        /* Duplicate: a reserved name is taken. */
+        assert!(registry.reserve_install("big", 0).is_err());
+        registry.release_install("big", MAX_AGGREGATE_MEMORY_BYTES);
+        registry.reserve_install("other", MIB).unwrap();
+        registry.release_install("other", MIB);
+
+        /* Capacity: reserved installs count as installed. */
+        for index in 0..MAX_INSTALLED_PLUGINS {
+            registry.reserve_install(&format!("p{index}"), 0).unwrap();
+        }
+        assert!(registry.reserve_install("one-too-many", 0).is_err());
+    }
+
+    #[test]
+    fn install_over_the_aggregate_cap_never_instantiates() {
+        let state = PluginState::default();
+        let mut dirs = Vec::new();
+        /* Four plugins at the 64 MiB per-plugin ceiling
+         * fill the 256 MiB aggregate exactly. */
+        for index in 0..4 {
+            let dir = plugin_dir(&format!("filler{index}"), 64, EMPTY_MODULE);
+            install_plugin(&state, dir.to_str().unwrap(), &[]).unwrap();
+            dirs.push(dir);
+        }
+        /* The fifth would exceed the aggregate. Its start
+         * function spins, so instantiating it would report
+         * fuel exhaustion; refused from the manifest, it
+         * reports the aggregate cap instead. */
+        let dir = plugin_dir("spinner", 64, SPINNING_START);
+        let error = install_plugin(&state, dir.to_str().unwrap(), &[])
+            .err()
+            .unwrap();
+        assert!(error.contains("aggregate"), "{error}");
+        dirs.push(dir);
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn enable_over_the_aggregate_cap_never_instantiates() {
+        let state = PluginState::default();
+        let mut dirs = Vec::new();
+        let spinner_dir = plugin_dir("spinner", 64, EMPTY_MODULE);
+        let spinner = install_plugin(&state, spinner_dir.to_str().unwrap(), &[]).unwrap();
+        dirs.push(spinner_dir.clone());
+        /* Disable it, then fill the aggregate with others. */
+        {
+            let mut registry = state.registry().unwrap();
+            let entry = registry.by_id.get_mut(&spinner.id).unwrap();
+            entry.plugin = None;
+            entry.summary.enabled = false;
+            drop(registry);
+        }
+        for index in 0..4 {
+            let dir = plugin_dir(&format!("filler{index}"), 64, EMPTY_MODULE);
+            install_plugin(&state, dir.to_str().unwrap(), &[]).unwrap();
+            dirs.push(dir);
+        }
+        /* Its files now spin in the start function; enabling
+         * over the aggregate cap must refuse before that
+         * function can run. */
+        std::fs::write(spinner_dir.join("plugin.wasm"), SPINNING_START).unwrap();
+        let error = enable_plugin(&state, spinner.id).err().unwrap();
+        assert!(error.contains("aggregate"), "{error}");
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }

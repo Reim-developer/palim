@@ -19,10 +19,13 @@ use crate::{PluginError, Result};
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     /// `palim.log(ptr, len) -> i32`: append a UTF-8 message
-    /// from guest memory to the host log buffer.
+    /// from guest memory to the host log buffer. Charged
+    /// against the call's fuel budget, sized to the claimed
+    /// message length, before the host copies anything.
     Log,
     /// `palim.clock_ms() -> i64`: monotonic milliseconds since
-    /// the plugin was loaded. Not wall-clock time.
+    /// the plugin was loaded. Not wall-clock time. Charged
+    /// a flat fuel cost per call.
     Clock,
 }
 

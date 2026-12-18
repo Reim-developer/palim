@@ -40,6 +40,29 @@ pub const MAX_LOG_MESSAGE_BYTES: usize = 4 * 1024;
 /// memory limit: a plugin with 64 MiB of memory still cannot
 /// make the host copy an unbounded result out of it.
 pub const MAX_PLUGIN_BYTES: usize = 1024 * 1024;
+/// Most sections one module may declare, custom sections
+/// included.
+///
+/// The module byte cap alone does not bound load work: an
+/// 8 MiB module of three-byte custom sections declares
+/// millions of sections for the parser to walk. Real
+/// modules declare a dozen known sections and a handful of
+/// custom ones.
+pub const MAX_SECTIONS: usize = 1_024;
+/// Most items one module may declare in total across its
+/// vector sections (types, imports, functions, tables,
+/// memories, globals, exports, elements, code, data).
+///
+/// Declared counts drive translation work and allocation
+/// before any fuel budget exists: a 4 MiB module declaring
+/// a million empty functions costs seconds and hundreds of
+/// megabytes to translate. The cap is checked from the
+/// section headers, before translation, and is generous
+/// for an editor extension: a function counts twice (its
+/// function-section and code-section entries), so this
+/// still admits on the order of a hundred thousand
+/// functions.
+pub const MAX_DECLARED_ITEMS: u64 = 200_000;
 
 /// Effective limits for one plugin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

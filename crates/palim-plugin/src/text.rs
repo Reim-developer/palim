@@ -14,6 +14,10 @@
 //!   buffer the host or the function allocated. When exported,
 //!   the host calls it for both buffers before returning.
 //!
+//! Empty output is `out_len = 0` with any `out_ptr`,
+//! including the allocator's -1 refusal spelling; there is
+//! nothing to read or free.
+//!
 //! Nothing here is ambient: the host writes only into memory
 //! the plugin allocated for this call, reads only the range
 //! the plugin returned, and bounds both directions by
@@ -83,7 +87,23 @@ impl Plugin {
             0
         } else {
             let ptr = call_alloc(self, parts.alloc, input_len)?;
-            write_guest(self, parts.memory, ptr, input)?;
+            if let Err(error) = write_guest(self, parts.memory, ptr, input) {
+                /* The allocator handed back a range the host
+                 * cannot write (out of bounds, or past the
+                 * memory's current size): release it before
+                 * returning, or every failed call leaks one
+                 * guest allocation. The write error is the
+                 * one reported; a free that also traps does
+                 * not mask it. */
+                if let Some(free) = &parts.free {
+                    let _ = free.call(
+                        &mut self.store,
+                        &[Val::I32(ptr), Val::I32(input_len)],
+                        &mut [],
+                    );
+                }
+                return Err(error);
+            }
             ptr
         };
 
@@ -217,7 +237,12 @@ fn call_packed(plugin: &mut Plugin, function: Func, ptr: i32, len: i32) -> Resul
 /// Reads the packed output range, returning it with the bytes
 /// so the caller can free exactly that range.
 fn read_packed(plugin: &Plugin, memory: Memory, packed: i64) -> Result<((i32, i32), Vec<u8>)> {
-    let packed = u64::try_from(packed).map_err(|_| out_of_bounds())?;
+    /* The packed range is two unsigned halves, not a signed
+     * quantity: bit-cast, never range-check. A plugin
+     * spelling empty output as (ptr = -1, len = 0) packs a
+     * negative i64, and rejecting it would contradict the
+     * empty-output rule below. */
+    let packed = u64::from_ne_bytes(packed.to_ne_bytes());
     let ptr = u32::try_from(packed >> 32).map_err(|_| out_of_bounds())?;
     let len = u32::try_from(packed & 0xffff_ffff).map_err(|_| out_of_bounds())?;
     /* Empty output may carry any pointer, including the
@@ -263,8 +288,11 @@ fn free_buffers(
     }
     if let Some(((ptr, len), _)) = output {
         /* An in-place transform returns its input buffer;
-         * freeing it twice would corrupt the guest heap. */
-        if (*ptr, *len) != (input_ptr, input_len) {
+         * freeing it twice would corrupt the guest heap.
+         * An empty output owns no buffer: its range is the
+         * (0, 0) placeholder, and freeing that would hand
+         * the guest allocator a pointer it never issued. */
+        if *len > 0 && (*ptr, *len) != (input_ptr, input_len) {
             ranges.push((*ptr, *len));
         }
     }
