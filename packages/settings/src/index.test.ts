@@ -214,6 +214,22 @@ describe("parseSettings", () => {
     );
   });
 
+  it("caps diagnostics when the root is not an object", () => {
+    /* Regression: parse diagnostics already at the cap plus
+     * the root diagnostic returned MAX_DIAGNOSTICS + 1. The
+     * summary count must stay exact across both stages:
+     * 600 duplicate warnings and the root error, 499 shown. */
+    const duplicates = Array.from({ length: 601 }, () => '"a": 1').join(",");
+    const parsed = parseSettings(`[{${duplicates}}]`);
+    expect(parsed.diagnostics).toHaveLength(MAX_DIAGNOSTICS);
+    expect(parsed.diagnostics[0]?.message).toContain(
+      "Settings must be an object",
+    );
+    expect(parsed.diagnostics[MAX_DIAGNOSTICS - 1]?.message).toBe(
+      `Too many diagnostics; ${601 - (MAX_DIAGNOSTICS - 1)} more are not shown`,
+    );
+  });
+
   it("counts columns in code points after astral characters", () => {
     const parsed = parseSettings(
       '{ "editor": { "tabSize": 2 }, "note\u{1f600}": 1 }',

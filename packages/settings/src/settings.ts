@@ -687,7 +687,17 @@ export function parseSettings(
         root.end,
       ),
     );
-    return { editor: {}, terminal: {}, keyBindings: [], diagnostics, validSyntax: true };
+    diagnostics.sort((a, b) => a.start - b.start);
+    return {
+      editor: {},
+      terminal: {},
+      keyBindings: [],
+      /* Capped like every other return: the parse diagnostics
+       * may already fill the cap, and the root diagnostic must
+       * not become the five hundred and first. */
+      diagnostics: capDiagnostics(diagnostics),
+      validSyntax: true,
+    };
   }
   let editor: Partial<EditorSettings> = {};
   let terminal: Partial<TerminalSettings> = {};

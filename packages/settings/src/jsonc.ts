@@ -27,6 +27,11 @@ export interface Diagnostic {
   endLine: number;
   endColumn: number;
   suggestion?: string;
+  /** Set only on the cap summary: how many diagnostics it
+   * stands for, so capping an already capped list again (after
+   * validation added its own) keeps the omitted count exact
+   * instead of counting the summary as one diagnostic. */
+  omittedCount?: number;
 }
 
 export type JsonKind = "object" | "array" | "string" | "number" | "boolean" | "null";
@@ -132,24 +137,43 @@ export const MAX_DIAGNOSTICS = 500;
 /** Caps a diagnostic list at {@link MAX_DIAGNOSTICS}, replacing
  * the omitted tail with one summary at the first omitted
  * position. The summary is an error when any omitted
- * diagnostic is. */
+ * diagnostic is. Capping is idempotent and exact on an
+ * already capped list: a prior summary is never shown as a
+ * diagnostic of its own, and the diagnostics it stands for
+ * stay counted, so validation diagnostics added after parsing
+ * cannot push the list past the cap or shrink the count. */
 export function capDiagnostics(diagnostics: Diagnostic[]): Diagnostic[] {
-  if (diagnostics.length <= MAX_DIAGNOSTICS) return diagnostics;
-  const omitted = diagnostics.slice(MAX_DIAGNOSTICS - 1);
-  const first = omitted[0] as Diagnostic;
+  const total = diagnostics.reduce(
+    (sum, diagnostic) => sum + (diagnostic.omittedCount ?? 1),
+    0,
+  );
+  if (total <= MAX_DIAGNOSTICS) return diagnostics;
+  const real = diagnostics.filter(
+    (diagnostic) => diagnostic.omittedCount === undefined,
+  );
+  const priorSummaries = diagnostics.filter(
+    (diagnostic) => diagnostic.omittedCount !== undefined,
+  );
+  const shown = real.slice(0, MAX_DIAGNOSTICS - 1);
+  const omitted = real.slice(MAX_DIAGNOSTICS - 1);
+  const omittedCount = total - shown.length;
+  const first = omitted[0] ?? (priorSummaries[0] as Diagnostic);
   const summary: Diagnostic = {
-    severity: omitted.some((diagnostic) => diagnostic.severity === "error")
-      ? "error"
-      : "warning",
-    message: `Too many diagnostics; ${omitted.length} more are not shown`,
+    severity:
+      omitted.some((diagnostic) => diagnostic.severity === "error") ||
+      priorSummaries.some((diagnostic) => diagnostic.severity === "error")
+        ? "error"
+        : "warning",
+    message: `Too many diagnostics; ${omittedCount} more are not shown`,
     start: first.start,
     end: first.end,
     line: first.line,
     column: first.column,
     endLine: first.endLine,
     endColumn: first.endColumn,
+    omittedCount,
   };
-  return [...diagnostics.slice(0, MAX_DIAGNOSTICS - 1), summary];
+  return [...shown, summary];
 }
 
 /** A diagnostic factory for one document. The line and
