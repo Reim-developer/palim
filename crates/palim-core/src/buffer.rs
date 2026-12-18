@@ -226,7 +226,7 @@ impl PieceTable {
 
     /// Number of pieces; grows with edits, not with document size.
     #[must_use]
-    pub fn piece_count(&self) -> usize {
+    pub const fn piece_count(&self) -> usize {
         self.pieces.len()
     }
 
@@ -572,25 +572,25 @@ impl PieceTable {
 
     /// Whether an undo step is available.
     #[must_use]
-    pub fn can_undo(&self) -> bool {
+    pub const fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
     /// Whether a redo step is available.
     #[must_use]
-    pub fn can_redo(&self) -> bool {
+    pub const fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
 
     /// Number of undo steps currently available.
     #[must_use]
-    pub fn undo_depth(&self) -> usize {
+    pub const fn undo_depth(&self) -> usize {
         self.undo_stack.len()
     }
 
     /// Number of redo steps currently available.
     #[must_use]
-    pub fn redo_depth(&self) -> usize {
+    pub const fn redo_depth(&self) -> usize {
         self.redo_stack.len()
     }
 
