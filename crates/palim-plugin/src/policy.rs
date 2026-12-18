@@ -34,6 +34,12 @@ pub const MAX_LOG_BYTES: usize = 64 * 1024;
 pub const MAX_LOG_MESSAGES: usize = 1024;
 /// Longest single log message accepted from guest memory.
 pub const MAX_LOG_MESSAGE_BYTES: usize = 4 * 1024;
+/// Most bytes in one text-convention call, each direction.
+///
+/// The cap is independent of the
+/// memory limit: a plugin with 64 MiB of memory still cannot
+/// make the host copy an unbounded result out of it.
+pub const MAX_PLUGIN_BYTES: usize = 1024 * 1024;
 
 /// Effective limits for one plugin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

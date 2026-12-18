@@ -12,7 +12,6 @@
 
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
 use wasmi::core::ValType;
 use wasmi::{
     Caller, Config, Engine, Extern, ExternType, Linker, Module, StackLimits, Store, StoreLimits,
@@ -22,78 +21,14 @@ use wasmi::{
 use crate::capability::{Capability, CapabilitySet};
 use crate::manifest::Manifest;
 use crate::policy::{MAX_LOG_BYTES, MAX_LOG_MESSAGES, MAX_LOG_MESSAGE_BYTES, MAX_MODULE_BYTES};
+use crate::value::PluginValue;
 use crate::{PluginError, Result};
 
 /// Host import module name for capability functions.
 pub const HOST_MODULE: &str = "palim";
 
-/// A scalar value passed to or returned from a plugin export.
-/// Reference and vector types are deliberately not part of
-/// the host ABI.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PluginValue {
-    /// 32-bit integer.
-    I32 {
-        /// The value.
-        value: i32,
-    },
-    /// 64-bit integer.
-    I64 {
-        /// The value.
-        value: i64,
-    },
-    /// 32-bit float.
-    F32 {
-        /// The value.
-        value: f32,
-    },
-    /// 64-bit float.
-    F64 {
-        /// The value.
-        value: f64,
-    },
-}
-
-impl PluginValue {
-    fn to_val(self) -> Val {
-        match self {
-            Self::I32 { value } => Val::I32(value),
-            Self::I64 { value } => Val::I64(value),
-            Self::F32 { value } => Val::F32(value.into()),
-            Self::F64 { value } => Val::F64(value.into()),
-        }
-    }
-
-    fn from_val(value: &Val) -> Result<Self> {
-        match value {
-            Val::I32(value) => Ok(Self::I32 { value: *value }),
-            Val::I64(value) => Ok(Self::I64 { value: *value }),
-            Val::F32(value) => Ok(Self::F32 {
-                value: f32::from(*value),
-            }),
-            Val::F64(value) => Ok(Self::F64 {
-                value: f64::from(*value),
-            }),
-            _ => Err(PluginError::InvalidCall(
-                "plugin returned a non-scalar value".to_owned(),
-            )),
-        }
-    }
-
-    const fn matches(self, ty: ValType) -> bool {
-        matches!(
-            (self, ty),
-            (Self::I32 { .. }, ValType::I32)
-                | (Self::I64 { .. }, ValType::I64)
-                | (Self::F32 { .. }, ValType::F32)
-                | (Self::F64 { .. }, ValType::F64)
-        )
-    }
-}
-
 /// Host-side state reachable from capability functions.
-struct HostState {
+pub struct HostState {
     limits: StoreLimits,
     log: Vec<String>,
     log_bytes: usize,
@@ -103,11 +38,11 @@ struct HostState {
 
 /// One loaded, instantiated plugin.
 pub struct Plugin {
-    manifest: Manifest,
-    granted: CapabilitySet,
-    store: Store<HostState>,
-    instance: wasmi::Instance,
-    exports: Vec<String>,
+    pub(crate) manifest: Manifest,
+    pub(crate) granted: CapabilitySet,
+    pub(crate) store: Store<HostState>,
+    pub(crate) instance: wasmi::Instance,
+    pub(crate) exports: Vec<String>,
 }
 
 impl Plugin {
@@ -249,12 +184,19 @@ impl Plugin {
         }
         let inputs: Vec<Val> = args.iter().map(|arg| arg.to_val()).collect();
         let mut outputs = vec![Val::I32(0); ty.results().len()];
-        self.store
-            .set_fuel(self.manifest.limits.fuel_per_call)
-            .map_err(|error| PluginError::Trap(error.to_string()))?;
+        self.refuel()?;
         func.call(&mut self.store, &inputs, &mut outputs)
             .map_err(|error| map_trap(&error))?;
         outputs.iter().map(PluginValue::from_val).collect()
+    }
+
+    /// Grants one fresh fuel budget. Scalar calls refuel
+    /// once; the text convention refuels once for its whole
+    /// allocate-call-free sequence.
+    pub(crate) fn refuel(&mut self) -> Result<()> {
+        self.store
+            .set_fuel(self.manifest.limits.fuel_per_call)
+            .map_err(|error| PluginError::Trap(error.to_string()))
     }
 
     /// Drains log messages written through the `log`
@@ -386,7 +328,7 @@ fn host_log(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
     0
 }
 
-fn map_trap(error: &wasmi::Error) -> PluginError {
+pub fn map_trap(error: &wasmi::Error) -> PluginError {
     if error.as_trap_code() == Some(wasmi::core::TrapCode::OutOfFuel) {
         PluginError::FuelExhausted
     } else {

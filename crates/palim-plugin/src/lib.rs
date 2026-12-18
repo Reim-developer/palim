@@ -11,20 +11,27 @@
 //! and signature before instantiation. Memory, table size,
 //! stack, module size, and per-call fuel are all bounded,
 //! and a manifest may only tighten those bounds within hard
-//! ceilings.
+//! ceilings. Scalar calls carry scalars; byte and text
+//! payloads use the bounded guest-memory convention of
+//! [`Plugin::call_text`], with an explicit guest allocator
+//! and a hard cap in each direction.
 
 mod capability;
 mod error;
 mod host;
 mod manifest;
 mod policy;
+mod text;
+mod value;
 
 pub use capability::{Capability, CapabilitySet};
 pub use error::{PluginError, Result};
-pub use host::{Plugin, PluginValue, HOST_MODULE};
+pub use host::{Plugin, HOST_MODULE};
 pub use manifest::{Manifest, SUPPORTED_API};
 pub use policy::{
     LimitOverrides, Limits, DEFAULT_FUEL_PER_CALL, DEFAULT_MEMORY_BYTES, MAX_FUEL_PER_CALL,
     MAX_LOG_BYTES, MAX_LOG_MESSAGES, MAX_LOG_MESSAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_BYTES,
-    MAX_MODULE_BYTES,
+    MAX_MODULE_BYTES, MAX_PLUGIN_BYTES,
 };
+pub use text::{ALLOC_EXPORT, FREE_EXPORT};
+pub use value::PluginValue;
