@@ -3,20 +3,41 @@ use super::manager::LspManager;
 use super::types::Snapshot;
 use std::time::Duration;
 
-/// Real-server round trip, opt-in because it needs the
-/// servers installed: set `PALIM_PYRIGHT_LANGSERVER` and
-/// `PALIM_VTSLS` to their binaries and run with
-/// `--ignored`.
-#[test]
-#[ignore = "needs pyright-langserver and vtsls installed"]
-#[allow(clippy::too_many_lines)] // One end-to-end scenario per server.
-fn real_servers_answer() {
-    let root = std::env::temp_dir().join(format!("palim-lsp-test-{}", std::process::id()));
+/// Whether a server binary is discoverable the same way
+/// the manager discovers it: the env override when set,
+/// else the binary name on PATH.
+fn server_available(env_override: &str, binary: &str) -> bool {
+    if let Ok(path) = std::env::var(env_override) {
+        return std::path::Path::new(&path).is_file();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
+}
+
+/// Scratch project root for one server scenario.
+fn scratch_root(tag: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("palim-lsp-test-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
     std::fs::write(root.join("package.json"), "{ \"name\": \"demo\" }").unwrap();
+    root
+}
 
+/// Real Pyright round trip. Runs in the normal gate
+/// wherever the server is installed; skips with a message
+/// where it is not, so the gate never silently pretends
+/// the live path was exercised.
+#[test]
+#[allow(clippy::too_many_lines)] // One end-to-end scenario.
+fn real_pyright_answers() {
+    if !server_available("PALIM_PYRIGHT_LANGSERVER", "pyright-langserver") {
+        eprintln!("skipping real_pyright_answers: pyright-langserver not found");
+        return;
+    }
+    let root = scratch_root("pyright");
     let manager = LspManager::default();
     let python_path = root.join("main.py");
     let python_text = "def greet(name: str) -> str:\n    return f\"hi {name}\"\n\n\nmessage = greet(\"palim\")\nbad = undefined_name\nxs = [1, 2]\nxs.\n";
@@ -103,6 +124,20 @@ fn real_servers_answer() {
         "pyright completion missing append"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Real vtsls round trip, with the same discovery rule as
+/// the Pyright scenario.
+#[test]
+#[allow(clippy::too_many_lines)] // One end-to-end scenario.
+fn real_vtsls_answers() {
+    if !server_available("PALIM_VTSLS", "vtsls") {
+        eprintln!("skipping real_vtsls_answers: vtsls not found");
+        return;
+    }
+    let root = scratch_root("vtsls");
+    let manager = LspManager::default();
     let ts_path = root.join("main.ts");
     let ts_text = "function greet(name: string): string {\n  return `hi ${name}`;\n}\nconst message: number = greet(\"palim\");\nconst xs = [1, 2];\nxs.\n";
     std::fs::write(&ts_path, ts_text).unwrap();
