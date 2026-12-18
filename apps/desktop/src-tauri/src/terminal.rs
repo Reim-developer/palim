@@ -29,7 +29,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -76,9 +76,10 @@ const EXIT_GRACE: Duration = Duration::from_millis(500);
 /// Quiet period required before the exit is reported while a
 /// grandchild holds the pseudo-terminal open.
 const EXIT_IDLE: Duration = Duration::from_millis(100);
-/// Longest exit delivery waits on a grandchild that keeps
-/// writing; the exit is then reported and later output still
-/// follows it.
+/// Longest exit delivery waits, whether on a grandchild that
+/// keeps writing or on a consumer that has not acknowledged
+/// buffered output; the exit is then reported and later
+/// output still follows it.
 const EXIT_MAX_WAIT: Duration = Duration::from_secs(2);
 /// Grace between `SIGHUP` and `SIGKILL` for a process group.
 #[cfg(unix)]
@@ -304,26 +305,82 @@ pub enum TerminalEvent {
 /// Receives session events on delivery threads.
 pub type EventSink = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
 
+/// Wakes the delivery thread when anything it waits on
+/// changes: a chunk, the exit, an acknowledgement, or
+/// cancellation. The generation counter makes a wakeup
+/// impossible to miss between checking state and waiting, so
+/// delivery blocks on a condition variable instead of
+/// polling.
+struct Wake {
+    generation: Mutex<u64>,
+    condvar: Condvar,
+}
+
+impl Wake {
+    const fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        if let Ok(mut generation) = self.generation.lock() {
+            *generation = generation.wrapping_add(1);
+        }
+        self.condvar.notify_all();
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.lock().map_or(0, |generation| *generation)
+    }
+
+    /// Waits until the generation moves past `seen` or
+    /// `timeout` passes, whichever comes first.
+    fn wait_since(&self, seen: u64, timeout: Duration) {
+        let Ok(generation) = self.generation.lock() else {
+            std::thread::sleep(timeout);
+            return;
+        };
+        if *generation != seen {
+            return;
+        }
+        let _ = self.condvar.wait_timeout(generation, timeout);
+    }
+}
+
 /// State shared between the registry and a session's threads.
 /// Acknowledgements and cancellation are atomics so neither
 /// side ever waits on the registry lock.
 struct SessionShared {
     acknowledged_seq: AtomicU64,
+    /// Highest sequence delivery has sent. Acknowledgements
+    /// clamp to it, so acknowledging output that was never
+    /// sent cannot open the window for future output.
+    sent_seq: AtomicU64,
     cancelled: AtomicBool,
     exit: Mutex<Option<ExitInfo>>,
+    wake: Wake,
 }
 
 impl SessionShared {
     const fn new() -> Self {
         Self {
             acknowledged_seq: AtomicU64::new(0),
+            sent_seq: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             exit: Mutex::new(None),
+            wake: Wake::new(),
         }
     }
 
     fn exited(&self) -> bool {
         self.exit.lock().is_ok_and(|exit| exit.is_some())
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wake.notify();
     }
 }
 
@@ -465,8 +522,10 @@ enum ReaderEvent {
 /// block the producing program: backpressure instead of an
 /// unbounded queue in either process. The exit is reported
 /// only after buffered output has been delivered and
-/// acknowledged; output a grandchild writes afterwards is
-/// still delivered, after the exit.
+/// acknowledged, but never longer than `EXIT_MAX_WAIT` even
+/// when the consumer is slow; output a grandchild writes
+/// afterwards is still delivered, after the exit. Delivery
+/// blocks on a condition variable between events.
 fn stream_session(
     id: u64,
     reader: Box<dyn Read + Send>,
@@ -478,6 +537,7 @@ fn stream_session(
         sync_channel(OUTPUT_QUEUE_CHUNKS);
     let (exit_sender, exit_receiver) = channel::<ExitInfo>();
 
+    let reader_shared = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
@@ -489,12 +549,15 @@ fn stream_session(
                         .send(ReaderEvent::Chunk(buffer[..count].to_vec()))
                         .is_err()
                     {
+                        reader_shared.wake.notify();
                         return;
                     }
+                    reader_shared.wake.notify();
                 }
             }
         }
         let _ = chunk_sender.send(ReaderEvent::End);
+        reader_shared.wake.notify();
     });
 
     let waiter_shared = Arc::clone(&shared);
@@ -521,6 +584,7 @@ fn stream_session(
             *slot = Some(exit.clone());
         }
         let _ = exit_sender.send(exit);
+        waiter_shared.wake.notify();
     });
 
     std::thread::spawn(move || {
@@ -530,7 +594,8 @@ fn stream_session(
 
 /// Delivery half of [`stream_session`]: sends output within
 /// the acknowledgement window and reports the exit after
-/// buffered output, as documented there.
+/// buffered output, bounded by `EXIT_MAX_WAIT`, as documented
+/// there.
 fn deliver_session(
     id: u64,
     chunk_receiver: &Receiver<ReaderEvent>,
@@ -550,6 +615,7 @@ fn deliver_session(
         if shared.cancelled.load(Ordering::Acquire) {
             return;
         }
+        let seen = shared.wake.generation();
         let mut progressed = false;
         if exit.is_none() {
             match exit_receiver.try_recv() {
@@ -599,17 +665,23 @@ fn deliver_session(
             let seq = next_seq;
             next_seq += 1;
             sent_seq = seq;
+            /* Publish before sending, so an acknowledgement
+             * for this chunk never clamps below it. */
+            shared.sent_seq.store(seq, Ordering::Release);
             unacknowledged_now += 1;
             progressed = true;
             sink(TerminalEvent::Output { id, seq, data });
         }
         let drained = pending.is_empty() && unacknowledged_now == 0;
-        if !exit_sent && drained {
+        if !exit_sent {
             if let (Some(info), Some(since)) = (&exit, exit_at) {
                 let now = Instant::now();
                 let grace_done = now >= since + EXIT_GRACE && now >= last_chunk_at + EXIT_IDLE;
+                /* The maximum wait bounds a slow consumer too:
+                 * unacknowledged output delays the exit only
+                 * this long, and the output still follows. */
                 let waited_long_enough = now >= since + EXIT_MAX_WAIT;
-                if reader_ended || grace_done || waited_long_enough {
+                if (drained && (reader_ended || grace_done)) || waited_long_enough {
                     sink(TerminalEvent::Exit {
                         id,
                         exit: info.clone(),
@@ -623,7 +695,23 @@ fn deliver_session(
             return;
         }
         if !progressed {
-            std::thread::sleep(Duration::from_millis(2));
+            /* Block until a chunk, the exit, an
+             * acknowledgement, or cancellation wakes delivery,
+             * or the next exit deadline arrives. The cap is a
+             * safety net, not the mechanism. */
+            let mut wait = Duration::from_millis(250);
+            if !exit_sent {
+                if let Some(since) = exit_at {
+                    let now = Instant::now();
+                    let max_wait = (since + EXIT_MAX_WAIT).saturating_duration_since(now);
+                    wait = wait.min(max_wait);
+                    if drained {
+                        let grace_at = (since + EXIT_GRACE).max(last_chunk_at + EXIT_IDLE);
+                        wait = wait.min(grace_at.saturating_duration_since(now));
+                    }
+                }
+            }
+            shared.wake.wait_since(seen, wait);
         }
     }
 }
@@ -728,7 +816,7 @@ fn signal_session(leader: u32, signal: i32) {
 /// already have exited while a grandchild still runs in its
 /// session or job; closing the tab ends the grandchild too.
 fn terminate_session(session: &Session) {
-    session.shared.cancelled.store(true, Ordering::Release);
+    session.shared.cancel();
     #[cfg(windows)]
     if let Some(job) = &session.job {
         job.terminate();
@@ -923,16 +1011,21 @@ impl TerminalManager {
     }
 
     /// Acknowledges output chunks up to `seq` as processed by
-    /// the interface, opening the delivery window. An
-    /// acknowledgement for a closed session is a no-op: it
-    /// races legitimately with closing the tab.
+    /// the interface, opening the delivery window. The
+    /// acknowledgement clamps to the highest sequence actually
+    /// sent, so acknowledging future output cannot open the
+    /// window in advance. An acknowledgement for a closed
+    /// session is a no-op: it races legitimately with closing
+    /// the tab.
     pub fn acknowledge(&self, id: u64, seq: u64) {
         if let Ok(registry) = self.registry.lock() {
             if let Some(session) = registry.sessions.get(&id) {
+                let sent = session.shared.sent_seq.load(Ordering::Acquire);
                 session
                     .shared
                     .acknowledged_seq
-                    .fetch_max(seq, Ordering::AcqRel);
+                    .fetch_max(seq.min(sent), Ordering::AcqRel);
+                session.shared.wake.notify();
             }
         }
     }
@@ -989,7 +1082,7 @@ impl TerminalManager {
             return;
         }
         for session in &sessions {
-            session.shared.cancelled.store(true, Ordering::Release);
+            session.shared.cancel();
             #[cfg(windows)]
             if let Some(job) = &session.job {
                 job.terminate();
@@ -1396,7 +1489,7 @@ mod tests {
         manager
             .write(
                 info.id,
-                "head -c 262144 /dev/zero | tr '\\0' 'y'; printf '\\nslow-done\\n'\nexit 9\n",
+                "head -c 262144 /dev/zero | tr '\\0' 'y'; printf '\\nslow-''done\\n'\nexit 9\n",
             )
             .unwrap();
         /* Receive exactly one window without acknowledging:
@@ -1448,6 +1541,125 @@ mod tests {
             }
         }
         assert!(total >= 262_144, "total: {total}");
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_is_reported_to_a_slow_consumer_within_the_max_wait() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(
+                info.id,
+                "head -c 262144 /dev/zero | tr '\\0' 'y'; printf '\\nslow-''done\\n'\nexit 7\n",
+            )
+            .unwrap();
+        /* Take one window and acknowledge nothing. The exit
+         * must still arrive within the maximum wait instead
+         * of waiting for acknowledgements that may never come;
+         * the buffered output follows once acknowledged. */
+        let mut held: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut exit_seen = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while exit_seen.is_none() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "exit never reached a slow consumer");
+            match receiver.recv_timeout(remaining) {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    held.push((seq, data));
+                }
+                Ok(TerminalEvent::Exit { id, exit }) if id == info.id => {
+                    exit_seen = Some(exit);
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
+        assert_eq!(exit_seen.map(|exit| exit.code), Some(Some(7)));
+        assert_eq!(held.len() as u64, OUTPUT_WINDOW_CHUNKS);
+        let mut total: usize = held.iter().map(|(_, data)| data.len()).sum();
+        let mut saw_done = held
+            .iter()
+            .any(|(_, data)| String::from_utf8_lossy(data).contains("slow-done"));
+        for (seq, _) in &held {
+            manager.acknowledge(info.id, *seq);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !saw_done || total < 262_144 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "buffered output never followed");
+            match receiver.recv_timeout(remaining) {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    manager.acknowledge(id, seq);
+                    total += data.len();
+                    if String::from_utf8_lossy(&data).contains("slow-done") {
+                        saw_done = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
+        assert!(total >= 262_144, "total: {total}");
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acknowledging_unsent_output_does_not_open_the_window() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        /* Acknowledge far past anything sent, before and during
+         * the burst. The window must still pause delivery. */
+        manager.acknowledge(info.id, u64::MAX);
+        manager
+            .write(
+                info.id,
+                "head -c 262144 /dev/zero | tr '\\0' 'y'; printf '\\nclamp-''done\\n'\nexit 0\n",
+            )
+            .unwrap();
+        /* Collect until delivery pauses. The early
+         * acknowledgement clamped to whatever prompt output
+         * had been sent, so at most one window past that may
+         * arrive; the burst is far larger. */
+        let mut window_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    window_chunks.push((seq, data));
+                    assert!(
+                        (window_chunks.len() as u64) <= OUTPUT_WINDOW_CHUNKS + 1,
+                        "an acknowledgement of unsent output opened the window"
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(!window_chunks.is_empty());
+        for (seq, _) in &window_chunks {
+            manager.acknowledge(info.id, *seq);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out draining clamped output");
+            match receiver.recv_timeout(remaining) {
+                Ok(TerminalEvent::Output { id, seq, .. }) if id == info.id => {
+                    manager.acknowledge(id, seq);
+                }
+                Ok(TerminalEvent::Exit { id, .. }) if id == info.id => break,
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
         manager.close(info.id).unwrap();
     }
 
