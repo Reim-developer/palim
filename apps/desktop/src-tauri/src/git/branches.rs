@@ -8,10 +8,10 @@
 
 use std::path::Path;
 
-use git2::{BranchType, Repository};
+use git2::BranchType;
 use serde::Serialize;
 
-use super::open;
+use super::repository_at;
 use super::status::{operation_name, short_id};
 
 /// Most branches returned in one listing.
@@ -30,6 +30,11 @@ pub struct GitBranch {
     pub upstream: Option<String>,
     /// Short id of the branch tip.
     pub tip: String,
+    /// Whether the tip is merged into HEAD. Deleting an
+    /// unmerged branch loses its commits, so the panel
+    /// warns and the backend refuses without explicit
+    /// confirmation.
+    pub merged: bool,
 }
 
 /// Branch listing outcome.
@@ -37,10 +42,6 @@ pub struct GitBranch {
 pub struct GitBranches {
     pub branches: Vec<GitBranch>,
     pub truncated: bool,
-}
-
-fn repository_at(root: &Path) -> Result<Repository, String> {
-    open(root)?.ok_or_else(|| "This folder is not in a Git repository".to_owned())
 }
 
 pub(super) fn validate_branch_name(name: &str) -> Result<(), String> {
@@ -83,12 +84,23 @@ pub fn branches(root: &Path) -> Result<GitBranches, String> {
             } else {
                 None
             };
+            let tip_id = branch.get().target();
+            let merged = match (tip_id, repository.head().ok().and_then(|h| h.target())) {
+                (Some(tip), Some(head)) => {
+                    tip == head
+                        || repository
+                            .merge_base(tip, head)
+                            .is_ok_and(|base| base == tip)
+                }
+                _ => false,
+            };
             result.push(GitBranch {
                 name,
                 remote: kind == BranchType::Remote,
                 current: branch.is_head(),
                 upstream,
-                tip: branch.get().target().map_or_else(String::new, short_id),
+                tip: tip_id.map_or_else(String::new, short_id),
+                merged,
             });
         }
     }
@@ -123,7 +135,24 @@ pub fn create_branch(root: &Path, name: &str, checkout: bool) -> Result<GitBranc
     let tip = short_id(head.id());
     drop(branch);
     if checkout {
-        switch_branch(root, name)?;
+        if let Err(error) = switch_branch(root, name) {
+            /* Create-and-checkout is one action: a failed
+             * checkout removes the branch it just created
+             * instead of leaving a partial result the user
+             * did not ask for. */
+            let removed = repository_at(root).and_then(|repository| {
+                let mut branch = repository
+                    .find_branch(name, BranchType::Local)
+                    .map_err(|e| e.message().to_owned())?;
+                branch.delete().map_err(|e| e.message().to_owned())
+            });
+            return Err(match removed {
+                Ok(()) => format!("{error}; branch {name} was not kept"),
+                Err(remove_error) => {
+                    format!("{error}; branch {name} was created but could not be removed: {remove_error}")
+                }
+            });
+        }
     }
     Ok(GitBranch {
         name: name.to_owned(),
@@ -131,6 +160,7 @@ pub fn create_branch(root: &Path, name: &str, checkout: bool) -> Result<GitBranc
         current: checkout,
         upstream: None,
         tip,
+        merged: true,
     })
 }
 
@@ -178,8 +208,10 @@ pub fn switch_branch(root: &Path, name: &str) -> Result<(), String> {
 /// Deletes a local branch. The current branch and
 /// remote-tracking branches are refused; deleting a remote
 /// branch is a push with a delete refspec, which this panel
-/// does not offer implicitly.
-pub fn delete_branch(root: &Path, name: &str) -> Result<(), String> {
+/// does not offer implicitly. A branch whose tip is not
+/// merged into HEAD is refused unless `force_unmerged`
+/// confirms losing its commits.
+pub fn delete_branch(root: &Path, name: &str, force_unmerged: bool) -> Result<(), String> {
     validate_branch_name(name)?;
     let repository = repository_at(root)?;
     let mut branch = repository
@@ -187,6 +219,25 @@ pub fn delete_branch(root: &Path, name: &str) -> Result<(), String> {
         .map_err(|_| format!("Branch {name} does not exist"))?;
     if branch.is_head() {
         return Err(format!("{name} is the current branch"));
+    }
+    if !force_unmerged {
+        let merged = match (
+            branch.get().target(),
+            repository.head().ok().and_then(|head| head.target()),
+        ) {
+            (Some(tip), Some(head)) => {
+                tip == head
+                    || repository
+                        .merge_base(tip, head)
+                        .is_ok_and(|base| base == tip)
+            }
+            _ => false,
+        };
+        if !merged {
+            return Err(format!(
+                "Branch {name} has commits not merged into the current branch; deleting it loses them"
+            ));
+        }
     }
     branch.delete().map_err(|error| error.message().to_owned())
 }

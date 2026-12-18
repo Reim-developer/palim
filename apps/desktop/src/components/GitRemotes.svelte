@@ -143,15 +143,11 @@
         onkeydown={(event) => event.stopPropagation()}
       />
     {/if}
-    <label class="git-check">
-      <input type="checkbox" bind:checked={prune} />
-      Prune deleted branches on fetch
-    </label>
-    <label class="git-check">
-      <input type="checkbox" bind:checked={setUpstream} />
-      Set upstream on push
-    </label>
     <div class="git-form-row">
+      <label class="git-check">
+        <input type="checkbox" bind:checked={prune} />
+        Prune deleted branches
+      </label>
       <button
         type="button"
         class="git-commit-btn"
@@ -160,6 +156,12 @@
       >
         Fetch
       </button>
+    </div>
+    <div class="git-form-row">
+      <label class="git-check">
+        <input type="checkbox" bind:checked={setUpstream} />
+        Set upstream
+      </label>
       <button
         type="button"
         class="git-commit-btn"

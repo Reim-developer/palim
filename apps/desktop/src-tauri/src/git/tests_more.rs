@@ -38,7 +38,7 @@ fn branch_create_switch_delete_round_trip() {
         .find(|b| b.current)
         .unwrap();
     assert_eq!(current.name, "feature");
-    assert!(delete_branch(&repo.root, "feature").is_err());
+    assert!(delete_branch(&repo.root, "feature", true).is_err());
 
     let original = branches(&repo.root)
         .unwrap()
@@ -52,7 +52,10 @@ fn branch_create_switch_delete_round_trip() {
         std::fs::read_to_string(repo.root.join("note.txt")).unwrap(),
         "one\n"
     );
-    delete_branch(&repo.root, "feature").unwrap();
+    /* Unmerged: refused without explicit confirmation,
+     * deleted with it. */
+    assert!(delete_branch(&repo.root, "feature", false).is_err());
+    delete_branch(&repo.root, "feature", true).unwrap();
     assert_eq!(branches(&repo.root).unwrap().branches.len(), 1);
 }
 
@@ -93,7 +96,10 @@ fn stash_push_list_pop_and_drop() {
     assert_eq!(listed.len(), 1);
     assert!(listed[0].message.contains("work in progress"));
 
-    stash_pop(&repo.root, 0).unwrap();
+    /* A stale id refuses instead of acting on the entry
+     * that moved into the index. */
+    assert!(stash_pop(&repo.root, 0, "0000000000000000000000000000000000000000").is_err());
+    stash_pop(&repo.root, 0, &listed[0].id).unwrap();
     assert_eq!(
         std::fs::read_to_string(repo.root.join("note.txt")).unwrap(),
         "changed\n"
@@ -101,10 +107,11 @@ fn stash_push_list_pop_and_drop() {
     assert!(repo.root.join("scratch.txt").exists());
     assert!(stash_list(&repo.root).unwrap().is_empty());
 
-    stash_push(&repo.root, "again", true, false).unwrap();
-    stash_drop(&repo.root, 0).unwrap();
+    let again = stash_push(&repo.root, "again", true, false).unwrap();
+    assert!(stash_drop(&repo.root, 0, &listed[0].id).is_err());
+    stash_drop(&repo.root, 0, &again.id).unwrap();
     assert!(stash_list(&repo.root).unwrap().is_empty());
-    assert!(stash_pop(&repo.root, 0).is_err());
+    assert!(stash_pop(&repo.root, 0, &again.id).is_err());
 }
 
 #[test]

@@ -113,7 +113,9 @@ export function branchActions(branch: {
   return { switchable: local, deletable: local };
 }
 
-/** One-line label for a stash entry. */
-export function stashLabel(entry: { index: number; message: string }): string {
-  return `stash@{${entry.index}} ${entry.message}`;
+/** One-line label for a stash entry: its message. The
+ * index is bookkeeping that shifts; the message is what
+ * the user named it. */
+export function stashLabel(entry: { message: string }): string {
+  return entry.message;
 }

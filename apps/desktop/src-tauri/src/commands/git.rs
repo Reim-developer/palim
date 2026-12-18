@@ -72,8 +72,12 @@ pub async fn git_switch_branch(root: String, name: String) -> Result<(), String>
 
 /// Deletes a local branch that is not current.
 #[tauri::command]
-pub async fn git_delete_branch(root: String, name: String) -> Result<(), String> {
-    blocking(move || git::delete_branch(&PathBuf::from(root), &name)).await
+pub async fn git_delete_branch(
+    root: String,
+    name: String,
+    force_unmerged: bool,
+) -> Result<(), String> {
+    blocking(move || git::delete_branch(&PathBuf::from(root), &name, force_unmerged)).await
 }
 
 /// Stash entries, newest first.
@@ -103,14 +107,14 @@ pub async fn git_stash_push(
 
 /// Applies and drops one stash entry on success.
 #[tauri::command]
-pub async fn git_stash_pop(root: String, index: usize) -> Result<(), String> {
-    blocking(move || git::stash_pop(&PathBuf::from(root), index)).await
+pub async fn git_stash_pop(root: String, index: usize, id: String) -> Result<(), String> {
+    blocking(move || git::stash_pop(&PathBuf::from(root), index, &id)).await
 }
 
 /// Drops one stash entry without applying it.
 #[tauri::command]
-pub async fn git_stash_drop(root: String, index: usize) -> Result<(), String> {
-    blocking(move || git::stash_drop(&PathBuf::from(root), index)).await
+pub async fn git_stash_drop(root: String, index: usize, id: String) -> Result<(), String> {
+    blocking(move || git::stash_drop(&PathBuf::from(root), index, &id)).await
 }
 
 /// Configured remotes, URLs redacted.

@@ -8,11 +8,9 @@
 
 use std::path::Path;
 
-use git2::Repository;
 use serde::Serialize;
 
-use super::open;
-use super::status::short_id;
+use super::repository_at;
 
 /// Most stash entries returned in one listing.
 pub const STASH_LIMIT: usize = 200;
@@ -26,12 +24,10 @@ pub struct GitStashEntry {
     pub index: usize,
     /// The stash message as libgit2 reports it.
     pub message: String,
-    /// Short id of the stash commit.
+    /// Full id of the stash commit. Pop and drop name it
+    /// back, so a shifted index cannot act on the wrong
+    /// entry.
     pub id: String,
-}
-
-fn repository_at(root: &Path) -> Result<Repository, String> {
-    open(root)?.ok_or_else(|| "This folder is not in a Git repository".to_owned())
 }
 
 /// Lists stash entries, newest first.
@@ -44,7 +40,7 @@ pub fn stash_list(root: &Path) -> Result<Vec<GitStashEntry>, String> {
                 entries.push(GitStashEntry {
                     index,
                     message: message.chars().take(500).collect(),
-                    id: short_id(*id),
+                    id: id.to_string(),
                 });
             }
             entries.len() < STASH_LIMIT
@@ -62,7 +58,6 @@ pub fn stash_push(
     include_untracked: bool,
     keep_index: bool,
 ) -> Result<GitStashEntry, String> {
-    let message = message.trim();
     if message.len() > 500 || message.contains('\0') {
         return Err("The stash message is too long".to_owned());
     }
@@ -94,15 +89,46 @@ pub fn stash_push(
     Ok(GitStashEntry {
         index: 0,
         message: message.unwrap_or_default().to_owned(),
-        id: short_id(id),
+        id: id.to_string(),
     })
+}
+
+/// The id at `index`, verified against the id the caller
+/// saw. Indices shift after every push, pop, and drop; an
+/// action naming a stale index must refuse instead of
+/// applying or dropping whichever entry moved into it.
+fn verified_index(
+    repository: &mut git2::Repository,
+    index: usize,
+    expected_id: &str,
+) -> Result<(), String> {
+    let mut found = None;
+    repository
+        .stash_foreach(|entry_index, _message, id| {
+            if entry_index == index {
+                found = Some(id.to_string());
+                false
+            } else {
+                true
+            }
+        })
+        .map_err(|error| error.message().to_owned())?;
+    match found {
+        Some(id) if id == expected_id => Ok(()),
+        Some(_) => Err(
+            "The stash list changed since it was shown; refresh and choose the entry again"
+                .to_owned(),
+        ),
+        None => Err("That stash entry no longer exists".to_owned()),
+    }
 }
 
 /// Applies one stash entry and drops it on success. A
 /// conflicted apply keeps the entry, so no work is lost by
-/// trying.
-pub fn stash_pop(root: &Path, index: usize) -> Result<(), String> {
+/// trying. `expected_id` is the entry id the caller saw.
+pub fn stash_pop(root: &Path, index: usize, expected_id: &str) -> Result<(), String> {
     let mut repository = repository_at(root)?;
+    verified_index(&mut repository, index, expected_id)?;
     repository
         .stash_pop(index, None)
         .map_err(|error| error.message().to_owned())
@@ -110,8 +136,10 @@ pub fn stash_pop(root: &Path, index: usize) -> Result<(), String> {
 
 /// Drops one stash entry without applying it. This is the
 /// destructive action; the panel confirms before calling.
-pub fn stash_drop(root: &Path, index: usize) -> Result<(), String> {
+/// `expected_id` is the entry id the caller saw.
+pub fn stash_drop(root: &Path, index: usize, expected_id: &str) -> Result<(), String> {
     let mut repository = repository_at(root)?;
+    verified_index(&mut repository, index, expected_id)?;
     repository
         .stash_drop(index)
         .map_err(|error| error.message().to_owned())

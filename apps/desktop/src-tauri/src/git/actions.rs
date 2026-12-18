@@ -3,20 +3,16 @@
 
 use std::path::Path;
 
-use git2::{IndexEntry, IndexTime, Repository};
+use git2::{IndexEntry, IndexTime};
 use serde::Serialize;
 
 use super::status::{operation_name, short_id};
-use super::{open, validate_paths, GitCommit, MESSAGE_CHAR_LIMIT};
+use super::{repository_at, validate_paths, GitCommit, MESSAGE_CHAR_LIMIT};
 
 /// What a mutation did, for the panel to report in one line.
 #[derive(Serialize)]
 pub struct GitAction {
     pub paths: usize,
-}
-
-fn repository_at(root: &Path) -> Result<Repository, String> {
-    open(root)?.ok_or_else(|| "This folder is not in a Git repository".to_owned())
 }
 
 /// Stages each named path: a file present in the working tree
@@ -160,8 +156,10 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
 /// parents and clears the merge state. Hooks do not run:
 /// libgit2 never executes repository code.
 pub fn commit(root: &Path, message: &str) -> Result<GitCommit, String> {
-    let message = message.trim();
-    if message.is_empty() {
+    /* The message is committed as written; only a message
+     * with nothing but whitespace is refused, never
+     * silently rewritten into a different one. */
+    if message.trim().is_empty() {
         return Err("Write a commit message first".to_owned());
     }
     if message.chars().count() > MESSAGE_CHAR_LIMIT || message.contains('\0') {
@@ -227,12 +225,17 @@ pub fn commit(root: &Path, message: &str) -> Result<GitCommit, String> {
         parents.push(merge_head);
     }
     let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    let message = if message.ends_with('\n') {
+        message.to_owned()
+    } else {
+        format!("{message}\n")
+    };
     let id = repository
         .commit(
             Some("HEAD"),
             &signature,
             &signature,
-            &format!("{message}\n"),
+            &message,
             &tree,
             &parent_refs,
         )

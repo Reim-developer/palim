@@ -151,29 +151,35 @@ export function createGitBackend(invoke: Invoke): GitBackend {
     async gitSwitchBranch(root: string, name: string): Promise<void> {
       await invoke("git_switch_branch", { root, name });
     },
-    async gitDeleteBranch(root: string, name: string): Promise<void> {
-      await invoke("git_delete_branch", { root, name });
+    async gitDeleteBranch(
+      root: string,
+      name: string,
+      forceUnmerged: boolean,
+    ): Promise<void> {
+      await invoke("git_delete_branch", { root, name, forceUnmerged });
     },
     async gitStashList(root: string): Promise<GitStashEntry[]> {
       return invoke<GitStashEntry[]>("git_stash_list", { root });
     },
-    gitStashPush: (
+    async gitStashPush(
       root: string,
       message: string,
       includeUntracked: boolean,
       keepIndex: boolean,
-    ) =>
-      invoke<string>("git_stash_push", {
+    ): Promise<string> {
+      const entry = await invoke<GitStashEntry>("git_stash_push", {
         root,
         message,
         includeUntracked,
         keepIndex,
-      }),
-    async gitStashPop(root: string, index: number): Promise<void> {
-      await invoke("git_stash_pop", { root, index });
+      });
+      return entry.id;
     },
-    async gitStashDrop(root: string, index: number): Promise<void> {
-      await invoke("git_stash_drop", { root, index });
+    async gitStashPop(root: string, index: number, id: string): Promise<void> {
+      await invoke("git_stash_pop", { root, index, id });
+    },
+    async gitStashDrop(root: string, index: number, id: string): Promise<void> {
+      await invoke("git_stash_drop", { root, index, id });
     },
     async gitRemotes(root: string): Promise<GitRemote[]> {
       return invoke<GitRemote[]>("git_remotes", { root });

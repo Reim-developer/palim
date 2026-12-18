@@ -144,8 +144,6 @@ describe("branchActions", () => {
 
 describe("stashLabel", () => {
   it("names the entry index and message", () => {
-    expect(stashLabel({ index: 2, message: "WIP on main" })).toBe(
-      "stash@{2} WIP on main",
-    );
+    expect(stashLabel({ message: "WIP on main" })).toBe("WIP on main");
   });
 });

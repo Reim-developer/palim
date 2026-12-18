@@ -516,6 +516,8 @@ export interface GitBranch {
   current: boolean;
   upstream: string | null;
   tip: string | null;
+  /** Whether the tip is merged into the current branch. */
+  merged: boolean;
 }
 
 export interface GitBranches {
@@ -893,7 +895,11 @@ export interface Backend {
   /** Switch branches; refused when it would overwrite
    * uncommitted changes. Nothing is stashed implicitly. */
   gitSwitchBranch(root: string, name: string): Promise<void>;
-  gitDeleteBranch(root: string, name: string): Promise<void>;
+  gitDeleteBranch(
+    root: string,
+    name: string,
+    forceUnmerged: boolean,
+  ): Promise<void>;
   gitStashList(root: string): Promise<GitStashEntry[]>;
   gitStashPush(
     root: string,
@@ -901,8 +907,8 @@ export interface Backend {
     includeUntracked: boolean,
     keepIndex: boolean,
   ): Promise<string>;
-  gitStashPop(root: string, index: number): Promise<void>;
-  gitStashDrop(root: string, index: number): Promise<void>;
+  gitStashPop(root: string, index: number, id: string): Promise<void>;
+  gitStashDrop(root: string, index: number, id: string): Promise<void>;
   gitRemotes(root: string): Promise<GitRemote[]>;
   /** Fetch one named remote with per-action credentials. */
   gitFetch(

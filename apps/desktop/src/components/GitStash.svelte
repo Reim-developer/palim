@@ -16,7 +16,7 @@
   let message = $state("");
   let includeUntracked = $state(false);
   let keepIndex = $state(false);
-  let confirmingDrop = $state<number | null>(null);
+  let confirmingDrop = $state<string | null>(null);
 
   async function push(): Promise<void> {
     if (await git.stashPush(root, message, includeUntracked, keepIndex)) {
@@ -31,17 +31,16 @@
 {#each git.stash as entry (entry.id)}
   <div class="git-row">
     <span class="git-entry git-branch-row" title={stashLabel(entry)}>
-      <span class="git-name">stash@{"{"}{entry.index}{"}"}</span>
-      <span class="git-dir">{entry.message}</span>
+      <span class="git-name">{entry.message}</span>
     </span>
-    {#if confirmingDrop === entry.index}
+    {#if confirmingDrop === entry.id}
       <button
         type="button"
         class="git-text-action danger"
         disabled={git.busy}
         onclick={() => {
           confirmingDrop = null;
-          void git.stashDrop(root, entry.index);
+          void git.stashDrop(root, entry);
         }}
       >
         Drop
@@ -59,7 +58,7 @@
         class="git-text-action"
         disabled={git.busy}
         title={`Apply ${stashLabel(entry)} and remove it`}
-        onclick={() => void git.stashPop(root, entry.index)}
+        onclick={() => void git.stashPop(root, entry)}
       >
         Pop
       </button>
@@ -68,7 +67,7 @@
         class="git-text-action"
         disabled={git.busy}
         title={`Discard ${stashLabel(entry)}`}
-        onclick={() => (confirmingDrop = entry.index)}
+        onclick={() => (confirmingDrop = entry.id)}
       >
         Drop
       </button>

@@ -18,7 +18,7 @@
   let confirmingDelete = $state<string | null>(null);
 
   async function create(): Promise<void> {
-    const name = newName.trim();
+    const name = newName;
     if (name === "") return;
     if (await git.createBranch(root, name, checkout)) {
       newName = "";
@@ -46,10 +46,13 @@
         disabled={git.busy}
         onclick={() => {
           confirmingDelete = null;
-          void git.deleteBranch(root, branch.name);
+          void git.deleteBranch(root, branch.name, !branch.merged);
         }}
+        title={branch.merged
+          ? `Delete ${branch.name}`
+          : `${branch.name} has commits not merged into the current branch; deleting loses them`}
       >
-        Delete
+        {branch.merged ? "Delete" : "Delete unmerged"}
       </button>
       <button
         type="button"
@@ -110,7 +113,7 @@
   <button
     type="button"
     class="git-commit-btn"
-    disabled={git.busy || newName.trim() === ""}
+    disabled={git.busy || newName === ""}
     onclick={() => void create()}
   >
     Create

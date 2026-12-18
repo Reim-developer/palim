@@ -155,9 +155,13 @@ class GitStore {
     }
   }
 
-  async deleteBranch(root: string, name: string): Promise<void> {
+  async deleteBranch(
+    root: string,
+    name: string,
+    forceUnmerged: boolean,
+  ): Promise<void> {
     const done = await this.#act(root, () =>
-      backend.gitDeleteBranch(root, name),
+      backend.gitDeleteBranch(root, name, forceUnmerged),
     );
     if (done) this.notice = `Deleted branch ${name}`;
   }
@@ -181,16 +185,18 @@ class GitStore {
     return done;
   }
 
-  async stashPop(root: string, index: number): Promise<void> {
-    const done = await this.#act(root, () => backend.gitStashPop(root, index));
-    if (done) this.notice = `Applied stash@{${index}}`;
+  async stashPop(root: string, entry: GitStashEntry): Promise<void> {
+    const done = await this.#act(root, () =>
+      backend.gitStashPop(root, entry.index, entry.id),
+    );
+    if (done) this.notice = `Applied stash: ${entry.message}`;
   }
 
-  async stashDrop(root: string, index: number): Promise<void> {
+  async stashDrop(root: string, entry: GitStashEntry): Promise<void> {
     const done = await this.#act(root, () =>
-      backend.gitStashDrop(root, index),
+      backend.gitStashDrop(root, entry.index, entry.id),
     );
-    if (done) this.notice = `Dropped stash@{${index}}`;
+    if (done) this.notice = `Dropped stash: ${entry.message}`;
   }
 
   async fetch(

@@ -18,11 +18,11 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use git2::{Cred, CredentialType, FetchOptions, PushOptions, RemoteCallbacks, Repository};
+use git2::{Cred, CredentialType, FetchOptions, PushOptions, RemoteCallbacks};
 use serde::{Deserialize, Serialize};
 
 use super::branches::validate_branch_name;
-use super::open;
+use super::repository_at;
 
 /// Credentials for one fetch or push, supplied explicitly
 /// for that action only.
@@ -74,10 +74,6 @@ pub struct GitTransfer {
     pub message: String,
 }
 
-fn repository_at(root: &Path) -> Result<Repository, String> {
-    open(root)?.ok_or_else(|| "This folder is not in a Git repository".to_owned())
-}
-
 fn validate_remote_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 255
@@ -90,24 +86,99 @@ fn validate_remote_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Redacts the password in a URL's userinfo and drops any
-/// query string, which is where tokens hide. SCP-style SSH
-/// addresses (`git@host:path`) carry no password and pass
-/// through unchanged.
+/// Redacts any userinfo in a remote address and drops any
+/// query string, which is where tokens hide. The whole
+/// userinfo goes, not only a `user:password` pair: a token
+/// as the username (`https://token@host`), an encoded
+/// colon (`user%3Apassword@host`), and extra `@` signs in
+/// the password tail all leak under a colon check. The
+/// authority ends at the first `/`, and userinfo ends at
+/// its last `@`. SCP-style addresses (`git@host:path`)
+/// keep the conventional `git` user and redact any other.
+/// Local paths pass through.
 pub fn redact_url(url: &str) -> String {
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
-    let Some((scheme, rest)) = without_query.split_once("://") else {
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        return match authority.rfind('@') {
+            Some(at) => format!("{scheme}://***@{}", &authority[at + 1..]) + tail,
+            None => without_query.to_owned(),
+        };
+    }
+    /* No scheme: a local path, an SCP-style address, or a
+     * bare userinfo address. A leading slash or a Windows
+     * drive prefix is a path. */
+    let bytes = without_query.as_bytes();
+    if without_query.starts_with('/')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+    {
         return without_query.to_owned();
-    };
-    let Some((userinfo, host)) = rest.split_once('@') else {
-        return without_query.to_owned();
-    };
-    if userinfo.contains(':') {
-        format!("{scheme}://***@{host}")
-    } else {
-        without_query.to_owned()
+    }
+    let authority_end = without_query.find('/').unwrap_or(without_query.len());
+    let (authority, tail) = without_query.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) if &authority[..at] != "git" => format!("***@{}", &authority[at + 1..]) + tail,
+        _ => without_query.to_owned(),
     }
 }
+
+/// The host a remote address names, for pinning
+/// credentials to it. `None` for a local path.
+fn url_host(url: &str) -> Option<String> {
+    if let Some((_scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port
+            .strip_prefix('[')
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_else(|| host_port.split(':').next().unwrap_or(host_port));
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    /* SCP-style: user@host:path. */
+    let (user_host, _path) = url.split_once(':')?;
+    let host = user_host.rsplit('@').next()?;
+    (user_host.contains('@') && !host.is_empty() && !host.contains('/'))
+        .then(|| host.to_ascii_lowercase())
+}
+
+/// Whether credentials of this kind may be offered for
+/// `url`: HTTPS passwords only over HTTPS (never cleartext
+/// HTTP, never another scheme), SSH credentials only over
+/// SSH spellings, and either only to the host the remote
+/// was configured with, so a redirect or a rewritten URL
+/// cannot harvest them for another host.
+fn credentials_allowed(
+    credentials: &GitCredentials,
+    url: &str,
+    expected_host: Option<&str>,
+) -> bool {
+    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+    let scheme_ok = match credentials {
+        GitCredentials::None => true,
+        GitCredentials::Https { .. } => scheme == Some("https"),
+        GitCredentials::SshKey { .. } | GitCredentials::SshAgent { .. } => {
+            matches!(scheme, Some("ssh" | "git+ssh"))
+                || (scheme.is_none() && url_host(url).is_some())
+        }
+    };
+    if !scheme_ok {
+        return false;
+    }
+    match (expected_host, url_host(url)) {
+        (Some(expected), Some(actual)) => expected == actual,
+        /* A local-path remote needs no credentials; if the
+         * transport asks anyway, the answer is no. */
+        (None, _) => matches!(credentials, GitCredentials::None),
+        (Some(_), None) => false,
+    }
+}
+
+/// Most remotes listed. A repository config can name
+/// thousands; the panel shows the first hundred by name.
+const REMOTE_LIMIT: usize = 100;
+/// Longest remote name or URL shown.
+const REMOTE_TEXT_LIMIT: usize = 4096;
 
 /// Lists configured remotes with redacted URLs.
 pub fn remotes(root: &Path) -> Result<Vec<GitRemote>, String> {
@@ -116,24 +187,65 @@ pub fn remotes(root: &Path) -> Result<Vec<GitRemote>, String> {
         .remotes()
         .map_err(|error| error.message().to_owned())?;
     let mut result = Vec::new();
-    for name in names.iter().flatten().flatten() {
+    let mut names: Vec<&str> = names.iter().flatten().flatten().collect();
+    names.sort_unstable();
+    for name in names.into_iter().take(REMOTE_LIMIT) {
+        if name.len() > REMOTE_TEXT_LIMIT {
+            continue;
+        }
         let remote = repository
             .find_remote(name)
             .map_err(|error| error.message().to_owned())?;
+        let cap = |url: &str| {
+            let redacted = redact_url(url);
+            if redacted.len() > REMOTE_TEXT_LIMIT {
+                format!("{}...", &redacted[..REMOTE_TEXT_LIMIT])
+            } else {
+                redacted
+            }
+        };
         result.push(GitRemote {
             name: name.to_owned(),
-            url: remote.url().map_or_else(|_| String::new(), redact_url),
-            push_url: remote.pushurl().ok().flatten().map(redact_url),
+            url: remote.url().map_or_else(|_| String::new(), cap),
+            push_url: remote.pushurl().ok().flatten().map(cap),
         });
     }
-    result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
 }
 
-fn callbacks(credentials: &GitCredentials) -> RemoteCallbacks<'_> {
+/// Transfer deadline: progress callbacks abort past it,
+/// and libgit2's connect and inactivity timeouts cover
+/// the phases with no progress to report.
+const TRANSFER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn arm_timeouts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        /* Global libgit2 settings, set once: 10s to
+         * connect, 30s of server silence. */
+        unsafe {
+            let _ = git2::opts::set_server_connect_timeout_in_milliseconds(10_000);
+            let _ = git2::opts::set_server_timeout_in_milliseconds(30_000);
+        }
+    });
+}
+
+fn callbacks<'a>(
+    credentials: &'a GitCredentials,
+    expected_host: Option<String>,
+    deadline: std::time::Instant,
+) -> RemoteCallbacks<'a> {
     let mut callbacks = RemoteCallbacks::new();
     let attempts = Cell::new(0_usize);
-    callbacks.credentials(move |_url, username_from_url, allowed| {
+    callbacks.credentials(move |url, username_from_url, allowed| {
+        if std::time::Instant::now() > deadline {
+            return Err(git2::Error::from_str("the transfer timed out"));
+        }
+        if !credentials_allowed(credentials, url, expected_host.as_deref()) {
+            return Err(git2::Error::from_str(
+                "credentials are not offered for this address",
+            ));
+        }
         /* One credential offer per action: retrying the same
          * secret against a refusing server only risks
          * account lockout. */
@@ -202,8 +314,13 @@ pub fn fetch(
     let mut remote = repository
         .find_remote(remote_name)
         .map_err(|_| format!("Remote {remote_name} is not configured"))?;
+    arm_timeouts();
+    let deadline = std::time::Instant::now() + TRANSFER_DEADLINE;
+    let expected_host = remote.url().ok().and_then(|url| url_host(url));
+    let mut fetch_callbacks = callbacks(credentials, expected_host, deadline);
+    fetch_callbacks.transfer_progress(move |_progress| std::time::Instant::now() <= deadline);
     let mut options = FetchOptions::new();
-    options.remote_callbacks(callbacks(credentials));
+    options.remote_callbacks(fetch_callbacks);
     options.prune(if prune {
         git2::FetchPrune::On
     } else {
@@ -253,7 +370,16 @@ pub fn push(
         .map_err(|_| format!("Remote {remote_name} is not configured"))?;
     let rejected = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let mut options = PushOptions::new();
-    let mut push_callbacks = callbacks(credentials);
+    arm_timeouts();
+    let deadline = std::time::Instant::now() + TRANSFER_DEADLINE;
+    let expected_host = remote
+        .pushurl()
+        .ok()
+        .flatten()
+        .or_else(|| remote.url().ok())
+        .and_then(url_host);
+    let mut push_callbacks = callbacks(credentials, expected_host, deadline);
+    push_callbacks.sideband_progress(move |_data| std::time::Instant::now() <= deadline);
     let rejected_sink = std::rc::Rc::clone(&rejected);
     push_callbacks.push_update_reference(move |refname, status| {
         if let Some(status) = status {
@@ -273,16 +399,23 @@ pub fn push(
     if !rejected.is_empty() {
         return Err(format!("Push refused: {}", rejected.join("; ")));
     }
+    /* The push already landed; a failed upstream setting
+     * is reported as exactly that, never as a failed push
+     * the user might retry into a non-fast-forward. */
+    let mut message = format!("Pushed {branch} to {remote_name}");
     if set_upstream {
-        let mut local = repository
+        let upstream = repository
             .find_branch(&branch, git2::BranchType::Local)
-            .map_err(|error| error.message().to_owned())?;
-        local
-            .set_upstream(Some(&format!("{remote_name}/{branch}")))
-            .map_err(|error| error.message().to_owned())?;
+            .and_then(|mut local| local.set_upstream(Some(&format!("{remote_name}/{branch}"))));
+        if let Err(error) = upstream {
+            message = format!(
+                "{message}, but setting the upstream failed: {}",
+                error.message()
+            );
+        }
     }
     Ok(GitTransfer {
-        message: format!("Pushed {branch} to {remote_name}"),
+        message,
         remote: remote_name.to_owned(),
         branch: Some(branch),
     })
@@ -290,7 +423,7 @@ pub fn push(
 
 #[cfg(test)]
 mod tests {
-    use super::redact_url;
+    use super::{credentials_allowed, redact_url, GitCredentials};
 
     #[test]
     fn urls_are_redacted_before_display() {
@@ -306,10 +439,70 @@ mod tests {
             redact_url("git@example.com:owner/repo.git"),
             "git@example.com:owner/repo.git"
         );
+        /* A token as the username, an encoded colon, and
+         * an @ in the password tail all redact whole. */
+        assert_eq!(
+            redact_url("https://token-value@example.com/repo.git"),
+            "https://***@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_url("https://user%3Apassword@example.com/repo.git"),
+            "https://***@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_url("https://user:pa@ss@example.com/repo.git"),
+            "https://***@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_url("user:password@example.com/repo.git"),
+            "***@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_url("token-value@example.com:owner/repo.git"),
+            "***@example.com:owner/repo.git"
+        );
         assert_eq!(
             redact_url("ssh://git@example.com/repo.git"),
-            "ssh://git@example.com/repo.git"
+            "ssh://***@example.com/repo.git"
         );
         assert_eq!(redact_url("/srv/repos/app.git"), "/srv/repos/app.git");
+    }
+
+    #[test]
+    fn credentials_are_pinned_to_scheme_and_host() {
+        let https = GitCredentials::Https {
+            username: "user".to_owned(),
+            password: "secret".to_owned(),
+        };
+        assert!(credentials_allowed(
+            &https,
+            "https://example.com/repo.git",
+            Some("example.com")
+        ));
+        /* Cleartext, another scheme, and another host all
+         * refuse the password. */
+        for url in [
+            "http://example.com/repo.git",
+            "ssh://example.com/repo.git",
+            "https://evil.example.net/repo.git",
+            "https://example.com.evil.example.net/repo.git",
+        ] {
+            assert!(
+                !credentials_allowed(&https, url, Some("example.com")),
+                "{url}"
+            );
+        }
+        let agent = GitCredentials::SshAgent { username: None };
+        assert!(credentials_allowed(
+            &agent,
+            "git@example.com:owner/repo.git",
+            Some("example.com")
+        ));
+        assert!(!credentials_allowed(
+            &agent,
+            "https://example.com/repo.git",
+            Some("example.com")
+        ));
+        assert!(!credentials_allowed(&https, "/srv/repos/app.git", None));
     }
 }
