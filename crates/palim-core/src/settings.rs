@@ -324,6 +324,7 @@ fn sync_directory(parent: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
 fn sync_directory(_parent: &Path) -> io::Result<()> {
     Ok(())
 }
