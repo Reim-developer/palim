@@ -126,13 +126,14 @@ fn command_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send +
         commands::plugin::plugin_disable,
         commands::plugin::plugin_uninstall,
         commands::plugin::plugin_call_text,
-        commands::review::merge_start,
-        commands::review::merge_apply,
-        commands::review::merge_discard,
-        commands::review::agent_propose,
-        commands::review::agent_apply,
-        commands::review::agent_discard,
-        commands::review::agent_rollback,
+        commands::review::merge::merge_start,
+        commands::review::merge::merge_apply,
+        commands::review::merge::merge_discard,
+        commands::review::agent::agent_propose,
+        commands::review::agent::agent_apply,
+        commands::review::agent::agent_discard,
+        commands::review::agent::agent_rollback,
+        commands::review::agent::agent_discard_applied,
         commands::review::review_list
     ]
 }

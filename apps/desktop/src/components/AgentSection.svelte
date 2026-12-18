@@ -56,16 +56,13 @@
   <div class="review-card">
     <div class="review-card-head">
       <span>{proposal.title} on {proposal.documentName}</span>
-      <span class="database-readonly">
-        {proposal.valid ? "valid" : "does not validate"}
-      </span>
     </div>
     {#each proposal.failures as failure (failure)}
       <p class="database-error" role="alert">{failure}</p>
     {/each}
     {#each proposal.edits as edit, index (index)}
       <div class="review-edit">
-        <span class="git-dir">bytes {edit.start}-{edit.end}</span>
+        <span class="git-dir">Edit {index + 1}</span>
         <pre class="review-side review-expected">{edit.expected === ""
             ? "(insert)"
             : edit.expected}{edit.expectedTruncated ? "..." : ""}</pre>
@@ -82,7 +79,7 @@
         disabled={review.busy || !proposal.valid}
         title={proposal.valid
           ? "Apply this proposal"
-          : "The proposal does not validate"}
+          : "The proposal does not match the document"}
         onclick={() =>
           void review.applyProposal(proposal.id, (stats) =>
             editor.acceptExternalStats(stats),
@@ -126,6 +123,15 @@
           )}
       >
         Roll back
+      </button>
+      <button
+        type="button"
+        class="git-text-action"
+        disabled={review.busy}
+        title="Give up rolling this transaction back"
+        onclick={() => void review.discardApplied(applied.id)}
+      >
+        Discard
       </button>
     </div>
   {/each}

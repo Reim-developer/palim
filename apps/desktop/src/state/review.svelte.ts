@@ -150,6 +150,10 @@ class ReviewStore {
     await this.#act(() => backend.agentDiscard(proposalId));
   }
 
+  async discardApplied(appliedId: number): Promise<void> {
+    await this.#act(() => backend.agentDiscardApplied(appliedId));
+  }
+
   async rollback(
     appliedId: number,
     onStats: (stats: Stats) => void,

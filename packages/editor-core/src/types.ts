@@ -995,6 +995,8 @@ export interface Backend {
   agentRollback(
     appliedId: number,
   ): Promise<{ stats: Stats; applied: AgentApplied }>;
+  /** Give up an applied record's rollback. */
+  agentDiscardApplied(appliedId: number): Promise<void>;
   reviewList(): Promise<ReviewList>;
   /** Read a plugin manifest without loading the plugin. */
   pluginInspect(directory: string): Promise<PluginManifestInfo>;

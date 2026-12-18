@@ -1564,6 +1564,9 @@ export function createMemoryBackend(
     async agentRollback(): Promise<never> {
       throw new Error("Agent review is available in the desktop app");
     },
+    async agentDiscardApplied(): Promise<never> {
+      throw new Error("Agent review is available in the desktop app");
+    },
     async reviewList() {
       return { merges: [], proposals: [], applied: [] };
     },

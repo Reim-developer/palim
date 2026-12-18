@@ -19,24 +19,59 @@ describe("parseProposal", () => {
     expect(parsed.edits).toHaveLength(1);
   });
 
-  it("defaults the title and precondition", () => {
-    const parsed = parseProposal(
-      '{"edits":[{"start":1,"end":1,"expected":"","replacement":"x"}]}',
-    );
-    expect(parsed.title).toBe("Agent proposal");
-    expect(parsed.precondition).toBeNull();
+  it("refuses missing fields instead of defaulting them", () => {
+    expect(() =>
+      parseProposal(
+        '{"edits":[{"start":1,"end":1,"expected":"","replacement":"x"}]}',
+      ),
+    ).toThrow("title");
+    expect(() =>
+      parseProposal(
+        '{"title":"x","edits":[{"start":1,"end":1,"expected":"","replacement":"x"}]}',
+      ),
+    ).toThrow("precondition");
+    expect(() =>
+      parseProposal(
+        '{"title":"x","precondition":null,"extra":1,"edits":[{"start":1,"end":1,"expected":"","replacement":"x"}]}',
+      ),
+    ).toThrow("unknown field");
+    expect(() =>
+      parseProposal(
+        '{"title":"  ","precondition":null,"edits":[{"start":1,"end":1,"expected":"","replacement":"x"}]}',
+      ),
+    ).toThrow("title");
+  });
+
+  it("refuses oversized proposals", () => {
+    const huge = JSON.stringify({
+      title: "x",
+      precondition: null,
+      edits: [
+        {
+          start: 0,
+          end: 0,
+          expected: "",
+          replacement: "x".repeat(2 * 1024 * 1024 + 1),
+        },
+      ],
+    });
+    expect(() => parseProposal(huge)).toThrow("too large");
   });
 
   it("rejects malformed proposals with a reason", () => {
     expect(() => parseProposal("nope")).toThrow("not valid JSON");
-    expect(() => parseProposal('{"edits":[]}')).toThrow("non-empty edits");
+    expect(() =>
+      parseProposal('{"title":"x","precondition":null,"edits":[]}'),
+    ).toThrow("non-empty edits");
     expect(() =>
       parseProposal(
-        '{"edits":[{"start":5,"end":2,"expected":"","replacement":""}]}',
+        '{"title":"x","precondition":null,"edits":[{"start":5,"end":2,"expected":"","replacement":""}]}',
       ),
     ).toThrow("start <= end");
     expect(() =>
-      parseProposal('{"edits":[{"start":0,"end":1,"expected":""}]}'),
+      parseProposal(
+        '{"title":"x","precondition":null,"edits":[{"start":0,"end":1,"expected":""}]}',
+      ),
     ).toThrow("expected and replacement");
   });
 });

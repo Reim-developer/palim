@@ -141,6 +141,7 @@ type ReviewBackend = Pick<
   | "agentApply"
   | "agentDiscard"
   | "agentRollback"
+  | "agentDiscardApplied"
   | "reviewList"
 >;
 
@@ -181,7 +182,7 @@ export function createReviewBackend(
     async agentPropose(input: AgentProposalInput): Promise<AgentProposal> {
       return normalizeProposal(
         await invoke<AgentProposalDto>("agent_propose", {
-          input: {
+          proposal: {
             document_id: input.documentId,
             title: input.title,
             precondition: input.precondition,
@@ -212,6 +213,9 @@ export function createReviewBackend(
       }>("agent_rollback", { appliedId });
       upsert(result.stats);
       return { stats: result.stats, applied: normalizeApplied(result.applied) };
+    },
+    async agentDiscardApplied(appliedId: number): Promise<void> {
+      await invoke("agent_discard_applied", { appliedId });
     },
     async reviewList(): Promise<ReviewList> {
       const dto = await invoke<{
