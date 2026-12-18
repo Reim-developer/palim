@@ -783,7 +783,8 @@ fn detect_line_ending(table: &PieceTable) -> LineEnding {
     LineEnding::Lf
 }
 
-#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps))]
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn sync_directory(directory: &Path) -> Result<()> {
     #[cfg(unix)]
     {
