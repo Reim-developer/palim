@@ -128,7 +128,7 @@
 </script>
 
 <div class="search-panel">
-  {#if !editor.workspacePath && !editor.searchScope}
+  {#if editor.workspacePath === null && !editor.searchScope}
     <div class="tree-section tree-empty">No folder opened</div>
   {:else}
     <div class="search-controls">

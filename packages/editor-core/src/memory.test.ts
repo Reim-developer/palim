@@ -319,7 +319,7 @@ describe("memory backend directory picker", () => {
 });
 
 describe("memory backend empty directory picker", () => {
-  it("opens an empty folder", async () => {
+  it("opens an empty folder without inventing a name", async () => {
     const input = {
       type: "",
       style: {} as Record<string, string>,
@@ -346,6 +346,11 @@ describe("memory backend empty directory picker", () => {
       const picked = backend.pickOpenDirectory();
       input.onchange?.();
       const listing = await picked;
+      /* The picker reported no name, so none is invented:
+       * the root path and name are empty and entry paths are
+       * relative to the folder. */
+      expect(listing?.path).toBe("");
+      expect(listing?.name).toBe("");
       expect(listing?.entries).toEqual([]);
       expect(await backend.workspace()).toEqual(listing);
       /* New entries can be created in the empty folder. */
@@ -354,7 +359,27 @@ describe("memory backend empty directory picker", () => {
         "note.md",
         false,
       );
-      expect(created).toBe(`${listing?.path}/note.md`);
+      expect(created).toBe("note.md");
+      const folder = await backend.createEntry("", "docs", true);
+      expect(folder).toBe("docs");
+      expect(await backend.createEntry(folder, "guide.md", false)).toBe(
+        "docs/guide.md",
+      );
+      const reopened = await backend.listDirectory("");
+      expect(reopened.name).toBe("");
+      expect(reopened.entries.map((entry) => entry.path)).toEqual([
+        "docs",
+        "note.md",
+      ]);
+      /* Folder search runs against the unnamed root too. */
+      const stats = await backend.open(created);
+      await backend.insert(stats.id, 0, 0, "needle");
+      const found = await backend.searchFolder("", "needle", {
+        caseSensitive: false,
+        wholeWord: false,
+      });
+      expect(found.total).toBe(1);
+      expect(found.matches[0]?.relativePath).toBe("note.md");
     } finally {
       vi.unstubAllGlobals();
     }

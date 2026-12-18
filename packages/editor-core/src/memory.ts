@@ -266,9 +266,9 @@ interface PickedDirectory {
  * folder itself, so an empty folder opens under its real
  * name; the input picker reports files and, where available,
  * selection entries carrying that same name. Only a browser
- * that reports neither leaves an empty folder unnamed, and
- * then the tree header is the single label for it. Null on
- * cancel. */
+ * that reports neither leaves an empty folder unnamed: its
+ * root path and name are empty, entry paths are relative to
+ * it, and no label is invented for it. Null on cancel. */
 async function pickDirectory(): Promise<PickedDirectory | null> {
   const showDirectoryPicker = (
     window as unknown as {
@@ -314,9 +314,8 @@ async function pickDirectory(): Promise<PickedDirectory | null> {
   const entryRoot = directories[0];
   if (entryRoot) return { root: entryRoot, files, directories };
   const first = files[0];
-  if (!first) return { root: "Empty folder", files: [], directories: [] };
-  const root =
-    (first.webkitRelativePath || first.name).split("/")[0] ?? "workspace";
+  if (!first) return { root: "", files: [], directories: [] };
+  const root = (first.webkitRelativePath || first.name).split("/")[0] ?? "";
   return { root, files, directories };
 }
 
@@ -361,7 +360,7 @@ export function createMemoryBackend(
   /* Folders with no files yet still exist in the tree. */
   const virtualDirectories = new Set<string>();
   const listDirectory = (path: string): DirectoryListing => {
-    const prefix = path.endsWith("/") ? path : `${path}/`;
+    const prefix = path === "" || path.endsWith("/") ? path : `${path}/`;
     const entries = new Map<string, DirectoryEntry>();
     for (const known of [...virtualFiles.keys(), ...virtualDirectories]) {
       if (!known.startsWith(prefix)) continue;
@@ -604,8 +603,12 @@ export function createMemoryBackend(
 
   /* ---- Virtual-tree file operations (Files panel) ---- */
 
-  const parentOf = (path: string): string =>
-    path.slice(0, path.lastIndexOf("/"));
+  const parentOf = (path: string): string => {
+    const slash = path.lastIndexOf("/");
+    return slash === -1 ? "" : path.slice(0, slash);
+  };
+  const joinPath = (parent: string, name: string): string =>
+    parent ? `${parent}/${name}` : name;
   const nameOf = (path: string): string =>
     path.split("/").filter(Boolean).pop() ?? path;
   const isUnder = (path: string, root: string): boolean =>
@@ -633,11 +636,15 @@ export function createMemoryBackend(
     files: readonly { path: string; file: File }[],
     directories: readonly string[],
   ): DirectoryListing => {
+    /* An unnamed root lists entry paths relative to itself,
+     * so a previous tree would show inside it; replacing the
+     * workspace with an unnamed folder clears that tree. Open
+     * documents stay open and addressable by id. */
     for (const path of [...virtualFiles.keys()]) {
-      if (isUnder(path, root)) virtualFiles.delete(path);
+      if (root === "" || isUnder(path, root)) virtualFiles.delete(path);
     }
     for (const path of [...virtualDirectories]) {
-      if (isUnder(path, root)) virtualDirectories.delete(path);
+      if (root === "" || isUnder(path, root)) virtualDirectories.delete(path);
     }
     for (const directory of directories) {
       virtualDirectories.add(directory);
@@ -694,7 +701,10 @@ export function createMemoryBackend(
     const stem = dot > 0 ? name.slice(0, dot) : name;
     const extension = dot > 0 ? name.slice(dot) : "";
     for (let n = 1; ; n += 1) {
-      const candidate = `${parent}/${stem} copy${n > 1 ? ` ${n}` : ""}${extension}`;
+      const candidate = joinPath(
+        parent,
+        `${stem} copy${n > 1 ? ` ${n}` : ""}${extension}`,
+      );
       if (!entryExists(candidate)) return candidate;
     }
   };
@@ -1008,7 +1018,7 @@ export function createMemoryBackend(
         skippedFiles: 0,
       };
       if (!query) return empty;
-      const prefix = `${root}/`;
+      const prefix = root === "" ? "" : `${root}/`;
       const known =
         root === workspaceRoot ||
         virtualDirectories.has(root) ||
@@ -1031,7 +1041,7 @@ export function createMemoryBackend(
         const bytes = new Uint8Array(await file.arrayBuffer());
         const { encoding } = detectEncodingInfo(bytes);
         const { text } = decodeBytes(bytes, encoding);
-        const dir = path.slice(prefix.length, path.length - name.length - 1);
+        const dir = parentOf(path.slice(prefix.length));
         matchers.push({ dir, matcher: ignore().add(text) });
       }
       matchers.sort((a, b) => b.dir.length - a.dir.length);
@@ -1059,6 +1069,10 @@ export function createMemoryBackend(
       const openPaths = new Set<string>();
       for (const doc of docs) {
         if (!doc.path?.startsWith(prefix) || doc.kind === "image") continue;
+        /* Relative paths carry no root prefix, so membership
+         * in an unnamed workspace is the virtual tree itself;
+         * documents from elsewhere stay out of its search. */
+        if (root === "" && !virtualFiles.has(doc.path)) continue;
         openPaths.add(doc.path);
         const relativePath = doc.path.slice(prefix.length);
         if (isIgnored(relativePath)) continue;
@@ -1178,7 +1192,7 @@ export function createMemoryBackend(
       return adoptWorkspaceTree(
         root,
         files.map((file) => ({
-          path: file.webkitRelativePath || file.name,
+          path: (file.webkitRelativePath || file.name).replace(/^\/+/, ""),
           file,
         })),
         directories,
@@ -1202,7 +1216,7 @@ export function createMemoryBackend(
       isDirectory: boolean,
     ): Promise<string> {
       const segments = validateName(name, true);
-      const path = `${parent}/${segments.join("/")}`;
+      const path = joinPath(parent, segments.join("/"));
       if (entryExists(path)) throw new Error(`${path} already exists`);
       ensureDirectories(parentOf(path));
       if (isDirectory) {
@@ -1215,8 +1229,8 @@ export function createMemoryBackend(
       return path;
     },
     async renameEntry(path: string, newName: string): Promise<string> {
-      const [segment] = validateName(newName, false);
-      const target = `${parentOf(path)}/${segment}`;
+      const [segment = ""] = validateName(newName, false);
+      const target = joinPath(parentOf(path), segment);
       if (target === path) return path;
       if (entryExists(target)) throw new Error(`${target} already exists`);
       if (!entryExists(path) && !isDirectoryPath(path)) {
@@ -1233,7 +1247,7 @@ export function createMemoryBackend(
       if (isUnder(destinationDirectory, path) && isDirectoryPath(path)) {
         throw new Error("a folder cannot be moved into itself");
       }
-      let target = `${destinationDirectory}/${nameOf(path)}`;
+      let target = joinPath(destinationDirectory, nameOf(path));
       if (target === path && !copy) return path;
       if (entryExists(target)) {
         if (!copy) throw new Error(`${target} already exists`);
@@ -1303,12 +1317,12 @@ export function createMemoryBackend(
       files: { path: string; file: File }[],
       directories: string[] = [],
     ): Promise<ImportResult> {
-      if (directory) {
+      if (directory !== null) {
         for (const dropped of directories) {
-          ensureDirectories(`${directory}/${dropped}`);
+          ensureDirectories(joinPath(directory, dropped));
         }
         for (const { path, file } of files) {
-          const target = uniqueCopyPath(`${directory}/${path}`);
+          const target = uniqueCopyPath(joinPath(directory, path));
           ensureDirectories(parentOf(target));
           virtualFiles.set(target, file);
         }

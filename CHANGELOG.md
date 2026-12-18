@@ -154,4 +154,6 @@
 - Files tree: an empty folder shows its name once, with no
   note under it. A folder dropped on the editor becomes the
   workspace, empty or not, and a folder dropped on a tree
-  folder is copied in with its empty subfolders.
+  folder is copied in with its empty subfolders. Where the
+  browser cannot report the folder name, no name is shown
+  and entries are created at the top level of the tree.

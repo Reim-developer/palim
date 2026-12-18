@@ -34,6 +34,14 @@
     note: string;
   }
 
+  /* A workspace whose name the picker could not report has
+   * no root row: its entries sit at the top level and no
+   * label stands in for the folder. */
+  const hasRootRow = $derived(
+    editor.workspacePath !== null && editor.workspaceName !== "",
+  );
+  const childDepth = $derived(hasRootRow ? 1 : 0);
+
   const treeRows = $derived.by((): TreeRow[] => {
     const rows: TreeRow[] = [];
     const walk = (directory: string, depth: number): void => {
@@ -48,10 +56,10 @@
       }
     };
     if (
-      editor.workspacePath &&
+      editor.workspacePath !== null &&
       editor.expandedDirectories.includes(editor.workspacePath)
     ) {
-      walk(editor.workspacePath, 1);
+      walk(editor.workspacePath, childDepth);
     }
     return rows;
   });
@@ -93,7 +101,7 @@
 
   const visibleEntries = $derived.by((): DirectoryEntry[] => {
     const entries: DirectoryEntry[] = [];
-    if (editor.workspacePath) {
+    if (hasRootRow && editor.workspacePath !== null) {
       entries.push({
         name: editor.workspaceName,
         path: editor.workspacePath,
@@ -105,8 +113,10 @@
     return entries;
   });
 
-  const parentOf = (path: string): string =>
-    path.slice(0, Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")));
+  const parentOf = (path: string): string => {
+    const at = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    return at === -1 ? "" : path.slice(0, at);
+  };
 
   function selectOnly(path: string): void {
     editor.selectedPaths = [path];
@@ -310,24 +320,24 @@
   function emptyMenu(event: MouseEvent): void {
     event.preventDefault();
     const root = editor.workspacePath;
-    const items: ContextMenuItem[] = root
+    const items: ContextMenuItem[] = root !== null
       ? [
           {
             label: "Find in Folder…",
             icon: "search",
             action: () =>
-              void editor.openSearch(root).then(focusSearchQuery),
+              void editor.openSearch(root || null).then(focusSearchQuery),
           },
           { label: "", separator: true },
           {
             label: "New File",
             icon: "new-file",
-            action: () => startCreate(root, false, 1),
+            action: () => startCreate(root, false, childDepth),
           },
           {
             label: "New Folder",
             icon: "new-folder",
-            action: () => startCreate(root, true, 1),
+            action: () => startCreate(root, true, childDepth),
           },
           {
             label: "Paste",
@@ -484,13 +494,13 @@
     } else if (mod && event.key.toLowerCase() === "x" && editor.selectedPaths.length > 0) {
       event.preventDefault();
       editor.setFileClipboard(editor.selectedPaths, true);
-    } else if (mod && event.key.toLowerCase() === "v" && editor.workspacePath) {
+    } else if (mod && event.key.toLowerCase() === "v" && editor.workspacePath !== null) {
       event.preventDefault();
       const target = entry?.isDirectory
         ? entry.path
         : entry
           ? parentOf(entry.path)
-          : editor.workspacePath;
+          : (editor.workspacePath ?? "");
       void editor.pasteInto(target);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -567,13 +577,13 @@
 >
   <div class="panel-head">
     <span>{PANEL_TITLES[editor.panel]}</span>
-    {#if editor.panel === "files" && editor.workspacePath}
+    {#if editor.panel === "files" && editor.workspacePath !== null}
       <div class="panel-actions">
         <button
           class="icon-btn small"
           title="New File"
           aria-label="New File"
-          onclick={() => startCreate(editor.workspacePath ?? "", false, 1)}
+          onclick={() => startCreate(editor.workspacePath ?? "", false, childDepth)}
         >
           <Icon name="new-file" />
         </button>
@@ -581,7 +591,7 @@
           class="icon-btn small"
           title="New Folder"
           aria-label="New Folder"
-          onclick={() => startCreate(editor.workspacePath ?? "", true, 1)}
+          onclick={() => startCreate(editor.workspacePath ?? "", true, childDepth)}
         >
           <Icon name="new-folder" />
         </button>
@@ -619,10 +629,10 @@
     hidden={editor.panel !== "files"}
     oncontextmenu={emptyMenu}
     ondragover={(event) => {
-      if (editor.workspacePath) onDragOver(event, editor.workspacePath);
+      if (editor.workspacePath !== null) onDragOver(event, editor.workspacePath);
     }}
     ondrop={(event) => {
-      if (editor.workspacePath) onDrop(event, editor.workspacePath);
+      if (editor.workspacePath !== null) onDrop(event, editor.workspacePath);
     }}
     ondragleave={() => (dropTarget = null)}
   >
@@ -664,7 +674,7 @@
         {/each}
       </div>
     {/if}
-    {#if editor.workspacePath}
+    {#if editor.workspacePath !== null}
       {@const root = editor.workspacePath}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
@@ -674,6 +684,7 @@
         aria-label="Files"
         onkeydown={onTreeKeyDown}
       >
+        {#if hasRootRow}
         <button
           type="button"
           class="tree-row tree-root"
@@ -709,8 +720,13 @@
           ></span>
           <span class="tree-name">{editor.workspaceName}</span>
         </button>
+        {/if}
         {#if inlineEdit && inlineEdit.parent === root && inlineEdit.mode !== "rename"}
-          <div class="tree-row" style:padding-left="20px" style:--depth="1">
+          <div
+            class="tree-row"
+            style:padding-left="{8 + inlineEdit.depth * 12}px"
+            style:--depth={inlineEdit.depth}
+          >
             <span class="twisty"></span>
             <Icon
               name={inlineEdit.mode === "create-folder" ? "folder" : "file"}

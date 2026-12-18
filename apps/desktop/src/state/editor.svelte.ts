@@ -202,7 +202,10 @@ export class EditorStore {
   } | null>(null);
   /** Pending leader/sequence prefix, shown once in the status bar. */
   pendingKeys = $state("");
-  /** Open workspace directory, or null before one is opened. */
+  /** Open workspace directory, or null before one is opened.
+   * The empty path and name mean the picker could not report
+   * the folder name; entry paths are then relative to it and
+   * no label is shown for it. */
   workspacePath = $state<string | null>(null);
   workspaceName = $state("");
   /** Directory listings by path, fetched lazily on expansion. */
@@ -1189,9 +1192,10 @@ export class EditorStore {
   );
 
   collapseAll(): void {
-    this.expandedDirectories = this.workspacePath
-      ? [this.workspacePath]
-      : [];
+    /* An unnamed workspace has the empty path; it is still
+     * open, and its root stays expanded. */
+    this.expandedDirectories =
+      this.workspacePath !== null ? [this.workspacePath] : [];
   }
 
   #syncDocs(): void {
@@ -1205,7 +1209,7 @@ export class EditorStore {
       path === from || path.startsWith(`${from}/`) || path.startsWith(`${from}\\`)
         ? to + path.slice(from.length)
         : path;
-    if (this.workspacePath) {
+    if (this.workspacePath !== null) {
       this.workspacePath = rewrite(this.workspacePath);
       this.workspaceName =
         this.workspacePath.split(/[\\/]/).filter(Boolean).pop() ??
@@ -1234,7 +1238,7 @@ export class EditorStore {
     /* The root listing refreshes even while collapsed, so
      * expanding it never shows a stale tree. */
     const paths = new Set(this.expandedDirectories);
-    if (this.workspacePath) paths.add(this.workspacePath);
+    if (this.workspacePath !== null) paths.add(this.workspacePath);
     for (const path of paths) {
       await this.#refreshListing(path).catch(() => undefined);
     }
@@ -1369,7 +1373,8 @@ export class EditorStore {
         (path) => !paths.some((target) => path.startsWith(target)),
       );
       if (
-        this.workspacePath &&
+        this.workspacePath !== null &&
+        this.workspacePath !== "" &&
         paths.some(
           (path) =>
             this.workspacePath === path ||
@@ -1423,7 +1428,9 @@ export class EditorStore {
 
   copyPath(path: string, relative: boolean): Promise<void> {
     const text =
-      relative && this.workspacePath && path.startsWith(this.workspacePath)
+      relative &&
+      this.workspacePath !== null &&
+      path.startsWith(this.workspacePath)
         ? path.slice(this.workspacePath.length).replace(/^[\\/]/, "")
         : path;
     return navigator.clipboard
@@ -1804,14 +1811,23 @@ export class EditorStore {
     /* The backend may resolve the chosen name against the
      * workspace (the preview does), so trust the saved path. */
     const savedPath = stats.path ?? path;
-    if (this.workspacePath && savedPath.startsWith(this.workspacePath)) {
+    if (
+      this.workspacePath !== null &&
+      (this.workspacePath === "" ||
+        savedPath.startsWith(`${this.workspacePath}/`) ||
+        savedPath.startsWith(`${this.workspacePath}\\`))
+    ) {
       const separator = savedPath.includes("\\") ? "\\" : "/";
       const ancestors: string[] = [];
-      let parent = savedPath.slice(0, savedPath.lastIndexOf(separator));
+      const parentOf = (known: string): string => {
+        const at = known.lastIndexOf(separator);
+        return at === -1 ? (this.workspacePath ?? "") : known.slice(0, at);
+      };
+      let parent = parentOf(savedPath);
       while (parent.length >= this.workspacePath.length) {
         ancestors.unshift(parent);
         if (parent === this.workspacePath) break;
-        parent = parent.slice(0, parent.lastIndexOf(separator));
+        parent = parentOf(parent);
       }
       for (const ancestor of ancestors) {
         await this.#refreshListing(ancestor).catch(() => undefined);
@@ -2439,7 +2455,7 @@ export class EditorStore {
   async runFolderSearch(): Promise<void> {
     const root = this.searchScope ?? this.workspacePath;
     const query = this.searchQuery;
-    if (!root || !query) {
+    if (root === null || !query) {
       this.searchResult = null;
       this.searchBusy = false;
       return;
@@ -2491,7 +2507,7 @@ export class EditorStore {
    * a previous workspace never overwrites the current one. */
   async refreshSearchScopes(): Promise<void> {
     const root = this.workspacePath;
-    if (!root) {
+    if (root === null) {
       this.searchScopeOptions = [];
       return;
     }
