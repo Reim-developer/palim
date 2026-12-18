@@ -27,8 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut line = 0_usize;
     while written < target {
         let level = if line.is_multiple_of(997) {
-        "ERROR" 
-    } else {
+            "ERROR"     
+    } else {    
         "INFO" 
         };
         let text = format!(
