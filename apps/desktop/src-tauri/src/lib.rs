@@ -29,6 +29,7 @@ fn default_linux_env() {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::missing_const_for_fn)]
 fn default_linux_env() {}
 
 /// Every interface command, registered in one list.
