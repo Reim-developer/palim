@@ -30,7 +30,8 @@
         "build": "vite build",
         "check": "svelte-check --tsconfig ./tsconfig.json",
         "dev": "vite",
-        "preview": "vite preview",
+        "preview": "vite preview", 
+        "tauri": "tauri",
         "typecheck": "svelte-check --tsconfig ./tsconfig.json"
     },
     "type": "module",
