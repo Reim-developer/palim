@@ -76,6 +76,7 @@ pub fn trim_webview(app: &tauri::App) {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::missing_const_for_fn)]
 pub fn trim_webview(_app: &tauri::App) {}
 
 /// Parent pid from a `/proc/<pid>/stat` line, whose comm field
@@ -149,4 +150,5 @@ pub fn evict_network_process() {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::missing_const_for_fn)]
 pub fn evict_network_process() {}
