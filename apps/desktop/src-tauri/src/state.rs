@@ -8,6 +8,7 @@ use tauri::State;
 
 use crate::commands::settings::same_path;
 use crate::lsp;
+use crate::terminal::TerminalManager;
 
 /// A raster image opened read-only. The file is never decoded
 /// as text and never journaled; its bytes are read on demand
@@ -123,6 +124,7 @@ impl Documents {
 pub struct EditorState {
     pub documents: Mutex<Documents>,
     pub lsp: std::sync::Arc<lsp::LspManager>,
+    pub terminals: TerminalManager,
 }
 
 /// Document statistics returned to the frontend.

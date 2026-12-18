@@ -11,6 +11,7 @@
 mod commands;
 mod lsp;
 mod state;
+mod terminal;
 mod webview;
 
 use state::EditorState;
@@ -86,7 +87,11 @@ pub fn run() {
             commands::lsp::lsp_diagnostics,
             commands::lsp::lsp_completion,
             commands::lsp::lsp_hover,
-            commands::lsp::lsp_definition
+            commands::lsp::lsp_definition,
+            commands::terminal::terminal_spawn,
+            commands::terminal::terminal_write,
+            commands::terminal::terminal_resize,
+            commands::terminal::terminal_close
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Palim");
