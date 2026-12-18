@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use super::{
-    blocking, document_text, file_name, preview, MergeSession, ReviewState, MAX_REVIEW_BYTES,
-    MAX_SESSIONS, PREVIEW_TOTAL_BYTES,
+    blocking, document_text, preview, MergeSession, ReviewState, MAX_REVIEW_BYTES, MAX_SESSIONS,
+    PREVIEW_TOTAL_BYTES,
 };
+use crate::commands::file_name;
 use crate::state::{ensure_text, lock, stats, EditorState, Stats};
 
 /// One merge segment for display. Text is a bounded preview;
@@ -211,8 +212,8 @@ pub(super) fn start_merge(
     let session = MergeSession {
         document_id,
         document_name,
-        base_name: file_name(base_path),
-        theirs_name: file_name(theirs_path),
+        base_name: file_name(std::path::Path::new(base_path)),
+        theirs_name: file_name(std::path::Path::new(theirs_path)),
         ours_text,
         outcome,
     };

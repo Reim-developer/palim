@@ -3,17 +3,8 @@
 
 use std::path::PathBuf;
 
+use super::blocking;
 use crate::git::{self, GitAction, GitCommit, GitDiff, GitStatus};
-
-async fn blocking<T, F>(work: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())?
-}
 
 /// Branch, upstream distance, and changed files for the
 /// repository containing the workspace folder.

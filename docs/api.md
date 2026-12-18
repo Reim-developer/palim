@@ -166,14 +166,17 @@ Inputs are bounded by `MergeOptions` (16 MiB per input,
 200000 units, a 5 second diff deadline by default); an
 expired deadline can only widen conflicts, never drop text.
 The merge is unit-structural, not syntax-aware. In the
-editor, the Review panel starts a merge session
-(`merge_start`) with the open document as ours and named
-base and theirs files, shows bounded previews with exact
+editor, the Review panel starts a merge session with the
+open document as ours and named base and theirs files,
+shows bounded previews drawn on one total budget with exact
 byte counts, and applies one explicit resolution per
-conflict (`merge_apply`) through a verified transaction
-guarded by the starting text; a document that moved on
-refuses the apply and keeps the session. `merge_discard`
-and `review_list` complete the surface.
+conflict through a verified transaction guarded by the
+starting text; a document that moved on refuses the apply
+and keeps the session. Sessions, proposals, and applied
+records are each capped in count and bytes, applying claims
+its session atomically so a double apply finds nothing, and
+an applied record can be discarded explicitly when its
+rollback is no longer wanted.
 
 ## Verified transactions
 
@@ -195,10 +198,11 @@ document has moved since application.
 applying to any; a failure partway rolls already-applied
 documents back through their verified inverses. This is
 validate-all with compensating rollback, not cross-file
-atomicity. In the editor, `agent_propose` stores a proposal
-for review and reports whether it verifies,
-`agent_apply` revalidates and applies only on approval,
-`agent_discard` drops it, and `agent_rollback` runs the
+atomicity. In the editor, a pasted proposal is parsed
+strictly -- explicit title and precondition, no unknown
+fields, bounded size -- stored for review with its
+verification outcome, revalidated and applied only on
+approval, discarded explicitly, and rolled back through the
 verified inverse, whose record can be re-applied the same
 way.
 
@@ -206,24 +210,25 @@ way.
 
 Plugins are binary WebAssembly modules with a JSON
 manifest (`name`, `version`, `api`, `entry`, `capabilities`,
-optional `limits`). `plugin_inspect` reads a folder's
-manifest without loading anything, so the requested
-capabilities are visible before grants are chosen;
-`plugin_install` (alias `plugin_load`) loads with an
-explicit grant set, `plugin_enable` reloads a disabled
-plugin from its folder with the same grants,
-`plugin_disable` drops the instance, and
-`plugin_uninstall` (alias `plugin_unload`) removes the
-record; files on disk are never touched and grants are
-never persisted. The capability vocabulary is `log` and
+optional `limits`). Inspecting a folder reads its manifest
+without loading anything, so the requested capabilities are
+visible before grants are chosen; installing loads with an
+explicit grant set -- all-or-nothing, so every requested
+capability must be granted -- enabling reloads a disabled
+plugin from its folder with the same grants, disabling
+drops the instance, and uninstalling removes the record;
+files on disk are never touched and grants are never
+persisted. Enabled plugins share one aggregate declared
+memory budget, and a module exporting more than the export
+cap is refused at load. The capability vocabulary is `log` and
 `clock`; filesystem, network, and environment access do
 not exist to grant, and there is no WASI layer. Every
 import is audited by name and exact signature before
 instantiation. Execution is bounded by fuel, memory
 (16 MiB by default, 64 MiB ceiling), table, and log-buffer
 limits; manifest overrides outside the bounds are rejected,
-never silently clamped. `plugin_call` passes scalar
-arguments; `plugin_call_text` passes bounded UTF-8 text
+never silently clamped. Calls pass scalar arguments or
+bounded UTF-8 text
 (at most 1 MiB each way) through guest memory: the guest
 exports `memory` and `palim_alloc`, the target takes
 `(ptr, len)` and returns a packed `(ptr, len)`, and an
@@ -232,40 +237,35 @@ non-UTF-8 results are refused.
 
 ## Database sessions
 
-The Database panel opens SQLite files read-only (`db_open`)
-or writable (`db_open_writable`, explicit; the file must
-already exist) and connects to PostgreSQL
-(`db_connect_postgres`) with explicit host, port, database,
+The Database panel opens SQLite files read-only or
+writable (explicit; the file must already exist) and
+connects to PostgreSQL with explicit host, port, database,
 user, password, TLS mode, and write flag. Read-only is the
-default everywhere: a read-only PostgreSQL session sets
-`default_transaction_read_only` server-side. TLS is
-required with certificate and hostname verification unless
-the config explicitly disables it; there is no insecure
-mode, and passwords live only in the session. Queries
-(`db_query`, `db_table_page`) are single read-only
-statements with bound parameters, stepped or streamed in
-pages of at most 1000 rows with the cap and any cell
-truncation reported; a statement budget interrupts
-long-running statements. Writes go through `db_execute`,
-one statement at a time, in writable sessions only, with
-explicit `db_begin`, `db_commit`, and `db_rollback`;
-transaction control inside statement text is refused.
-Schema listings (`db_schema`, `db_columns`) are capped at
-1000 objects with truncation reported, and `db_close`
-rolls an open transaction back.
+default everywhere. Statement classification guards both
+paths in every session: the query path accepts reads only
+(no writes, DDL, session or transaction control, locking
+reads, or stateful functions, including inside CTEs and
+`EXPLAIN`), and the execute path accepts writes only, so a
+read cannot slip through as a write or the reverse. A
+PostgreSQL query also runs inside a read-only transaction
+when no explicit transaction is open, and the statement
+timeout is reasserted inside every transaction, so neither
+can be switched off by statement text. TLS is required with
+certificate and hostname verification unless the config
+explicitly disables it; there is no insecure mode, and
+passwords live only in the session. Pages hold at most 1000
+rows with the cap and any cell truncation reported; cell
+previews are bounded before materialization, so a huge
+value never crosses whole. Schema listings are capped at
+1000 objects with truncation reported, and closing rolls an
+open transaction back.
 
 ## Git panel
 
 The desktop application reads and writes the repository
 containing the workspace folder through libgit2 (the `git2`
 crate, with SSH transports in every build and HTTPS on
-non-Windows builds). The interface commands are
-`git_status`, `git_diff`, `git_stage`, `git_unstage`,
-`git_commit`, `git_branches`, `git_create_branch`,
-`git_switch_branch`, `git_delete_branch`, `git_stash_list`,
-`git_stash_push`, `git_stash_pop`, `git_stash_drop`,
-`git_remotes`, `git_fetch`, and `git_push`; all run off the
-UI thread. A folder outside any
+non-Windows builds). Every action runs off the UI thread. A folder outside any
 repository is a plain state, not an error, and the browser
 preview reports Git as unavailable. Repository code is never
 executed: hooks, external diff drivers, textconv, and
@@ -281,18 +281,16 @@ the `panelGit` binding only opens the panel.
 | Stage | Explicit, per named path: a present file is added to the index, a missing one is staged as a deletion, and both sides of a rename move together. Ignored files are refused. Absolute paths, `..` segments, backslashes, and anything under `.git` are refused. The index is written once after every path applies, so a failure partway leaves it untouched |
 | Unstage | Explicit, per named path: the index entry is restored from HEAD, or removed when HEAD has no such path. A conflicted path is refused |
 | Commit | Exactly what is staged, with the message as written (at most 10000 characters); nothing is staged implicitly. Refused when nothing is staged, when conflicts remain, when a rebase, cherry-pick, revert, or bisect is in progress, or when no `user.name`/`user.email` identity is configured. A merge in progress commits with both parents and clears the merge state. Hooks do not run |
-| Branches | Listed local first, at most 500 with truncation reported. Create names the branch and whether to switch to it; switch uses a safe checkout and refuses to overwrite uncommitted changes, never stashing implicitly; delete refuses the current branch. Remote-tracking branches are listed for context and are not switched to or deleted here |
-| Stash | Push names its message and whether untracked files and the index are included; pop applies one named entry and drops it only on success; drop discards one named entry. Indices shift after every action, so the list refreshes |
-| Fetch and push | One named remote per action, with credentials supplied for that action only and never stored: none, HTTPS username and password, an SSH key file, or the SSH agent. One credential offer per action; certificate verification is libgit2's default and is never overridden. Fetch uses the configured refspecs, pruning only when asked. Push sends one local branch to the same-named remote branch, never forced, and sets the upstream only when asked. Remote URLs are shown with passwords redacted. An HTTPS remote on a Windows build fails with the transport error rather than downgrading |
+| Branches | Listed local first, at most 500 with truncation reported, each marked merged or not against HEAD. Create names the branch and whether to switch to it, and a failed switch removes the branch it just created; switch uses a safe checkout and refuses to overwrite uncommitted changes, never stashing implicitly; delete refuses the current branch and an unmerged branch unless unmerged deletion is explicitly confirmed. Remote-tracking branches are listed for context and are not switched to or deleted here |
+| Stash | Push names its message (kept as written) and whether untracked files and the index are included; pop and drop name an entry by its commit id as well as its index, so a stale index refuses instead of acting on a different entry. Indices shift after every action, so the list refreshes |
+| Fetch and push | One named remote per action (at most 100 listed), with credentials supplied for that action only and never stored: none, HTTPS username and password, an SSH key file, or the SSH agent. Credentials are pinned to the remote's configured host and scheme: HTTPS credentials go only over HTTPS, SSH credentials only over SSH, and a local-path remote receives none. One credential offer per action, connect and inactivity timeouts apply, and certificate verification is libgit2's default, never overridden. Fetch uses the configured refspecs, pruning only when asked. Push sends one local branch to the same-named remote branch, never forced, and sets the upstream only when asked; if setting the upstream fails after the push lands, the report says the push landed. Remote URLs are shown with all userinfo redacted. An HTTPS remote on a Windows build fails with the transport error rather than downgrading |
 | Refresh | On panel open, on workspace change, after every action, and on the refresh button. There is no file watcher; fetch and push run only as explicit actions |
 
 ## Integrated terminal
 
 The desktop application runs real shell sessions over a
-pseudo-terminal (Unix PTY, Windows ConPTY). The interface
-commands are `terminal_spawn`, `terminal_write`,
-`terminal_resize`, `terminal_ack`, and `terminal_close`;
-output and exit are delivered as events. Flow control is
+pseudo-terminal (Unix PTY, Windows ConPTY); output and exit
+are delivered as events. Flow control is
 end to end: input crosses a bounded writer queue, output
 crosses a bounded queue in chunks of at most 16 KiB with at
 most eight unacknowledged chunks in flight, and the

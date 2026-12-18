@@ -25,6 +25,8 @@ use palim_plugin::{
     Capability, CapabilitySet, Manifest, Plugin, PluginValue, MAX_MANIFEST_BYTES, MAX_MODULE_BYTES,
 };
 use serde::Serialize;
+
+use super::blocking;
 use tauri::State;
 
 /// Most plugins installed at once.
@@ -67,16 +69,6 @@ struct Entry {
     generation: u64,
     /// An enable is instantiating outside the registry lock.
     enabling: bool,
-}
-
-async fn blocking<T, F>(work: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 impl PluginState {
@@ -322,19 +314,6 @@ pub async fn plugin_install(
     blocking(move || install_plugin(&state, &directory, &granted)).await
 }
 
-/// Loads a plugin directory with explicit capability grants.
-/// Kept as the install alias older callers use.
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-pub async fn plugin_load(
-    state: State<'_, PluginState>,
-    directory: String,
-    granted: Vec<String>,
-) -> Result<PluginSummary, String> {
-    let state = state.inner().clone();
-    blocking(move || install_plugin(&state, &directory, &granted)).await
-}
-
 /// Lists installed plugins, enabled and disabled.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
@@ -503,14 +482,6 @@ pub async fn plugin_uninstall(state: State<'_, PluginState>, id: u64) -> Result<
         Ok(())
     })
     .await
-}
-
-/// Unloads a plugin. Kept as the uninstall alias older
-/// callers use.
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-pub async fn plugin_unload(state: State<'_, PluginState>, id: u64) -> Result<(), String> {
-    plugin_uninstall(state, id).await
 }
 
 /// Calls an exported plugin function with scalar arguments.

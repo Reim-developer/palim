@@ -7,18 +7,9 @@ use std::path::{Path, PathBuf};
 
 use tauri::State;
 
+use super::blocking;
 use crate::lsp;
 use crate::state::{lock, lsp_snapshot, lsp_sync_async, EditorState};
-
-async fn blocking<T, F>(work: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())?
-}
 
 fn document_path(state: &EditorState, id: u64) -> Option<PathBuf> {
     let documents = lock(state).ok()?;

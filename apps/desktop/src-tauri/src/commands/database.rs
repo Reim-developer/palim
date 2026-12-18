@@ -21,6 +21,8 @@ use palim_db::{
     ColumnInfo, DbSession, Page, Param, PgConfig, PgSession, Schema, Viewer, Writable, WriteOutcome,
 };
 use serde::Serialize;
+
+use super::{blocking, file_name};
 use tauri::State;
 
 /// Most databases open at once.
@@ -61,13 +63,6 @@ struct Entry {
     session: Arc<Mutex<Box<dyn DbSession>>>,
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
-}
-
 /// What the frontend needs to render an opened database.
 #[derive(Serialize)]
 pub struct DatabaseSummary {
@@ -80,16 +75,6 @@ pub struct DatabaseSummary {
     writable: bool,
     in_transaction: bool,
     schema: Schema,
-}
-
-async fn blocking<T, F>(work: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 impl DatabaseState {

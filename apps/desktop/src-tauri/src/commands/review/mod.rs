@@ -28,6 +28,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use palim_core::{AppliedTransaction, MergeOutcome, VerifiedTransaction};
+
+pub(super) use super::blocking;
+use super::file_name;
 use serde::Serialize;
 use tauri::State;
 
@@ -87,16 +90,6 @@ pub(super) struct AppliedRecord {
     pub(super) document_name: String,
     pub(super) title: String,
     pub(super) applied: AppliedTransaction,
-}
-
-pub(super) async fn blocking<T, F>(work: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 impl ReviewState {
@@ -164,13 +157,6 @@ pub(super) fn preview(text: &str, budget: &mut usize) -> (String, bool) {
     }
     *budget -= end;
     (text[..end].to_owned(), true)
-}
-
-pub(super) fn file_name(path: &str) -> String {
-    Path::new(path).file_name().map_or_else(
-        || path.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 pub(super) fn document_text(

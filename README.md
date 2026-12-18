@@ -71,7 +71,8 @@ unsaved state.
   at a time, or run one read-only statement. Read-only is the
   default; a writable session is opened or connected
   explicitly, writes run through a separate execute action
-  with explicit begin, commit, and rollback, and opening a
+  that accepts write statements only, with explicit begin,
+  commit, and rollback, and opening a
   writable SQLite file never creates one. `ATTACH`, extension
   loading, and write pragmas are rejected, parameters are
   bound, cell previews are truncated with their true lengths
@@ -96,8 +97,9 @@ unsaved state.
   for the session.
 - Review panel (the rail): structural three-way merge and
   verified agent transactions over the open document. A merge
-  names its base and theirs files, shows each conflict with
-  base, ours, and theirs verbatim, and applies only the
+  names its base and theirs files, shows each conflict as a
+  bounded preview of base, ours, and theirs (the exact text
+  stays server-side), and applies only the
   resolutions chosen per conflict -- and only while the
   document still holds the text the merge started from. An
   agent proposal is previewed with its validation outcome,
