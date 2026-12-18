@@ -29,8 +29,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let level = if line.is_multiple_of(997) {
             "ERROR" 
         } else {
-        "INFO" 
-               };
+                "INFO" 
+        };
         let text = format!(
             "2026-12-18T02:00:{:02}.{:03}Z {level} worker={} request={line} \
              path=/api/items/{} status=200 latency_ms={}\n",
