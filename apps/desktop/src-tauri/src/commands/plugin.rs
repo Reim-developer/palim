@@ -29,6 +29,10 @@ use tauri::State;
 
 /// Most plugins installed at once.
 const MAX_INSTALLED_PLUGINS: usize = 32;
+/// Most linear memory enabled plugins may declare in
+/// aggregate. Per-plugin caps alone allow 32 plugins at
+/// 64 MiB each; the aggregate is the real bound.
+const MAX_AGGREGATE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Installed plugins, keyed by stable id. Cloning the state
 /// is cheap, so a command can move its clone into
@@ -55,6 +59,14 @@ struct Entry {
     directory: String,
     granted: Vec<String>,
     plugin: Option<Arc<Mutex<Plugin>>>,
+    /// Declared linear-memory cap while enabled.
+    memory_bytes: usize,
+    /// Bumped on every enable claim and disable, so a call
+    /// or enable that started before a disable can tell it
+    /// lost the race instead of acting on a stale instance.
+    generation: u64,
+    /// An enable is instantiating outside the registry lock.
+    enabling: bool,
 }
 
 async fn blocking<T, F>(work: F) -> Result<T, String>
@@ -74,16 +86,31 @@ impl PluginState {
             .map_err(|_| "plugin registry is unavailable".to_owned())
     }
 
-    fn plugin(&self, id: u64) -> Result<Arc<Mutex<Plugin>>, String> {
+    fn plugin(&self, id: u64) -> Result<(Arc<Mutex<Plugin>>, u64), String> {
         let registry = self.registry()?;
         let entry = registry
             .by_id
             .get(&id)
             .ok_or_else(|| format!("plugin {id} is not installed"))?;
         let plugin = entry.plugin.clone();
+        let generation = entry.generation;
         let name = entry.summary.name.clone();
         drop(registry);
-        plugin.ok_or_else(|| format!("plugin {name} is disabled"))
+        plugin
+            .map(|plugin| (plugin, generation))
+            .ok_or_else(|| format!("plugin {name} is disabled"))
+    }
+
+    /// Whether `generation` is still the enabled instance
+    /// for `id`. Checked after taking the plugin lock: a
+    /// disable that landed while the call waited must win.
+    fn still_enabled(&self, id: u64, generation: u64) -> bool {
+        self.registry().is_ok_and(|registry| {
+            registry
+                .by_id
+                .get(&id)
+                .is_some_and(|entry| entry.plugin.is_some() && entry.generation == generation)
+        })
     }
 }
 
@@ -234,6 +261,18 @@ fn install_plugin(
             "at most {MAX_INSTALLED_PLUGINS} plugins can be installed at once"
         ));
     }
+    let aggregate: usize = registry
+        .by_id
+        .values()
+        .filter(|entry| entry.plugin.is_some())
+        .map(|entry| entry.memory_bytes)
+        .sum();
+    if aggregate + plugin.manifest().limits.memory_bytes > MAX_AGGREGATE_MEMORY_BYTES {
+        return Err(format!(
+            "enabled plugins may declare at most {} MiB of memory in aggregate; disable one first",
+            MAX_AGGREGATE_MEMORY_BYTES / (1024 * 1024)
+        ));
+    }
     registry.next_id += 1;
     let id = registry.next_id;
     let result = summary(id, directory, granted, &plugin);
@@ -243,6 +282,9 @@ fn install_plugin(
             summary: result.clone(),
             directory: directory.to_owned(),
             granted: granted.to_vec(),
+            memory_bytes: plugin.manifest().limits.memory_bytes,
+            generation: 0,
+            enabling: false,
             plugin: Some(Arc::new(Mutex::new(plugin))),
         },
     );
@@ -321,39 +363,75 @@ pub async fn plugin_enable(
 ) -> Result<PluginSummary, String> {
     let state = state.inner().clone();
     blocking(move || {
-        let (directory, granted, name) = {
-            let registry = state.registry()?;
+        /* Claim the enable under the lock: a second enable
+         * is refused instead of instantiating a rival, and
+         * the generation tells this enable whether a
+         * disable landed while it was loading. */
+        let (directory, granted, name, generation) = {
+            let mut registry = state.registry()?;
             let entry = registry
                 .by_id
-                .get(&id)
+                .get_mut(&id)
                 .ok_or_else(|| format!("plugin {id} is not installed"))?;
             if entry.plugin.is_some() {
                 let summary = entry.summary.clone();
                 drop(registry);
                 return Ok(summary);
             }
+            if entry.enabling {
+                return Err(format!("plugin {} is already being enabled", entry.summary.name));
+            }
+            entry.enabling = true;
+            entry.generation += 1;
             let found = (
                 entry.directory.clone(),
                 entry.granted.clone(),
                 entry.summary.name.clone(),
+                entry.generation,
             );
             drop(registry);
             found
         };
-        let (root, manifest) = read_manifest(&directory)?;
-        if manifest.name != name {
+        let loaded = (|| {
+            let (root, manifest) = read_manifest(&directory)?;
+            if manifest.name != name {
+                return Err(format!(
+                    "directory now holds plugin {}, not {name}; uninstall and install again",
+                    manifest.name
+                ));
+            }
+            instantiate(&root, manifest, &granted)
+        })();
+        let mut registry = state.registry()?;
+        let Some(entry) = registry.by_id.get_mut(&id) else {
+            return Err(format!("plugin {id} is not installed"));
+        };
+        entry.enabling = false;
+        if entry.generation != generation || entry.plugin.is_some() {
+            /* A disable or uninstall won the race; the
+             * freshly loaded instance is dropped, never
+             * published over it. */
+            return Err(format!("plugin {name} was disabled while enabling"));
+        }
+        let plugin = loaded?;
+        let aggregate: usize = registry
+            .by_id
+            .iter()
+            .filter(|(other, entry)| **other != id && entry.plugin.is_some())
+            .map(|(_, entry)| entry.memory_bytes)
+            .sum();
+        if aggregate + plugin.manifest().limits.memory_bytes > MAX_AGGREGATE_MEMORY_BYTES {
             return Err(format!(
-                "directory now holds plugin {}, not {name}; uninstall and install again",
-                manifest.name
+                "enabled plugins may declare at most {} MiB of memory in aggregate; disable one first",
+                MAX_AGGREGATE_MEMORY_BYTES / (1024 * 1024)
             ));
         }
-        let plugin = instantiate(&root, manifest, &granted)?;
-        let mut registry = state.registry()?;
         let entry = registry
             .by_id
             .get_mut(&id)
             .ok_or_else(|| format!("plugin {id} is not installed"))?;
         entry.summary = summary(id, &directory, &granted, &plugin);
+        entry.memory_bytes = plugin.manifest().limits.memory_bytes;
         entry.plugin = Some(Arc::new(Mutex::new(plugin)));
         let summary = entry.summary.clone();
         drop(registry);
@@ -382,6 +460,7 @@ pub async fn plugin_disable(
                 .get_mut(&id)
                 .ok_or_else(|| format!("plugin {id} is not installed"))?;
             entry.summary.enabled = false;
+            entry.generation += 1;
             let plugin = entry.plugin.take();
             drop(registry);
             plugin
@@ -447,10 +526,13 @@ pub async fn plugin_call(
 ) -> Result<PluginCallResult, String> {
     let state = state.inner().clone();
     blocking(move || {
-        let plugin = state.plugin(id)?;
+        let (plugin, generation) = state.plugin(id)?;
         let mut plugin = plugin
             .lock()
             .map_err(|_| "plugin is unavailable".to_owned())?;
+        if !state.still_enabled(id, generation) {
+            return Err("plugin was disabled before the call ran".to_owned());
+        }
         let values = plugin
             .call(&function, &args)
             .map_err(|error| error.to_string())?;
@@ -475,10 +557,13 @@ pub async fn plugin_call_text(
 ) -> Result<PluginTextResult, String> {
     let state = state.inner().clone();
     blocking(move || {
-        let plugin = state.plugin(id)?;
+        let (plugin, generation) = state.plugin(id)?;
         let mut plugin = plugin
             .lock()
             .map_err(|_| "plugin is unavailable".to_owned())?;
+        if !state.still_enabled(id, generation) {
+            return Err("plugin was disabled before the call ran".to_owned());
+        }
         let text = plugin
             .call_text(&function, &text)
             .map_err(|error| error.to_string())?;

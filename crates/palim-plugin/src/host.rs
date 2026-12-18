@@ -27,6 +27,11 @@ use crate::{PluginError, Result};
 /// Host import module name for capability functions.
 pub const HOST_MODULE: &str = "palim";
 
+/// Most exported functions one plugin may declare.
+pub const MAX_EXPORTS: usize = 1_000;
+/// Most total export-name bytes one plugin may declare.
+pub const MAX_EXPORT_NAME_BYTES: usize = 64 * 1024;
+
 /// Host-side state reachable from capability functions.
 pub struct HostState {
     limits: StoreLimits,
@@ -112,11 +117,24 @@ impl Plugin {
             .and_then(|instance| instance.start(&mut store))
             .map_err(|error| map_trap(&error))?;
 
-        let mut exports: Vec<String> = module
-            .exports()
-            .filter(|export| matches!(export.ty(), ExternType::Func(_)))
-            .map(|export| export.name().to_owned())
-            .collect();
+        /* Exports are listed in every summary clone, so
+         * their count and total name bytes are capped at
+         * load: a module with 100,000 exports is refused,
+         * not summarized. */
+        let mut exports: Vec<String> = Vec::new();
+        let mut export_bytes = 0_usize;
+        for export in module.exports() {
+            if !matches!(export.ty(), ExternType::Func(_)) {
+                continue;
+            }
+            export_bytes += export.name().len();
+            if exports.len() >= MAX_EXPORTS || export_bytes > MAX_EXPORT_NAME_BYTES {
+                return Err(PluginError::InvalidModule(format!(
+                    "module exports more than {MAX_EXPORTS} functions or {MAX_EXPORT_NAME_BYTES} name bytes"
+                )));
+            }
+            exports.push(export.name().to_owned());
+        }
         exports.sort();
         Ok(Self {
             manifest,
@@ -304,6 +322,16 @@ fn host_log(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> i32 {
     };
     if len > MAX_LOG_MESSAGE_BYTES {
         return -1;
+    }
+    /* The cap check comes before the copy: a plugin
+     * flooding the log must not make the host allocate and
+     * copy every message just to drop it. */
+    {
+        let state = caller.data_mut();
+        if state.log.len() >= MAX_LOG_MESSAGES || state.log_bytes + len > MAX_LOG_BYTES {
+            state.dropped_log_messages = state.dropped_log_messages.saturating_add(1);
+            return -1;
+        }
     }
     let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
         return -1;

@@ -262,3 +262,13 @@ fn start_function_cannot_hang_loading() {
     );
     assert!(matches!(result, Err(PluginError::FuelExhausted)));
 }
+
+#[test]
+fn export_flood_is_refused_at_load() {
+    let mut wat = String::from("(module");
+    for index in 0..=palim_plugin::MAX_EXPORTS {
+        wat.push_str(&format!(" (func (export \"f{index}\"))"));
+    }
+    wat.push(')');
+    assert!(load(&wat, "", &CapabilitySet::none()).is_err());
+}

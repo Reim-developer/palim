@@ -84,10 +84,10 @@ fn text_transform_round_trips_through_guest_memory() {
         plugin.call_bytes("echo_bytes", &[0, 159, 255]).unwrap(),
         [0, 159, 255]
     );
-    /* In-place results are freed once, not twice: three
-     * calls, three frees. */
+    /* In-place results are freed once, not twice, and the
+     * empty call allocates and frees nothing: two frees. */
     let count = plugin.call("free_count", &[]).unwrap();
-    assert_eq!(count, [palim_plugin::PluginValue::I32 { value: 3 }]);
+    assert_eq!(count, [palim_plugin::PluginValue::I32 { value: 2 }]);
 }
 
 #[test]
@@ -168,4 +168,23 @@ fn non_utf8_output_is_an_error_not_a_lossy_conversion() {
     let mut plugin = load(wat);
     assert!(plugin.call_text("bad", "hello").is_err());
     assert_eq!(plugin.call_bytes("bad", b"hello").unwrap(), [0xff, 0xfe]);
+}
+
+#[test]
+fn empty_text_needs_no_allocation() {
+    /* The allocator refuses zero-length requests with -1,
+     * as real allocators do; empty input and empty output
+     * still round-trip. */
+    let mut plugin = load(
+        r#"(module (memory (export "memory") 1)
+             (func (export "palim_alloc") (param i32) (result i32)
+               (if (result i32) (i32.eqz (local.get 0))
+                 (then (i32.const -1))
+                 (else (i32.const 1024))))
+             (func (export "echo") (param i32 i32) (result i64)
+               (i64.or (i64.shl (i64.extend_i32_u (local.get 0)) (i64.const 32))
+                       (i64.extend_i32_u (local.get 1)))))"#,
+    );
+    assert_eq!(plugin.call_text("echo", "").unwrap(), "");
+    assert_eq!(plugin.call_text("echo", "hi").unwrap(), "hi");
 }

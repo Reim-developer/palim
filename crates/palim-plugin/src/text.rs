@@ -76,8 +76,16 @@ impl Plugin {
         let input_len = i32::try_from(input.len()).map_err(|_| {
             PluginError::InvalidCall("input does not fit the plugin ABI".to_owned())
         })?;
-        let input_ptr = call_alloc(self, parts.alloc, input_len)?;
-        write_guest(self, parts.memory, input_ptr, input)?;
+        /* Empty input needs no allocation: an allocator
+         * may legitimately refuse a zero-length request
+         * with -1, and that is not a failed call. */
+        let input_ptr = if input.is_empty() {
+            0
+        } else {
+            let ptr = call_alloc(self, parts.alloc, input_len)?;
+            write_guest(self, parts.memory, ptr, input)?;
+            ptr
+        };
 
         let packed = call_packed(self, parts.function, input_ptr, input_len);
         let output = packed.and_then(|packed| read_packed(self, parts.memory, packed));
@@ -212,6 +220,12 @@ fn read_packed(plugin: &Plugin, memory: Memory, packed: i64) -> Result<((i32, i3
     let packed = u64::try_from(packed).map_err(|_| out_of_bounds())?;
     let ptr = u32::try_from(packed >> 32).map_err(|_| out_of_bounds())?;
     let len = u32::try_from(packed & 0xffff_ffff).map_err(|_| out_of_bounds())?;
+    /* Empty output may carry any pointer, including the
+     * allocator's -1 refusal spelling; there is nothing to
+     * read or free. */
+    if len == 0 {
+        return Ok(((0, 0), Vec::new()));
+    }
     let len_usize = usize::try_from(len).map_err(|_| out_of_bounds())?;
     if len_usize > MAX_PLUGIN_BYTES {
         return Err(PluginError::InvalidCall(format!(
@@ -243,7 +257,10 @@ fn free_buffers(
     let Some(free) = &parts.free else {
         return Ok(());
     };
-    let mut ranges = vec![(input_ptr, input_len)];
+    let mut ranges = Vec::new();
+    if input_len > 0 {
+        ranges.push((input_ptr, input_len));
+    }
     if let Some(((ptr, len), _)) = output {
         /* An in-place transform returns its input buffer;
          * freeing it twice would corrupt the guest heap. */

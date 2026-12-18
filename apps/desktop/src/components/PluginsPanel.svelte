@@ -25,6 +25,11 @@
     if (visible) untrack(() => void plugins.refresh());
   });
 
+  const capabilityText: Record<string, string> = {
+    log: "write messages to the plugin log",
+    clock: "read elapsed time since the plugin loaded",
+  };
+
   async function pick(): Promise<void> {
     const path = await plugins.pickDirectory();
     if (path !== null) directory = path;
@@ -60,8 +65,8 @@
       <button
         type="button"
         class="git-commit-btn"
-        disabled={plugins.busy || directory.trim() === ""}
-        onclick={() => void plugins.inspect(directory.trim())}
+        disabled={plugins.busy || directory === ""}
+        onclick={() => void plugins.inspect(directory)}
       >
         Inspect manifest
       </button>
@@ -73,11 +78,13 @@
         <div class="review-card-head">
           <span>{info.name} {info.version}</span>
         </div>
-        <p class="panel-note">Entry: {info.entry}</p>
         {#if info.capabilities.length === 0}
           <p class="panel-note">Requests no capabilities.</p>
         {:else}
-          <p class="panel-note">Grant only what you mean to allow:</p>
+          <p class="panel-note">
+            This plugin loads only with every capability it
+            requests. Grant all of them, or do not install it:
+          </p>
           {#each info.capabilities as capability (capability)}
             <label class="git-check">
               <input
@@ -86,14 +93,14 @@
                 onchange={(event) =>
                   plugins.toggleGrant(capability, event.currentTarget.checked)}
               />
-              {capability}
+              {capability}: {capabilityText[capability] ?? capability}
             </label>
           {/each}
         {/if}
         <button
           type="button"
           class="git-commit-btn"
-          disabled={plugins.busy}
+          disabled={plugins.busy || !plugins.grantsComplete}
           onclick={() => void plugins.install()}
         >
           Install and load
@@ -116,11 +123,9 @@
             ? "none"
             : plugin.granted.join(", ")}
         </p>
-        <p class="panel-note">
-          Exports: {plugin.exports.length === 0
-            ? "none"
-            : plugin.exports.join(", ")}
-        </p>
+        {#if plugin.exports.length === 0}
+          <p class="panel-note">No callable functions.</p>
+        {/if}
         <div class="git-form-row">
           {#if plugin.enabled}
             <button

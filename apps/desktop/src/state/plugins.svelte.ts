@@ -58,6 +58,18 @@ class PluginsStore {
     });
   }
 
+  /** Whether every requested capability is granted. The
+   * host loads a plugin only with all of them, so the
+   * panel offers install only in that state. */
+  get grantsComplete(): boolean {
+    return (
+      this.inspected !== null &&
+      this.inspected.info.capabilities.every((capability) =>
+        this.grants.includes(capability),
+      )
+    );
+  }
+
   toggleGrant(capability: string, granted: boolean): void {
     this.grants = granted
       ? [...this.grants, capability]
