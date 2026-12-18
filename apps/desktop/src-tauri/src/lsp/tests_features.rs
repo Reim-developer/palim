@@ -1,5 +1,6 @@
 use super::actions::normalize_code_actions;
 use super::apply::prepare_edits;
+#[cfg_attr(windows, allow(unused_imports))]
 use super::edit::{canonical_path_key, normalize_workspace_edit, validate_workspace_edit};
 use super::normalize::normalize_locations;
 use super::signature::normalize_signature_help;
