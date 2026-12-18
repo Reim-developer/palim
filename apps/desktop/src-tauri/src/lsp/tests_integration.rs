@@ -33,6 +33,9 @@ fn scratch_root(tag: &str) -> std::path::PathBuf {
 #[test]
 #[allow(clippy::too_many_lines)] // One end-to-end scenario.
 fn real_pyright_answers() {
+    let _env_guard = super::PYRIGHT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !server_available("PALIM_PYRIGHT_LANGSERVER", "pyright-langserver") {
         eprintln!("skipping real_pyright_answers: pyright-langserver not found");
         return;
