@@ -109,7 +109,15 @@ fn signal_exit_names_the_signal() {
     manager.close(info.id).unwrap();
 }
 
-#[cfg(unix)]
+/* The grandchild tests below are Linux-only. Session-wide
+ * cleanup there scans /proc and signals every member; on
+ * other Unix platforms only the leader's process group is
+ * reachable (see process.rs), and the pseudo-terminal may
+ * report end-of-output when the leader exits even while a
+ * grandchild still holds it, as macOS does. Asserting the
+ * Linux guarantee on macOS would test the platform, not
+ * this code. */
+#[cfg(target_os = "linux")]
 #[test]
 fn grandchild_output_after_shell_exit_is_delivered() {
     let manager = TerminalManager::default();
@@ -151,7 +159,7 @@ fn grandchild_output_after_shell_exit_is_delivered() {
     manager.close(info.id).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn close_terminates_a_hup_resistant_grandchild() {
     let manager = TerminalManager::default();
@@ -215,7 +223,7 @@ fn close_all_for_exit_skips_the_grace_when_all_exited() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn close_all_for_exit_kills_a_hup_resistant_grandchild() {
     let manager = TerminalManager::default();
@@ -259,7 +267,7 @@ fn close_all_for_exit_kills_a_hup_resistant_grandchild() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn close_then_quit_within_the_grace_kills_a_hup_resistant_grandchild() {
     let manager = TerminalManager::default();

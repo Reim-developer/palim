@@ -469,7 +469,9 @@ fn operation_in_progress_blocks_commit() {
     let _ = branch;
 }
 
-#[cfg(unix)]
+/* Linux only: APFS rejects non-UTF-8 names outright, so
+ * the fixture cannot be created on macOS. */
+#[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_filename_is_flagged_lossy() {
     use std::os::unix::ffi::OsStrExt;

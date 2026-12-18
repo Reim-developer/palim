@@ -94,8 +94,10 @@ impl ChunkQueue {
 /// only after buffered output has been delivered and
 /// acknowledged, but never longer than `EXIT_MAX_WAIT` even
 /// when the consumer is slow; output a grandchild writes
-/// afterwards is still delivered, after the exit. Delivery
-/// blocks on a condition variable between events.
+/// afterwards is still delivered, after the exit, where
+/// the pseudo-terminal keeps reporting it (on macOS the
+/// reader sees end-of-output when the leader exits).
+/// Delivery blocks on a condition variable between events.
 pub(super) fn stream_session(
     id: u64,
     reader: Box<dyn Read + Send>,

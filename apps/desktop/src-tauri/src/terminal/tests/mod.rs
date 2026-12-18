@@ -82,7 +82,9 @@ pub(super) fn wait_for_output(
                 }
             }
             Ok(_) => {}
-            Err(error) => panic!("event channel failed: {error}"),
+            Err(error) => {
+                panic!("event channel failed waiting for {needle}: {error}; output: {output}")
+            }
         }
     }
     output

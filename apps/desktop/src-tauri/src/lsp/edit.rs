@@ -32,20 +32,30 @@ fn normalize_text_edit(value: &Value) -> Option<LspTextEdit> {
 
 /// Identity of a path for duplicate and containment checks:
 /// canonical where the filesystem allows (symlinks resolved),
-/// else the canonical parent plus the file name, else a
-/// lexical normalization of `.` and `..`. Two spellings of
-/// one file must compare equal, or a server could list it
-/// twice and have both halves applied against the same
-/// original ranges. Windows paths compare case-insensitively.
+/// else the canonical form of the longest existing ancestor
+/// plus the remaining components, lexically normalized. Two
+/// spellings of one file must compare equal, or a server
+/// could list it twice and have both halves applied against
+/// the same original ranges. The ancestor step matters where
+/// a prefix is itself a symlink (`/tmp` on macOS): a purely
+/// lexical fallback for `/tmp/sub/../a.py` would not match
+/// the canonical-parent key of `/tmp/a.py`. Windows paths
+/// compare case-insensitively.
 pub fn canonical_path_key(path: &Path) -> PathBuf {
-    let resolved =
-        path.canonicalize()
-            .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
-                (Some(parent), Some(name)) => parent
-                    .canonicalize()
-                    .map_or_else(|_| lexical_normalize(path), |parent| parent.join(name)),
-                _ => lexical_normalize(path),
-            });
+    let resolved = path.canonicalize().unwrap_or_else(|_| {
+        let normalized = lexical_normalize(path);
+        let mut ancestor = normalized.as_path();
+        loop {
+            if let Ok(canonical) = ancestor.canonicalize() {
+                let suffix = normalized.strip_prefix(ancestor).unwrap_or(&normalized);
+                return canonical.join(suffix);
+            }
+            match ancestor.parent() {
+                Some(parent) => ancestor = parent,
+                None => return normalized,
+            }
+        }
+    });
     if cfg!(windows) {
         PathBuf::from(resolved.display().to_string().to_lowercase())
     } else {
