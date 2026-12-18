@@ -68,7 +68,7 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
   msrv:
-    name: Rust MSRV (palim-core, 1.85.0)
+    name: Rust MSRV (palim-core, 1.88.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -88,15 +88,15 @@ jobs:
             libxdo-dev \
             wget
 
-      - name: Install Rust 1.85.0
+      - name: Install Rust 1.88.0
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.85.0"
+          toolchain: "1.88.0"
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.85.0
+          key: msrv-1.88.0
 
       - name: Check palim-core on MSRV
         run: cargo check -p palim-core --all-targets --locked
