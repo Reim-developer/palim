@@ -162,12 +162,10 @@ impl StoredDiagnostic {
             end_line: self.end_line,
             end_column: utf16_column_to_char(&line_text(self.end_line), self.end),
             severity: self.severity.to_owned(),
-            message: match &self.code {
-                Some(code) => {
-                    cap_display(&format!("{} ({code})", self.message), DISPLAY_TEXT_LIMIT)
-                }
-                None => self.message.clone(),
-            },
+            message: self.code.as_ref().map_or_else(
+                || self.message.clone(),
+                |code| cap_display(&format!("{} ({code})", self.message), DISPLAY_TEXT_LIMIT),
+            ),
             source: self.source.clone(),
         }
     }

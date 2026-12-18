@@ -9,8 +9,8 @@ use palim_core::Document;
 
 #[test]
 fn edits_after_torn_tail_still_recover() {
-    let _temp_guard_5 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_5.path().to_path_buf();
+    let temp_guard_5 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_5.path().to_path_buf();
     let path = directory.join("note.txt");
     fs::write(&path, "base").unwrap();
     {

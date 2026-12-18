@@ -35,8 +35,8 @@ fn session_runs_commands_and_reports_exit() {
 #[cfg(unix)]
 #[test]
 fn session_starts_in_the_requested_folder() {
-    let _temp_guard_23 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_23.path().to_path_buf();
+    let temp_guard_23 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_23.path().to_path_buf();
     let manager = TerminalManager::default();
     let (sink, receiver) = collect_sink();
     let info = manager.spawn(&sh_request(&directory), sink).unwrap();

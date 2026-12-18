@@ -73,8 +73,8 @@ fn unsolicited_apply_edit_is_refused_and_solicited_one_applies() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let _temp_guard_22 = tempfile::tempdir().unwrap();
-    let root = _temp_guard_22.path().to_path_buf();
+    let temp_guard_22 = tempfile::tempdir().unwrap();
+    let root = temp_guard_22.path().to_path_buf();
     let marker = root.join("applied.txt");
     let script = root.join("fake-server.py");
     std::fs::write(&script, fake_server_script(&root, &marker)).unwrap();

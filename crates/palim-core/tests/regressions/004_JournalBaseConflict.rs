@@ -8,8 +8,8 @@ use palim_core::Document;
 
 #[test]
 fn journal_for_changed_file_is_not_replayed() {
-    let _temp_guard_6 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_6.path().to_path_buf();
+    let temp_guard_6 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_6.path().to_path_buf();
     let path = directory.join("note.txt");
     fs::write(&path, "original").unwrap();
     {

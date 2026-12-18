@@ -168,8 +168,8 @@ fn unbounded_query_is_interrupted_by_the_budget() {
 
 #[test]
 fn non_database_files_are_rejected() {
-    let _temp_guard_9 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_9.path().to_path_buf();
+    let temp_guard_9 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_9.path().to_path_buf();
     let text = directory.join("notes.txt");
     std::fs::write(&text, "hello, not a database").unwrap();
     assert!(matches!(Viewer::open(&text), Err(DbError::NotSqlite(_))));

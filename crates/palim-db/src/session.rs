@@ -92,15 +92,15 @@ impl DbSession for Viewer {
     }
 
     fn schema(&mut self) -> Result<Schema> {
-        Viewer::schema(self)
+        Self::schema(self)
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
-        Viewer::columns(self, table)
+        Self::columns(self, table)
     }
 
     fn table_page(&mut self, table: &str, offset: usize, limit: usize) -> Result<Page> {
-        Viewer::table_page(self, table, offset, limit)
+        Self::table_page(self, table, offset, limit)
     }
 
     fn query_page(
@@ -110,7 +110,7 @@ impl DbSession for Viewer {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        Viewer::query_page(self, sql, params, offset, limit)
+        Self::query_page(self, sql, params, offset, limit)
     }
 
     fn execute(&mut self, _sql: &str, _params: &[Param]) -> Result<WriteOutcome> {
@@ -136,19 +136,19 @@ impl DbSession for Writable {
     }
 
     fn in_transaction(&self) -> bool {
-        Writable::in_transaction(self)
+        Self::in_transaction(self)
     }
 
     fn schema(&mut self) -> Result<Schema> {
-        Writable::schema(self)
+        Self::schema(self)
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
-        Writable::columns(self, table)
+        Self::columns(self, table)
     }
 
     fn table_page(&mut self, table: &str, offset: usize, limit: usize) -> Result<Page> {
-        Writable::table_page(self, table, offset, limit)
+        Self::table_page(self, table, offset, limit)
     }
 
     fn query_page(
@@ -158,45 +158,45 @@ impl DbSession for Writable {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        Writable::query_page(self, sql, params, offset, limit)
+        Self::query_page(self, sql, params, offset, limit)
     }
 
     fn execute(&mut self, sql: &str, params: &[Param]) -> Result<WriteOutcome> {
-        Writable::execute(self, sql, params)
+        Self::execute(self, sql, params)
     }
 
     fn begin(&mut self) -> Result<()> {
-        Writable::begin(self)
+        Self::begin(self)
     }
 
     fn commit(&mut self) -> Result<()> {
-        Writable::commit(self)
+        Self::commit(self)
     }
 
     fn rollback(&mut self) -> Result<()> {
-        Writable::rollback(self)
+        Self::rollback(self)
     }
 }
 
 impl DbSession for PgSession {
     fn writable(&self) -> bool {
-        PgSession::writable(self)
+        Self::writable(self)
     }
 
     fn in_transaction(&self) -> bool {
-        PgSession::in_transaction(self)
+        Self::in_transaction(self)
     }
 
     fn schema(&mut self) -> Result<Schema> {
-        PgSession::schema(self)
+        Self::schema(self)
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
-        PgSession::columns(self, table)
+        Self::columns(self, table)
     }
 
     fn table_page(&mut self, table: &str, offset: usize, limit: usize) -> Result<Page> {
-        PgSession::table_page(self, table, offset, limit)
+        Self::table_page(self, table, offset, limit)
     }
 
     fn query_page(
@@ -206,22 +206,22 @@ impl DbSession for PgSession {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        PgSession::query_page(self, sql, params, offset, limit)
+        Self::query_page(self, sql, params, offset, limit)
     }
 
     fn execute(&mut self, sql: &str, params: &[Param]) -> Result<WriteOutcome> {
-        PgSession::execute(self, sql, params)
+        Self::execute(self, sql, params)
     }
 
     fn begin(&mut self) -> Result<()> {
-        PgSession::begin(self)
+        Self::begin(self)
     }
 
     fn commit(&mut self) -> Result<()> {
-        PgSession::commit(self)
+        Self::commit(self)
     }
 
     fn rollback(&mut self) -> Result<()> {
-        PgSession::rollback(self)
+        Self::rollback(self)
     }
 }

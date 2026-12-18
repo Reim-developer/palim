@@ -242,8 +242,8 @@ fn location_targets_must_be_regular_files() {
 
 #[test]
 fn location_cache_reads_only_needed_lines() {
-    let _temp_guard_19 = tempfile::tempdir().unwrap();
-    let root = _temp_guard_19.path().to_path_buf();
+    let temp_guard_19 = tempfile::tempdir().unwrap();
+    let root = temp_guard_19.path().to_path_buf();
     let path = root.join("target.py");
     let big = "a".repeat(1_000_000);
     std::fs::write(&path, format!("{big}\nx\u{1F600}y\n{big}\n")).unwrap();
@@ -302,8 +302,8 @@ fn location_cache_caps_total_bytes_across_files() {
      * the first fits the 4 MiB total cache budget and
      * converts its column, the rest keep raw columns
      * instead of multiplying the cache per file. */
-    let _temp_guard_20 = tempfile::tempdir().unwrap();
-    let root = _temp_guard_20.path().to_path_buf();
+    let temp_guard_20 = tempfile::tempdir().unwrap();
+    let root = temp_guard_20.path().to_path_buf();
     let line = "\u{1F600}".repeat(600_000);
     let mut items = Vec::new();
     for index in 0..3 {

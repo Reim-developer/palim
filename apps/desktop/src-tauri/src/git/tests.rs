@@ -94,8 +94,8 @@ fn unborn_repository_reports_branch_and_untracked() {
 
 #[test]
 fn folder_outside_a_repository_is_a_plain_state() {
-    let _temp_guard_25 = tempfile::tempdir().unwrap();
-    let root = _temp_guard_25.path().to_path_buf();
+    let temp_guard_25 = tempfile::tempdir().unwrap();
+    let root = temp_guard_25.path().to_path_buf();
     /* The temp directory itself must not be inside a repository
      * for this to hold; if it ever is, the state is "ok" and the
      * test says so instead of passing silently. */
@@ -421,8 +421,8 @@ fn long_diff_lines_are_shortened_visibly() {
 
 #[test]
 fn commit_without_identity_says_what_to_set() {
-    let _temp_guard_26 = tempfile::tempdir().unwrap();
-    let root = _temp_guard_26.path().to_path_buf();
+    let temp_guard_26 = tempfile::tempdir().unwrap();
+    let root = temp_guard_26.path().to_path_buf();
     let repository = git2::Repository::init(&root).unwrap();
     /* Isolate from any global identity on the test machine. */
     let mut config = repository.config().unwrap();

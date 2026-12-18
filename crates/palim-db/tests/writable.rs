@@ -141,8 +141,8 @@ fn schema_writes_and_returning_work() {
 
 #[test]
 fn write_open_never_creates_a_file() {
-    let _temp_guard_11 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_11.path().to_path_buf();
+    let temp_guard_11 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_11.path().to_path_buf();
     let path = directory.join("missing.db");
     assert!(Writable::open(&path).is_err());
     assert!(!path.exists());

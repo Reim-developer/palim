@@ -98,7 +98,7 @@ pub fn open(root: &Path) -> Result<Option<Repository>, String> {
 
 /// The repository at `root`, or the plain error every
 /// mutation reports when the folder is in none.
-pub(super) fn repository_at(root: &Path) -> Result<Repository, String> {
+pub fn repository_at(root: &Path) -> Result<Repository, String> {
     open(root)?.ok_or_else(|| "This folder is not in a Git repository".to_owned())
 }
 

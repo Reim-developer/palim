@@ -357,7 +357,7 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> ReadOutcome {
         let mut remaining = length as u64;
         let mut sink = [0_u8; 8192];
         while remaining > 0 {
-            let want = remaining.min(sink.len() as u64) as usize;
+            let want = usize::try_from(remaining.min(sink.len() as u64)).unwrap_or(sink.len());
             match reader.read(&mut sink[..want]) {
                 Ok(0) | Err(_) => return ReadOutcome::Eof,
                 Ok(read) => remaining -= read as u64,
@@ -372,8 +372,5 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> ReadOutcome {
     if structural_tokens(&body) > MAX_MESSAGE_NODES {
         return ReadOutcome::Skipped;
     }
-    match serde_json::from_slice(&body) {
-        Ok(message) => ReadOutcome::Message(message),
-        Err(_) => ReadOutcome::Eof,
-    }
+    serde_json::from_slice(&body).map_or(ReadOutcome::Eof, ReadOutcome::Message)
 }

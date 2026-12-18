@@ -230,8 +230,8 @@ mod tests {
 
     #[test]
     fn directory_listing_is_one_level_directories_first() {
-        let _temp_guard_16 = tempfile::tempdir().unwrap();
-        let root = _temp_guard_16.path().to_path_buf();
+        let temp_guard_16 = tempfile::tempdir().unwrap();
+        let root = temp_guard_16.path().to_path_buf();
         std::fs::create_dir_all(root.join("src").join("nested")).unwrap();
         std::fs::create_dir_all(root.join(".palim")).unwrap();
         std::fs::write(root.join("README.md"), "hi").unwrap();

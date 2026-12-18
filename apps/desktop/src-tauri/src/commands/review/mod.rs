@@ -20,8 +20,8 @@
 //! applying claims its session atomically: a second apply
 //! of the same id finds nothing, never a rival copy.
 
-pub(crate) mod agent;
-pub(crate) mod merge;
+pub mod agent;
+pub mod merge;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(first.len(), PREVIEW_BYTES);
         assert!(!first_truncated);
         let (second, second_truncated) = preview(&text, &mut budget);
-        assert!(second.is_empty());
+        assert_eq!(second, "");
         assert!(second_truncated);
     }
 }

@@ -8,8 +8,8 @@ use palim_core::Document;
 
 #[test]
 fn rename_keeps_dirty_state_and_recovery() {
-    let _temp_guard_7 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_7.path().to_path_buf();
+    let temp_guard_7 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_7.path().to_path_buf();
     let old = directory.join("old.txt");
     let new = directory.join("new.txt");
     fs::write(&old, "hello").unwrap();

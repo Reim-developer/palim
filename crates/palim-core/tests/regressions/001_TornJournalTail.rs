@@ -8,8 +8,8 @@ use palim_core::Document;
 
 #[test]
 fn torn_journal_tail_keeps_valid_edits() {
-    let _temp_guard_4 = tempfile::tempdir().unwrap();
-    let directory = _temp_guard_4.path().to_path_buf();
+    let temp_guard_4 = tempfile::tempdir().unwrap();
+    let directory = temp_guard_4.path().to_path_buf();
     let path = directory.join("note.txt");
     fs::write(&path, "base").unwrap();
     {

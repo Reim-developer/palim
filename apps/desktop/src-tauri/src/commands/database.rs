@@ -124,12 +124,14 @@ impl DatabaseState {
                 .by_id
                 .get(&id)
                 .ok_or_else(|| format!("database {id} is not open"))?;
-            (
+            let summary = (
                 entry.kind,
                 entry.name.clone(),
                 entry.display_path.clone(),
                 entry.writable,
-            )
+            );
+            drop(registry);
+            summary
         };
         let (schema, in_transaction) = self.with_session(id, |session| {
             Ok((

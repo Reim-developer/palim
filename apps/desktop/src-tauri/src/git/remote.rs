@@ -101,10 +101,10 @@ pub fn redact_url(url: &str) -> String {
     if let Some((scheme, rest)) = without_query.split_once("://") {
         let authority_end = rest.find('/').unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(authority_end);
-        return match authority.rfind('@') {
-            Some(at) => format!("{scheme}://***@{}", &authority[at + 1..]) + tail,
-            None => without_query.to_owned(),
-        };
+        return authority.rfind('@').map_or_else(
+            || without_query.to_owned(),
+            |at| format!("{scheme}://***@{}", &authority[at + 1..]) + tail,
+        );
     }
     /* No scheme: a local path, an SCP-style address, or a
      * bare userinfo address. A leading slash or a Windows
@@ -230,11 +230,11 @@ fn arm_timeouts() {
     });
 }
 
-fn callbacks<'a>(
-    credentials: &'a GitCredentials,
+fn callbacks(
+    credentials: &GitCredentials,
     expected_host: Option<String>,
     deadline: std::time::Instant,
-) -> RemoteCallbacks<'a> {
+) -> RemoteCallbacks<'_> {
     let mut callbacks = RemoteCallbacks::new();
     let attempts = Cell::new(0_usize);
     callbacks.credentials(move |url, username_from_url, allowed| {
@@ -316,7 +316,7 @@ pub fn fetch(
         .map_err(|_| format!("Remote {remote_name} is not configured"))?;
     arm_timeouts();
     let deadline = std::time::Instant::now() + TRANSFER_DEADLINE;
-    let expected_host = remote.url().ok().and_then(|url| url_host(url));
+    let expected_host = remote.url().ok().and_then(url_host);
     let mut fetch_callbacks = callbacks(credentials, expected_host, deadline);
     fetch_callbacks.transfer_progress(move |_progress| std::time::Instant::now() <= deadline);
     let mut options = FetchOptions::new();
