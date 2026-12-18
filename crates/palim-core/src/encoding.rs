@@ -283,7 +283,7 @@ fn strip_bom<'a>(bytes: &'a [u8], bom: &[u8]) -> &'a [u8] {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> (String, bool) {
-    let mut had_errors = bytes.len() % 2 != 0;
+    let mut had_errors = !bytes.len().is_multiple_of(2);
     let units: Vec<u16> = bytes
         .chunks_exact(2)
         .map(|pair| {
@@ -307,9 +307,9 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> (String, bool) {
 }
 
 fn decode_utf32(bytes: &[u8], little_endian: bool) -> (String, bool) {
-    let mut had_errors = bytes.len() % 4 != 0;
+    let mut had_errors = !bytes.len().is_multiple_of(4);
     let mut text = String::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let value = if little_endian {
             u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
         } else {
