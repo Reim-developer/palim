@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-2025, macos-15]
     steps:
       - uses: actions/checkout@v4
 
@@ -56,19 +56,119 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run Clippy
-        if: runner.os == 'Linux'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Run documentation tests
+      - name: Build documentation
         if: runner.os == 'Linux'
-        run: cargo test --doc --workspace --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+  msrv:
+    name: Rust MSRV (1.85.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            wget
+
+      - name: Install Rust 1.85.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.85.0
+
+      - name: Check workspace on MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  desktop-smoke:
+    name: Desktop smoke (Xvfb)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            dbus-x11 \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            wget \
+            xvfb
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm --filter @palim/desktop build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-smoke
+
+      - name: Build desktop application
+        run: cargo build -p palim-desktop --locked
+
+      - name: Launch desktop application under Xvfb
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          NO_AT_BRIDGE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+        run: |
+          set +e
+          timeout --signal=TERM 15 xvfb-run -a --server-args="-screen 0 1280x800x24" ./target/debug/palim-desktop > desktop-smoke.log 2>&1
+          status=$?
+          cat desktop-smoke.log
+          if [ "$status" -ne 124 ]; then
+            echo "Desktop application exited early with status $status; expected it to stay running until the smoke timeout."
+            exit 1
+          fi
 
   frontend:
-    name: Frontend (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: Frontend
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -91,5 +191,5 @@ jobs:
       - name: Run frontend tests
         run: pnpm test
 
-      - name: Build desktop frontend
+      - name: Build frontend
         run: pnpm build
