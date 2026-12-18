@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BINDINGS,
   SEQUENCE_TIMEOUT_MS,
+  conflictTextFor,
   eventToKeys,
   findBinding,
   findConflicts,
@@ -209,6 +210,42 @@ describe("findConflicts", () => {
         shadowingKeys: ["ctrl+s ctrl+a"],
       },
     ]);
+  });
+});
+
+describe("conflictTextFor", () => {
+  it("names the scope where shadowing is live", () => {
+    /* A global shorter binding shadowed only by a Normal
+     * sequence still fires in Insert mode; the panel text
+     * must not claim it never fires. */
+    const bindings: KeyBinding[] = [
+      { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
+      {
+        command: "saveAs",
+        label: "Save as",
+        keys: "ctrl+s ctrl+a",
+        scope: "normal",
+      },
+      { command: "palette", label: "Palette", keys: "ctrl+k", scope: "global" },
+      { command: "find", label: "Find", keys: "ctrl+k", scope: "global" },
+      { command: "moveLeft", label: "Move left", keys: "g", scope: "normal" },
+      { command: "goTop", label: "Go to top", keys: "g g", scope: "normal" },
+    ];
+    expect(conflictTextFor(bindings, "save")).toBe(
+      "Shadowed by Ctrl+S Ctrl+A in Normal mode; this binding never fires there",
+    );
+    expect(conflictTextFor(bindings, "saveAs")).toBe(
+      "Shadows Save (Ctrl+S) in Normal mode",
+    );
+    expect(conflictTextFor(bindings, "palette")).toBe(
+      "Conflicts with Find in both modes",
+    );
+    expect(conflictTextFor(bindings, "moveLeft")).toBe(
+      "Shadowed by g g in Normal mode; this binding never fires there",
+    );
+    expect(conflictTextFor(bindings, "goTop")).toBe(
+      "Shadows Move left (g) in Normal mode",
+    );
   });
 });
 

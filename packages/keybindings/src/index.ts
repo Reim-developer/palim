@@ -579,6 +579,53 @@ export function sequenceStep(
   return { action: "none" };
 }
 
+/**
+ * Why one binding cannot always fire, in one line per
+ * conflict, for the Settings panel: a duplicate, being
+ * shadowed by a longer sequence, or shadowing a shorter
+ * binding. The scope named is where the conflict is live:
+ * a global binding shadowed only by a Normal-mode sequence
+ * still fires in Insert mode, and the text says so instead
+ * of claiming it never fires. Empty when the binding is
+ * clean.
+ */
+export function conflictTextFor(
+  bindings: readonly KeyBinding[],
+  command: CommandId,
+): string {
+  const labels = new Map(bindings.map((binding) => [binding.command, binding.label]));
+  const label = (other: CommandId): string => labels.get(other) ?? other;
+  const where = (scope: BindingScope): string =>
+    scope === "global" ? "both modes" : "Normal mode";
+  const parts: string[] = [];
+  for (const conflict of findConflicts(bindings)) {
+    if (!conflict.commands.includes(command)) continue;
+    if (conflict.kind === "duplicate") {
+      const others = conflict.commands
+        .filter((other) => other !== command)
+        .map(label);
+      parts.push(
+        `Conflicts with ${others.join(", ")} in ${where(conflict.scope)}`,
+      );
+    } else if (conflict.commands[0] === command) {
+      const by = (conflict.shadowingKeys ?? [])
+        .map((keys) => formatKeys(keys))
+        .join(", ");
+      parts.push(
+        `Shadowed by ${by} in ${where(conflict.scope)}; this binding never fires there`,
+      );
+    } else {
+      const shadowed = conflict.commands[0];
+      if (shadowed) {
+        parts.push(
+          `Shadows ${label(shadowed)} (${formatKeys(conflict.keys)}) in ${where(conflict.scope)}`,
+        );
+      }
+    }
+  }
+  return parts.join("; ");
+}
+
 export function getBinding(
   bindings: readonly KeyBinding[],
   command: CommandId,

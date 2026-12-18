@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import {
+  conflictTextFor,
   findConflicts,
   formatKeys,
   getBinding,
@@ -57,35 +58,10 @@ export class KeyBindingsStore {
   }
 
   /** Why this binding cannot always fire, in one line per
-   * conflict: a duplicate, being shadowed by a longer
-   * sequence, or shadowing a shorter binding. Empty when the
-   * binding is clean. */
+   * conflict, naming the scope where the conflict is live.
+   * Empty when the binding is clean. */
   conflictText(command: CommandId): string {
-    const labels = new Map(this.bindings.map((b) => [b.command, b.label]));
-    const label = (other: CommandId): string => labels.get(other) ?? other;
-    const parts: string[] = [];
-    for (const conflict of findConflicts(this.bindings)) {
-      if (!conflict.commands.includes(command)) continue;
-      if (conflict.kind === "duplicate") {
-        const others = conflict.commands
-          .filter((other) => other !== command)
-          .map(label);
-        parts.push(`Conflicts with ${others.join(", ")}`);
-      } else if (conflict.commands[0] === command) {
-        const by = (conflict.shadowingKeys ?? [])
-          .map((keys) => formatKeys(keys))
-          .join(", ");
-        parts.push(`Shadowed by ${by}; this binding never fires`);
-      } else {
-        const shadowed = conflict.commands[0];
-        if (shadowed) {
-          parts.push(
-            `Shadows ${label(shadowed)} (${formatKeys(conflict.keys)})`,
-          );
-        }
-      }
-    }
-    return parts.join("; ");
+    return conflictTextFor(this.bindings, command);
   }
 
   /** Which layer a binding came from: default, user, workspace. */
