@@ -35,6 +35,8 @@ import { DocumentRegistry } from "./document-registry";
 import { createDatabaseBackend } from "./tauri-database";
 import { createGitBackend } from "./tauri-git";
 import { createLspBackend } from "./tauri-lsp";
+import { createPluginBackend } from "./tauri-plugin";
+import { createReviewBackend } from "./tauri-review";
 import { inspectImageBase64 } from "./image-info";
 
 /** Directory listing as the Rust commands return it. */
@@ -324,6 +326,10 @@ export function createTauriBackend(): TauriBackend {
     ...createLspBackend(invoke),
     ...createGitBackend(invoke),
     ...createDatabaseBackend(invoke),
+    pickFilePath: () => invoke<string | null>("pick_open_file"),
+    pickDirectoryPath: () => invoke<string | null>("pick_open_directory"),
+    ...createReviewBackend(invoke, upsert),
+    ...createPluginBackend(invoke),
   };
   return backend;
 }

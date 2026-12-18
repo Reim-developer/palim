@@ -10,10 +10,15 @@
 
 import type {
   Backend,
+  GitBranches,
   GitChangeKind,
   GitCommitResult,
+  GitCredentials,
   GitDiff,
+  GitRemote,
+  GitStashEntry,
   GitStatus,
+  GitTransfer,
 } from "./types";
 import type { Invoke } from "./tauri-lsp";
 
@@ -69,12 +74,51 @@ function normalizeStatus(dto: GitStatusDto): GitStatus {
   };
 }
 
-export function createGitBackend(
-  invoke: Invoke,
-): Pick<
+type GitBackend = Pick<
   Backend,
-  "gitStatus" | "gitDiff" | "gitStage" | "gitUnstage" | "gitCommit"
-> {
+  | "gitStatus"
+  | "gitDiff"
+  | "gitStage"
+  | "gitUnstage"
+  | "gitCommit"
+  | "gitBranches"
+  | "gitCreateBranch"
+  | "gitSwitchBranch"
+  | "gitDeleteBranch"
+  | "gitStashList"
+  | "gitStashPush"
+  | "gitStashPop"
+  | "gitStashDrop"
+  | "gitRemotes"
+  | "gitFetch"
+  | "gitPush"
+>;
+
+/* Credentials cross IPC in the shape the Rust enum expects;
+ * they are used for this one action and never stored. */
+function credentialsDto(credentials: GitCredentials): unknown {
+  switch (credentials.kind) {
+    case "none":
+      return { kind: "none" };
+    case "https":
+      return {
+        kind: "https",
+        username: credentials.username,
+        password: credentials.password,
+      };
+    case "ssh_key":
+      return {
+        kind: "ssh_key",
+        username: credentials.username,
+        private_key_path: credentials.privateKeyPath,
+        passphrase: credentials.passphrase,
+      };
+    case "ssh_agent":
+      return { kind: "ssh_agent", username: credentials.username };
+  }
+}
+
+export function createGitBackend(invoke: Invoke): GitBackend {
   return {
     async gitStatus(root: string): Promise<GitStatus> {
       return normalizeStatus(await invoke<GitStatusDto>("git_status", { root }));
@@ -94,5 +138,71 @@ export function createGitBackend(
       );
       return { id: result.id, shortId: result.short_id };
     },
+    async gitBranches(root: string): Promise<GitBranches> {
+      return invoke<GitBranches>("git_branches", { root });
+    },
+    async gitCreateBranch(
+      root: string,
+      name: string,
+      checkout: boolean,
+    ): Promise<void> {
+      await invoke("git_create_branch", { root, name, checkout });
+    },
+    async gitSwitchBranch(root: string, name: string): Promise<void> {
+      await invoke("git_switch_branch", { root, name });
+    },
+    async gitDeleteBranch(root: string, name: string): Promise<void> {
+      await invoke("git_delete_branch", { root, name });
+    },
+    async gitStashList(root: string): Promise<GitStashEntry[]> {
+      return invoke<GitStashEntry[]>("git_stash_list", { root });
+    },
+    gitStashPush: (
+      root: string,
+      message: string,
+      includeUntracked: boolean,
+      keepIndex: boolean,
+    ) =>
+      invoke<string>("git_stash_push", {
+        root,
+        message,
+        includeUntracked,
+        keepIndex,
+      }),
+    async gitStashPop(root: string, index: number): Promise<void> {
+      await invoke("git_stash_pop", { root, index });
+    },
+    async gitStashDrop(root: string, index: number): Promise<void> {
+      await invoke("git_stash_drop", { root, index });
+    },
+    async gitRemotes(root: string): Promise<GitRemote[]> {
+      return invoke<GitRemote[]>("git_remotes", { root });
+    },
+    gitFetch: (
+      root: string,
+      remote: string,
+      prune: boolean,
+      credentials: GitCredentials,
+    ) =>
+      invoke<GitTransfer>("git_fetch", {
+        root,
+        remote,
+        prune,
+        credentials: credentialsDto(credentials),
+      }),
+    gitPush: (
+      root: string,
+      remote: string,
+      branch: string | null,
+      setUpstream: boolean,
+      credentials: GitCredentials,
+    ) =>
+      invoke<GitTransfer>("git_push", {
+        root,
+        remote,
+        branch,
+        setUpstream,
+        credentials: credentialsDto(credentials),
+      }),
   };
 }

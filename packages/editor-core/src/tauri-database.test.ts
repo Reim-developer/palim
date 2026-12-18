@@ -85,14 +85,14 @@ describe("createDatabaseBackend", () => {
   it("returns null when the picker is cancelled", async () => {
     const invoke: Invoke = async <T>(): Promise<T> => null as T;
     const backend = createDatabaseBackend(invoke);
-    expect(await backend.dbPickOpen()).toBeNull();
+    expect(await backend.dbPickOpen(false)).toBeNull();
   });
 });
 
 describe("memory backend database stub", () => {
   it("reports the desktop capability instead of faking a database", async () => {
     const backend = createMemoryBackend();
-    await expect(backend.dbPickOpen()).rejects.toThrow(
+    await expect(backend.dbPickOpen(false)).rejects.toThrow(
       "Database browsing is available in the desktop app",
     );
     await expect(backend.dbOpen("/tmp/app.db")).rejects.toThrow(

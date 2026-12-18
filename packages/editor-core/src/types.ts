@@ -476,12 +476,205 @@ export interface DbSchema {
   truncated: boolean;
 }
 
-/** An open read-only database and its schema listing. */
+/** An open database session and its schema listing. The mode
+ * is explicit: `writable` is true only when the user opened
+ * or connected that way. */
 export interface DbSummary {
   id: number;
+  kind: "sqlite" | "postgres";
   name: string;
+  /** File path, or `user@host/database`. Never a password. */
   path: string;
+  writable: boolean;
+  inTransaction: boolean;
   schema: DbSchema;
+}
+
+/** Explicit PostgreSQL connection config. The password is
+ * used for this connection only and never stored. TLS is
+ * required unless `sslMode` is explicitly `disable`. */
+export interface PgConfigInput {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string | null;
+  sslMode: "require" | "disable";
+  writable: boolean;
+}
+
+/** Outcome of one executed write statement. */
+export interface DbWriteOutcome {
+  rowsAffected: number;
+  lastInsertRowid: number | null;
+  inTransaction: boolean;
+}
+
+export interface GitBranch {
+  name: string;
+  remote: boolean;
+  current: boolean;
+  upstream: string | null;
+  tip: string | null;
+}
+
+export interface GitBranches {
+  branches: GitBranch[];
+  truncated: boolean;
+}
+
+export interface GitStashEntry {
+  index: number;
+  message: string;
+  id: string;
+}
+
+export interface GitRemote {
+  name: string;
+  /** URL with any password redacted. */
+  url: string | null;
+}
+
+/** Credentials for one fetch or push, never stored. */
+export type GitCredentials =
+  | { kind: "none" }
+  | { kind: "https"; username: string; password: string }
+  | {
+      kind: "ssh_key";
+      username: string | null;
+      privateKeyPath: string;
+      passphrase: string | null;
+    }
+  | { kind: "ssh_agent"; username: string | null };
+
+export interface GitTransfer {
+  remote: string;
+  branch: string | null;
+  message: string;
+}
+
+/** One segment of a merge review. Previews are bounded; the
+ * exact text stays backend-side and is what apply uses. */
+export type MergeSegment =
+  | {
+      kind: "stable";
+      text: string;
+      truncated: boolean;
+      bytes: number;
+    }
+  | {
+      kind: "conflict";
+      index: number;
+      base: string;
+      baseTruncated: boolean;
+      baseBytes: number;
+      ours: string;
+      oursTruncated: boolean;
+      oursBytes: number;
+      theirs: string;
+      theirsTruncated: boolean;
+      theirsBytes: number;
+    };
+
+export interface MergeSession {
+  id: number;
+  documentId: number;
+  documentName: string;
+  baseName: string;
+  theirsName: string;
+  conflicts: number;
+  segments: MergeSegment[];
+}
+
+export type MergeResolution =
+  | { kind: "ours" | "theirs" | "base" }
+  | { kind: "custom"; custom: string };
+
+export interface AgentEditInput {
+  start: number;
+  end: number;
+  expected: string;
+  replacement: string;
+}
+
+export interface AgentProposalInput {
+  documentId: number;
+  title: string;
+  precondition: string | null;
+  edits: AgentEditInput[];
+}
+
+export interface AgentEditPreview {
+  start: number;
+  end: number;
+  expected: string;
+  expectedTruncated: boolean;
+  replacement: string;
+  replacementTruncated: boolean;
+}
+
+export interface AgentProposal {
+  id: number;
+  documentId: number;
+  documentName: string;
+  title: string;
+  valid: boolean;
+  failures: string[];
+  edits: AgentEditPreview[];
+}
+
+export interface AgentApplied {
+  id: number;
+  documentId: number;
+  documentName: string;
+  title: string;
+  editCount: number;
+}
+
+export interface ReviewList {
+  merges: MergeSession[];
+  proposals: AgentProposal[];
+  applied: AgentApplied[];
+}
+
+export interface PluginSummary {
+  id: number;
+  name: string;
+  version: string;
+  directory: string;
+  enabled: boolean;
+  /** Capabilities the manifest requests. */
+  capabilities: string[];
+  /** Capabilities the user granted at install time. */
+  granted: string[];
+  exports: string[];
+  textExports: string[];
+}
+
+export interface PluginManifestInfo {
+  name: string;
+  version: string;
+  entry: string;
+  capabilities: string[];
+  grantable: string[];
+}
+
+export type PluginValue =
+  | { kind: "i32"; value: number }
+  | { kind: "i64"; value: number }
+  | { kind: "f32"; value: number }
+  | { kind: "f64"; value: number };
+
+export interface PluginCallResult {
+  values: PluginValue[];
+  log: string[];
+  droppedLogMessages: number;
+}
+
+export interface PluginTextResult {
+  text: string;
+  log: string[];
+  droppedLogMessages: number;
 }
 
 export interface Backend {
@@ -690,14 +883,64 @@ export interface Backend {
   gitUnstage(root: string, paths: string[]): Promise<void>;
   /** Commit exactly what is staged, with this message. */
   gitCommit(root: string, message: string): Promise<GitCommitResult>;
+  gitBranches(root: string): Promise<GitBranches>;
+  /** Create a branch at HEAD; checkout only when asked. */
+  gitCreateBranch(
+    root: string,
+    name: string,
+    checkout: boolean,
+  ): Promise<void>;
+  /** Switch branches; refused when it would overwrite
+   * uncommitted changes. Nothing is stashed implicitly. */
+  gitSwitchBranch(root: string, name: string): Promise<void>;
+  gitDeleteBranch(root: string, name: string): Promise<void>;
+  gitStashList(root: string): Promise<GitStashEntry[]>;
+  gitStashPush(
+    root: string,
+    message: string,
+    includeUntracked: boolean,
+    keepIndex: boolean,
+  ): Promise<string>;
+  gitStashPop(root: string, index: number): Promise<void>;
+  gitStashDrop(root: string, index: number): Promise<void>;
+  gitRemotes(root: string): Promise<GitRemote[]>;
+  /** Fetch one named remote with per-action credentials. */
+  gitFetch(
+    root: string,
+    remote: string,
+    prune: boolean,
+    credentials: GitCredentials,
+  ): Promise<GitTransfer>;
+  /** Push one branch to one named remote; never forced. */
+  gitPush(
+    root: string,
+    remote: string,
+    branch: string | null,
+    setUpstream: boolean,
+    credentials: GitCredentials,
+  ): Promise<GitTransfer>;
   /** Native open-file dialog, then open the chosen SQLite
    * database read-only. Null when the user cancels. The
    * preview has no filesystem and reports the panel as a
    * desktop capability instead of faking a database. */
-  dbPickOpen(): Promise<DbSummary | null>;
+  dbPickOpen(writable: boolean): Promise<DbSummary | null>;
   /** Open a SQLite database read-only; the file is never
-   * modified and there is no write mode. */
+   * modified in this mode. */
   dbOpen(path: string): Promise<DbSummary>;
+  /** Open a SQLite database writable, explicitly. The file
+   * must already exist. */
+  dbOpenWritable(path: string): Promise<DbSummary>;
+  /** Connect to PostgreSQL with explicit config. */
+  dbConnectPostgres(config: PgConfigInput): Promise<DbSummary>;
+  /** Execute one write statement in a writable session. */
+  dbExecute(
+    id: number,
+    sql: string,
+    params: DbParam[],
+  ): Promise<DbWriteOutcome>;
+  dbBegin(id: number): Promise<DbSummary>;
+  dbCommit(id: number): Promise<DbSummary>;
+  dbRollback(id: number): Promise<DbSummary>;
   dbClose(id: number): Promise<void>;
   /** One page of a table or view. */
   dbTablePage(
@@ -715,4 +958,57 @@ export interface Backend {
     offset: number,
     limit: number,
   ): Promise<DbPage>;
+  /** Native open-file dialog returning just the path, for
+   * panels that name files. Null when cancelled; always
+   * null in the preview. */
+  pickFilePath(): Promise<string | null>;
+  /** Native open-directory dialog returning just the path. */
+  pickDirectoryPath(): Promise<string | null>;
+  /** Start a merge review: the open document is ours, the
+   * named files are base and theirs. */
+  mergeStart(
+    documentId: number,
+    basePath: string,
+    theirsPath: string,
+    unit: "line" | "block",
+  ): Promise<MergeSession>;
+  /** Apply one resolution per conflict, in order, through a
+   * verified transaction. */
+  mergeApply(
+    sessionId: number,
+    resolutions: MergeResolution[],
+  ): Promise<{ stats: Stats; changed: boolean }>;
+  mergeDiscard(sessionId: number): Promise<void>;
+  /** Store an agent proposal for review; applies nothing. */
+  agentPropose(input: AgentProposalInput): Promise<AgentProposal>;
+  /** Approve and apply a proposal, revalidated backend-side. */
+  agentApply(
+    proposalId: number,
+  ): Promise<{ stats: Stats; applied: AgentApplied }>;
+  agentDiscard(proposalId: number): Promise<void>;
+  agentRollback(
+    appliedId: number,
+  ): Promise<{ stats: Stats; applied: AgentApplied }>;
+  reviewList(): Promise<ReviewList>;
+  /** Read a plugin manifest without loading the plugin. */
+  pluginInspect(directory: string): Promise<PluginManifestInfo>;
+  /** Install and load a plugin with explicit grants. */
+  pluginInstall(
+    directory: string,
+    granted: string[],
+  ): Promise<PluginSummary>;
+  pluginList(): Promise<PluginSummary[]>;
+  pluginEnable(id: number): Promise<PluginSummary>;
+  pluginDisable(id: number): Promise<PluginSummary>;
+  pluginUninstall(id: number): Promise<void>;
+  pluginCall(
+    id: number,
+    fn: string,
+    args: PluginValue[],
+  ): Promise<PluginCallResult>;
+  pluginCallText(
+    id: number,
+    fn: string,
+    text: string,
+  ): Promise<PluginTextResult>;
 }

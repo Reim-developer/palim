@@ -6,9 +6,10 @@
 
 /* Database panel commands over Tauri IPC. Rust DTOs are
  * snake_case, normalized here once, so the panel and its
- * store only ever see the camelCase backend contract. The
- * database is opened read-only in Rust; nothing here can
- * write to it. */
+ * store only ever see the camelCase backend contract.
+ * Read-only is the default in Rust; write mode is opened
+ * or connected explicitly, and passwords cross IPC once,
+ * in the connect config, and are never returned. */
 
 import type {
   Backend,
@@ -18,6 +19,8 @@ import type {
   DbSchema,
   DbSchemaObject,
   DbSummary,
+  DbWriteOutcome,
+  PgConfigInput,
 } from "./types";
 import type { Invoke } from "./tauri-lsp";
 
@@ -55,9 +58,18 @@ interface DbSchemaDto {
 
 interface DbSummaryDto {
   id: number;
+  kind: "sqlite" | "postgres";
   name: string;
   path: string;
+  writable: boolean;
+  in_transaction: boolean;
   schema: DbSchemaDto;
+}
+
+interface DbWriteOutcomeDto {
+  rows_affected: number;
+  last_insert_rowid: number | null;
+  in_transaction: boolean;
 }
 
 function normalizeCell(dto: DbCellDto): DbCell {
@@ -106,29 +118,89 @@ function normalizeSchema(dto: DbSchemaDto): DbSchema {
 function normalizeSummary(dto: DbSummaryDto): DbSummary {
   return {
     id: dto.id,
+    kind: dto.kind,
     name: dto.name,
     path: dto.path,
+    writable: dto.writable,
+    inTransaction: dto.in_transaction,
     schema: normalizeSchema(dto.schema),
   };
 }
 
-export function createDatabaseBackend(
-  invoke: Invoke,
-): Pick<
+type DatabaseBackend = Pick<
   Backend,
-  "dbPickOpen" | "dbOpen" | "dbClose" | "dbTablePage" | "dbQuery"
-> {
-  const backend: Pick<
-    Backend,
-    "dbPickOpen" | "dbOpen" | "dbClose" | "dbTablePage" | "dbQuery"
-  > = {
-    async dbPickOpen(): Promise<DbSummary | null> {
+  | "dbPickOpen"
+  | "dbOpen"
+  | "dbOpenWritable"
+  | "dbConnectPostgres"
+  | "dbExecute"
+  | "dbBegin"
+  | "dbCommit"
+  | "dbRollback"
+  | "dbClose"
+  | "dbTablePage"
+  | "dbQuery"
+>;
+
+export function createDatabaseBackend(invoke: Invoke): DatabaseBackend {
+  const backend: DatabaseBackend = {
+    async dbPickOpen(writable: boolean): Promise<DbSummary | null> {
       const path = await invoke<string | null>("pick_open_file");
-      return path === null ? null : backend.dbOpen(path);
+      if (path === null) return null;
+      return writable ? backend.dbOpenWritable(path) : backend.dbOpen(path);
     },
     async dbOpen(path: string): Promise<DbSummary> {
       return normalizeSummary(
         await invoke<DbSummaryDto>("db_open", { path }),
+      );
+    },
+    async dbOpenWritable(path: string): Promise<DbSummary> {
+      return normalizeSummary(
+        await invoke<DbSummaryDto>("db_open_writable", { path }),
+      );
+    },
+    async dbConnectPostgres(config: PgConfigInput): Promise<DbSummary> {
+      return normalizeSummary(
+        await invoke<DbSummaryDto>("db_connect_postgres", {
+          config: {
+            host: config.host,
+            port: config.port,
+            database: config.database,
+            user: config.user,
+            password: config.password,
+            ssl_mode: config.sslMode,
+            writable: config.writable,
+          },
+        }),
+      );
+    },
+    async dbExecute(
+      id: number,
+      sql: string,
+      params: DbParam[],
+    ): Promise<DbWriteOutcome> {
+      const dto = await invoke<DbWriteOutcomeDto>("db_execute", {
+        id,
+        sql,
+        params,
+      });
+      return {
+        rowsAffected: dto.rows_affected,
+        lastInsertRowid: dto.last_insert_rowid,
+        inTransaction: dto.in_transaction,
+      };
+    },
+    async dbBegin(id: number): Promise<DbSummary> {
+      return normalizeSummary(await invoke<DbSummaryDto>("db_begin", { id }));
+    },
+    async dbCommit(id: number): Promise<DbSummary> {
+      return normalizeSummary(
+        await invoke<DbSummaryDto>("db_commit", { id }),
+      );
+    },
+    async dbRollback(id: number): Promise<DbSummary> {
+      return normalizeSummary(
+        await invoke<DbSummaryDto>("db_rollback", { id }),
       );
     },
     async dbClose(id: number): Promise<void> {
