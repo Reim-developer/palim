@@ -19,6 +19,7 @@ import {
 import { editor } from "@/state/editor.svelte";
 import { keyBindings } from "@/state/keybindings.svelte";
 import { settings } from "@/state/settings.svelte";
+import { terminal } from "@/state/terminal.svelte";
 
 /* Keyboard dispatch.
  *
@@ -51,6 +52,8 @@ const EDITABLE_GLOBAL: ReadonlySet<CommandId> = new Set([
   "focusGroup1",
   "focusGroup2",
   "focusGroup3",
+  "toggleTerminal",
+  "newTerminal",
 ]);
 
 const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
@@ -74,6 +77,8 @@ const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
   "focusGroup3",
   "closeGroup",
   "closeTab",
+  "toggleTerminal",
+  "newTerminal",
 ]);
 
 function dispatch(command: CommandId): void {
@@ -182,6 +187,15 @@ function dispatch(command: CommandId): void {
       break;
     case "settings":
       editor.togglePanel("settings");
+      break;
+    case "toggleTerminal": {
+      const wasOpen = terminal.open;
+      terminal.toggle();
+      if (wasOpen) focusEditor();
+      break;
+    }
+    case "newTerminal":
+      terminal.newTerminal();
       break;
     case "searchFolder":
     case "panelSearch":
@@ -308,6 +322,28 @@ export function attachKeyboard(): () => void {
         focusEditor();
       }
       return; // The palette input handles its own keys.
+    }
+
+    /* Inside the terminal, keys belong to the shell. Only the
+     * toggle and new-terminal commands are intercepted; editor
+     * shortcuts never leak in, and Escape reaches programs
+     * running in the terminal. */
+    if (
+      event.target instanceof HTMLElement &&
+      event.target.closest(".terminal-panel")
+    ) {
+      if (chord) {
+        const binding = findBinding(keyBindings.bindings, chord, "global");
+        if (
+          binding &&
+          (binding.command === "toggleTerminal" ||
+            binding.command === "newTerminal")
+        ) {
+          event.preventDefault();
+          dispatch(binding.command);
+        }
+      }
+      return;
     }
 
     if (isEditableTarget(event.target)) {

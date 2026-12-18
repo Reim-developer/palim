@@ -15,6 +15,7 @@
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
+  import { terminal } from "@/state/terminal.svelte";
 
   /* Command palette: runnable actions, open files, and
    * headings. Commands that cannot run now are not listed. */
@@ -266,6 +267,31 @@
       },
       {
         kind: "command",
+        label: "Toggle terminal",
+        hint: hint("toggleTerminal"),
+        refocusEditor: false,
+        run: () => terminal.toggle(),
+      },
+      {
+        kind: "command",
+        label: "New terminal",
+        hint: hint("newTerminal"),
+        refocusEditor: false,
+        run: () => terminal.newTerminal(),
+      },
+      {
+        kind: "command",
+        label: "Close terminal",
+        hint: "",
+        refocusEditor: false,
+        run: async () => {
+          if (terminal.activeKey !== null) {
+            await terminal.closeTab(terminal.activeKey);
+          }
+        },
+      },
+      {
+        kind: "command",
         label: "Toggle Focus mode",
         hint: hint("focusMode"),
         refocusEditor: true,
@@ -355,6 +381,12 @@
       }
       if (stats.undoDepth === 0) unavailable.add("Undo");
       if (stats.redoDepth === 0) unavailable.add("Redo");
+    }
+    if (!terminal.available) {
+      unavailable.add("New terminal");
+      unavailable.add("Close terminal");
+    } else if (terminal.tabs.length === 0) {
+      unavailable.add("Close terminal");
     }
     if (editor.groups.length < 2) {
       unavailable.add("Focus next editor group");

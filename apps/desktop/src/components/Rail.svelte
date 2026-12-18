@@ -9,6 +9,7 @@
   import { editor } from "@/state/editor.svelte";
   import type { PanelId } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
+  import { terminal } from "@/state/terminal.svelte";
 
   function toggle(panel: PanelId, onOpen?: () => void): void {
     const opening = !(editor.leftOpen && editor.panel === panel);
@@ -56,6 +57,14 @@
     onclick={() => editor.toggleOutline()}
   >
     <Icon name="outline" /><span>Outline</span>
+  </button>
+  <button
+    class="rail-btn"
+    class:active={terminal.open}
+    title="Terminal ({keyBindings.hintFor('toggleTerminal')})"
+    onclick={() => terminal.toggle()}
+  >
+    <Icon name="terminal" /><span>Terminal</span>
   </button>
   <div class="rail-spacer"></div>
   <button

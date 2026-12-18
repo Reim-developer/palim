@@ -13,6 +13,7 @@
   import { editor } from "@/state/editor.svelte";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { settings } from "@/state/settings.svelte";
+  import { terminal } from "@/state/terminal.svelte";
 
   /* Menu bar: File, Edit, and View. The command palette stays
    * the fast path; menus are where commands are discovered, so
@@ -211,6 +212,20 @@
             checked: editor.rightOpen,
             refocusEditor: true,
             run: () => editor.toggleOutline(),
+          },
+          {
+            label: "Terminal",
+            hint: hint("toggleTerminal"),
+            checked: terminal.open,
+            refocusEditor: false,
+            run: () => terminal.toggle(),
+          },
+          {
+            label: "New Terminal",
+            hint: hint("newTerminal"),
+            disabled: !terminal.available,
+            refocusEditor: false,
+            run: () => terminal.newTerminal(),
           },
           "separator",
           {

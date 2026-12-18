@@ -235,6 +235,62 @@
     />
   </div>
 
+  <div class="settings-section">Terminal</div>
+  <div class="settings-row">
+    <label class="settings-label" for="palim-terminal-shell">Shell</label>
+    {#if sourceLabel(settings.effective.terminalSources.shell)}
+      <span class="settings-source">
+        {sourceLabel(settings.effective.terminalSources.shell)}
+      </span>
+    {/if}
+    <input
+      id="palim-terminal-shell"
+      disabled={!settings.loaded ||
+        overridden(settings.effective.terminalSources.shell)}
+      title={overridden(settings.effective.terminalSources.shell)
+        ? "Workspace value wins; edit the Workspace scope to change it"
+        : "Shell program for new terminals. Empty uses the default shell."}
+      class="settings-text"
+      type="text"
+      placeholder="Default shell"
+      value={settings.effective.terminal.shell}
+      onchange={(event) =>
+        void settings.setTerminalSetting(
+          "shell",
+          event.currentTarget.value.trim(),
+        )}
+    />
+  </div>
+  <div class="settings-row">
+    <label class="settings-label" for="palim-terminal-scrollback">
+      Scrollback lines
+    </label>
+    {#if sourceLabel(settings.effective.terminalSources.scrollback)}
+      <span class="settings-source">
+        {sourceLabel(settings.effective.terminalSources.scrollback)}
+      </span>
+    {/if}
+    <input
+      id="palim-terminal-scrollback"
+      disabled={!settings.loaded ||
+        overridden(settings.effective.terminalSources.scrollback)}
+      title={overridden(settings.effective.terminalSources.scrollback)
+        ? "Workspace value wins; edit the Workspace scope to change it"
+        : undefined}
+      class="settings-number"
+      type="number"
+      min="0"
+      max="100000"
+      value={settings.effective.terminal.scrollback}
+      onchange={(event) => {
+        const value = Number(event.currentTarget.value);
+        if (Number.isInteger(value) && value >= 0 && value <= 100000) {
+          void settings.setTerminalSetting("scrollback", value);
+        }
+      }}
+    />
+  </div>
+
   {#each groups as group (group.scope)}
     <div class="settings-group">
       <div class="settings-section">{group.title} key bindings</div>

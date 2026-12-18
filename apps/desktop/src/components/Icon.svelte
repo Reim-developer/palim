@@ -32,7 +32,8 @@
     | "reveal"
     | "rename"
     | "split-right"
-    | "split-down";
+    | "split-down"
+    | "terminal";
 
   let { name, class: className = "" }: { name: IconName; class?: string } =
     $props();
@@ -109,6 +110,9 @@
     {:else if name === "split-down"}
       <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
       <path d="M2 8h12M6.2 9.8 8 11.6l1.8-1.8" />
+    {:else if name === "terminal"}
+      <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.5" />
+      <path d="m4.5 6 2.5 2-2.5 2M8.5 10.5h3" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}

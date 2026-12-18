@@ -16,6 +16,7 @@ import {
   mergeSettings,
   parseSettings,
   setEditorSettingInText,
+  setTerminalSettingInText,
   setKeyBindingInText,
 } from "@palim/settings";
 import type {
@@ -25,6 +26,7 @@ import type {
   ParsedSettings,
   SettingsKeyBinding,
   SettingsScope,
+  TerminalSettings,
 } from "@palim/settings";
 import { backend } from "@/lib/backend";
 import { editor } from "@/state/editor.svelte";
@@ -61,7 +63,7 @@ export interface SettingsScopeState {
 const LEGACY_STORAGE_KEY = "palim.keybindings.v1";
 
 function emptyParsed(): ParsedSettings {
-  return { editor: {}, keyBindings: [], diagnostics: [], validSyntax: true };
+  return { editor: {}, terminal: {}, keyBindings: [], diagnostics: [], validSyntax: true };
 }
 
 function scopeState(
@@ -351,6 +353,18 @@ export class SettingsStore {
       await this.#writeScope(target, (text) => clearKeyBindingsInText(text));
       if (target === "user") this.#clearLegacy();
     });
+  }
+
+  setTerminalSetting<K extends keyof TerminalSettings>(
+    key: K,
+    value: TerminalSettings[K],
+  ): Promise<boolean> {
+    const target = this.selectedScope;
+    return this.#enqueue(() =>
+      this.#writeScope(target, (text) =>
+        setTerminalSettingInText(text, key, value),
+      ),
+    );
   }
 
   setEditorSetting<K extends keyof EditorSettings>(

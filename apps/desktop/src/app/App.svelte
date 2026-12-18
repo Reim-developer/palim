@@ -14,6 +14,7 @@
   import OutlinePanel from "@/components/OutlinePanel.svelte";
   import Rail from "@/components/Rail.svelte";
   import StatusBar from "@/components/StatusBar.svelte";
+  import TerminalPanel from "@/components/TerminalPanel.svelte";
   import Toolbar from "@/components/Toolbar.svelte";
   import { onNativeFileDrop } from "@palim/editor-core";
   import { focusEditor } from "@/lib/dom";
@@ -146,7 +147,10 @@
       onmousedown={(event) => startResize("left", event)}
     ></div>
     <div class="editor-area">
-      <EditorGrid node={editor.layout} />
+      <div class="editor-grid-wrap">
+        <EditorGrid node={editor.layout} />
+      </div>
+      <TerminalPanel />
     </div>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
