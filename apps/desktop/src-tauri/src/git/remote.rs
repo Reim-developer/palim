@@ -70,6 +70,8 @@ pub struct GitTransfer {
     pub remote: String,
     /// Branch pushed; `None` for a fetch.
     pub branch: Option<String>,
+    /// One-line outcome for the panel.
+    pub message: String,
 }
 
 fn repository_at(root: &Path) -> Result<Repository, String> {
@@ -211,6 +213,7 @@ pub fn fetch(
         .fetch(&[] as &[&str], Some(&mut options), None)
         .map_err(|error| error.message().to_owned())?;
     Ok(GitTransfer {
+        message: format!("Fetched {remote_name}"),
         remote: remote_name.to_owned(),
         branch: None,
     })
@@ -279,6 +282,7 @@ pub fn push(
             .map_err(|error| error.message().to_owned())?;
     }
     Ok(GitTransfer {
+        message: format!("Pushed {branch} to {remote_name}"),
         remote: remote_name.to_owned(),
         branch: Some(branch),
     })

@@ -97,22 +97,29 @@ impl ReviewState {
 }
 
 /// One merge segment for display. Text is a bounded preview;
-/// `truncated` says the preview is partial. Resolution
-/// choices still apply the exact server-side text.
+/// the byte counts are exact, so a partial preview is never
+/// shown as whole. Resolution choices still apply the exact
+/// server-side text.
 #[derive(Serialize)]
-pub struct MergeSegmentDto {
-    /// `stable` or `conflict`.
-    pub kind: &'static str,
-    /// Stable text preview, for stable segments.
-    pub text: Option<String>,
-    /// Base side preview, for conflicts.
-    pub base: Option<String>,
-    /// Ours side preview, for conflicts.
-    pub ours: Option<String>,
-    /// Theirs side preview, for conflicts.
-    pub theirs: Option<String>,
-    /// Whether any preview here was truncated.
-    pub truncated: bool,
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MergeSegmentDto {
+    Stable {
+        text: String,
+        truncated: bool,
+        bytes: usize,
+    },
+    Conflict {
+        index: usize,
+        base: String,
+        base_truncated: bool,
+        base_bytes: usize,
+        ours: String,
+        ours_truncated: bool,
+        ours_bytes: usize,
+        theirs: String,
+        theirs_truncated: bool,
+        theirs_bytes: usize,
+    },
 }
 
 /// A merge session as the panel renders it.
@@ -123,7 +130,7 @@ pub struct MergeSessionDto {
     pub document_name: String,
     pub base_name: String,
     pub theirs_name: String,
-    pub conflict_count: usize,
+    pub conflicts: usize,
     pub segments: Vec<MergeSegmentDto>,
 }
 
@@ -157,31 +164,35 @@ fn preview(text: &str) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
-fn segment_dto(segment: &MergeSegment) -> MergeSegmentDto {
+fn segment_dto(index: &mut usize, segment: &MergeSegment) -> MergeSegmentDto {
     match segment {
         MergeSegment::Stable { text, .. } => {
+            let bytes = text.len();
             let (text, truncated) = preview(text);
-            MergeSegmentDto {
-                kind: "stable",
-                text: Some(text),
-                base: None,
-                ours: None,
-                theirs: None,
+            MergeSegmentDto::Stable {
+                text,
                 truncated,
+                bytes,
             }
         }
         MergeSegment::Conflict(conflict) => {
             let (base, base_truncated) = preview(&conflict.base);
             let (ours, ours_truncated) = preview(&conflict.ours);
             let (theirs, theirs_truncated) = preview(&conflict.theirs);
-            MergeSegmentDto {
-                kind: "conflict",
-                text: None,
-                base: Some(base),
-                ours: Some(ours),
-                theirs: Some(theirs),
-                truncated: base_truncated || ours_truncated || theirs_truncated,
-            }
+            let dto = MergeSegmentDto::Conflict {
+                index: *index,
+                base,
+                base_truncated,
+                base_bytes: conflict.base.len(),
+                ours,
+                ours_truncated,
+                ours_bytes: conflict.ours.len(),
+                theirs,
+                theirs_truncated,
+                theirs_bytes: conflict.theirs.len(),
+            };
+            *index += 1;
+            dto
         }
     }
 }
@@ -193,8 +204,16 @@ fn session_dto(id: u64, session: &MergeSession) -> MergeSessionDto {
         document_name: session.document_name.clone(),
         base_name: session.base_name.clone(),
         theirs_name: session.theirs_name.clone(),
-        conflict_count: session.outcome.conflict_count(),
-        segments: session.outcome.segments().iter().map(segment_dto).collect(),
+        conflicts: session.outcome.conflict_count(),
+        segments: {
+            let mut index = 0;
+            session
+                .outcome
+                .segments()
+                .iter()
+                .map(|segment| segment_dto(&mut index, segment))
+                .collect()
+        },
     }
 }
 
@@ -253,44 +272,61 @@ pub async fn merge_start(
     let state = state.inner().clone();
     let editor = editor.inner().clone();
     blocking(move || {
-        let unit = match unit.as_str() {
-            "line" => MergeUnit::Line,
-            "block" => MergeUnit::Block,
-            other => return Err(format!("unknown merge unit {other:?}")),
-        };
-        let (document_name, ours_text) = document_text(&editor, document_id)?;
-        let base_text = read_capped_text(&base_path)?;
-        let theirs_text = read_capped_text(&theirs_path)?;
-        let outcome = merge3(
-            &base_text,
-            &ours_text,
-            &theirs_text,
-            MergeOptions {
-                unit,
-                max_input_bytes: MAX_REVIEW_BYTES,
-                ..MergeOptions::default()
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        let mut registry = state.registry()?;
-        if registry.merges.len() >= MAX_SESSIONS {
-            return Err("too many merge sessions; discard one first".to_owned());
-        }
-        registry.next_id += 1;
-        let id = registry.next_id;
-        let session = MergeSession {
+        start_merge(
+            &state,
+            &editor,
             document_id,
-            document_name,
-            base_name: file_name(&base_path),
-            theirs_name: file_name(&theirs_path),
-            ours_text,
-            outcome,
-        };
-        let dto = session_dto(id, &session);
-        registry.merges.insert(id, session);
-        Ok(dto)
+            &base_path,
+            &theirs_path,
+            &unit,
+        )
     })
     .await
+}
+fn start_merge(
+    state: &ReviewState,
+    editor: &EditorState,
+    document_id: u64,
+    base_path: &str,
+    theirs_path: &str,
+    unit: &str,
+) -> Result<MergeSessionDto, String> {
+    let unit = match unit {
+        "line" => MergeUnit::Line,
+        "block" => MergeUnit::Block,
+        other => return Err(format!("unknown merge unit {other:?}")),
+    };
+    let (document_name, ours_text) = document_text(&editor, document_id)?;
+    let base_text = read_capped_text(&base_path)?;
+    let theirs_text = read_capped_text(&theirs_path)?;
+    let outcome = merge3(
+        &base_text,
+        &ours_text,
+        &theirs_text,
+        MergeOptions {
+            unit,
+            max_input_bytes: MAX_REVIEW_BYTES,
+            ..MergeOptions::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let mut registry = state.registry()?;
+    if registry.merges.len() >= MAX_SESSIONS {
+        return Err("too many merge sessions; discard one first".to_owned());
+    }
+    registry.next_id += 1;
+    let id = registry.next_id;
+    let session = MergeSession {
+        document_id,
+        document_name,
+        base_name: file_name(&base_path),
+        theirs_name: file_name(&theirs_path),
+        ours_text,
+        outcome,
+    };
+    let dto = session_dto(id, &session);
+    registry.merges.insert(id, session);
+    Ok(dto)
 }
 
 /// Applies a merge session with one resolution per conflict.
@@ -306,70 +342,72 @@ pub async fn merge_apply(
 ) -> Result<MergeApplyDto, String> {
     let state = state.inner().clone();
     let editor = editor.inner().clone();
-    blocking(move || {
-        let resolutions = resolutions
-            .iter()
-            .map(|resolution| match resolution.kind.as_str() {
-                "ours" => Ok(Resolution::Ours),
-                "theirs" => Ok(Resolution::Theirs),
-                "base" => Ok(Resolution::Base),
-                "custom" => Ok(Resolution::Custom(
-                    resolution.custom.clone().unwrap_or_default(),
-                )),
-                other => Err(format!("unknown resolution {other:?}")),
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        /* The session is removed only after a successful
-         * apply: a refused apply (the document moved on)
-         * leaves it stored so the user can review again
-         * instead of losing the resolutions. */
-        let session = {
-            let registry = state.registry()?;
-            let stored = registry
-                .merges
-                .get(&session_id)
-                .ok_or_else(|| format!("merge session {session_id} does not exist"))?;
-            MergeSession {
-                document_id: stored.document_id,
-                document_name: stored.document_name.clone(),
-                base_name: stored.base_name.clone(),
-                theirs_name: stored.theirs_name.clone(),
-                ours_text: stored.ours_text.clone(),
-                outcome: stored.outcome.clone(),
-            }
-        };
-        let resolved = session
-            .outcome
-            .resolve(&resolutions)
-            .map_err(|error| error.to_string())?;
-        let changed = resolved != session.ours_text;
-        let mut documents = lock(&editor)?;
-        let open = documents.get_mut(session.document_id)?;
-        ensure_text(open)?;
-        if changed {
-            let transaction =
-                VerifiedTransaction::whole_document(&session.ours_text, resolved);
-            open.document
-                .apply_verified(&transaction)
-                .map_err(|error| {
-                    format!(
-                        "the document changed since the merge started; nothing was applied ({error})"
-                    )
-                })?;
-        } else if open.document.table().text().map_err(|e| e.to_string())? != session.ours_text {
-            return Err(
-                "the document changed since the merge started; nothing was applied".to_owned(),
-            );
-        }
-        let document_stats = stats(session.document_id, open);
-        drop(documents);
-        state.registry()?.merges.remove(&session_id);
-        Ok(MergeApplyDto {
-            stats: document_stats,
-            changed,
+    blocking(move || apply_merge(&state, &editor, session_id, &resolutions)).await
+}
+fn apply_merge(
+    state: &ReviewState,
+    editor: &EditorState,
+    session_id: u64,
+    resolutions: &[ResolutionDto],
+) -> Result<MergeApplyDto, String> {
+    let resolutions = resolutions
+        .iter()
+        .map(|resolution| match resolution.kind.as_str() {
+            "ours" => Ok(Resolution::Ours),
+            "theirs" => Ok(Resolution::Theirs),
+            "base" => Ok(Resolution::Base),
+            "custom" => Ok(Resolution::Custom(
+                resolution.custom.clone().unwrap_or_default(),
+            )),
+            other => Err(format!("unknown resolution {other:?}")),
         })
+        .collect::<Result<Vec<_>, String>>()?;
+    /* The session is removed only after a successful
+     * apply: a refused apply (the document moved on)
+     * leaves it stored so the user can review again
+     * instead of losing the resolutions. */
+    let session = {
+        let registry = state.registry()?;
+        let stored = registry
+            .merges
+            .get(&session_id)
+            .ok_or_else(|| format!("merge session {session_id} does not exist"))?;
+        MergeSession {
+            document_id: stored.document_id,
+            document_name: stored.document_name.clone(),
+            base_name: stored.base_name.clone(),
+            theirs_name: stored.theirs_name.clone(),
+            ours_text: stored.ours_text.clone(),
+            outcome: stored.outcome.clone(),
+        }
+    };
+    let resolved = session
+        .outcome
+        .resolve(&resolutions)
+        .map_err(|error| error.to_string())?;
+    let changed = resolved != session.ours_text;
+    let mut documents = lock(&editor)?;
+    let open = documents.get_mut(session.document_id)?;
+    ensure_text(open)?;
+    if changed {
+        let transaction = VerifiedTransaction::whole_document(&session.ours_text, resolved);
+        open.document
+            .apply_verified(&transaction)
+            .map_err(|error| {
+                format!(
+                    "the document changed since the merge started; nothing was applied ({error})"
+                )
+            })?;
+    } else if open.document.table().text().map_err(|e| e.to_string())? != session.ours_text {
+        return Err("the document changed since the merge started; nothing was applied".to_owned());
+    }
+    let document_stats = stats(session.document_id, open);
+    drop(documents);
+    state.registry()?.merges.remove(&session_id);
+    Ok(MergeApplyDto {
+        stats: document_stats,
+        changed,
     })
-    .await
 }
 
 /// Discards a merge session without applying it.
@@ -416,8 +454,9 @@ pub struct AgentEditPreview {
     pub start: usize,
     pub end: usize,
     pub expected: String,
+    pub expected_truncated: bool,
     pub replacement: String,
-    pub truncated: bool,
+    pub replacement_truncated: bool,
 }
 
 /// A stored proposal with its validation outcome.
@@ -494,8 +533,9 @@ fn proposal_dto(id: u64, proposal: &AgentProposal, editor: &EditorState) -> Agen
                     start: edit.range.start,
                     end: edit.range.end,
                     expected,
+                    expected_truncated,
                     replacement,
-                    truncated: expected_truncated || replacement_truncated,
+                    replacement_truncated,
                 }
             })
             .collect(),
@@ -524,52 +564,56 @@ pub async fn agent_propose(
 ) -> Result<AgentProposalDto, String> {
     let state = state.inner().clone();
     let editor = editor.inner().clone();
-    blocking(move || {
-        if proposal.edits.is_empty() || proposal.edits.len() > MAX_PROPOSAL_EDITS {
-            return Err(format!("a proposal carries 1-{MAX_PROPOSAL_EDITS} edits"));
-        }
-        let title = proposal.title.trim().to_owned();
-        if title.is_empty() || title.chars().count() > 200 {
-            return Err("a proposal title is 1-200 characters".to_owned());
-        }
-        let mut transaction = VerifiedTransaction::new(
-            proposal
-                .edits
-                .into_iter()
-                .map(|edit| VerifiedEdit {
-                    range: edit.start..edit.end,
-                    expected: edit.expected,
-                    replacement: edit.replacement,
-                })
-                .collect(),
-        );
-        if let Some(precondition) = &proposal.precondition {
-            let hash = ContentHash::from_hex(precondition).map_err(|error| error.to_string())?;
-            transaction = transaction.with_precondition(hash);
-        }
-        let document_name = {
-            let mut documents = lock(&editor)?;
-            let open = documents.get_mut(proposal.document_id)?;
-            ensure_text(open)?;
-            open.name()
-        };
-        let stored = AgentProposal {
-            document_id: proposal.document_id,
-            document_name,
-            title,
-            transaction,
-        };
-        let mut registry = state.registry()?;
-        if registry.proposals.len() >= MAX_SESSIONS {
-            return Err("too many proposals; discard one first".to_owned());
-        }
-        registry.next_id += 1;
-        let id = registry.next_id;
-        let dto = proposal_dto(id, &stored, &editor);
-        registry.proposals.insert(id, stored);
-        Ok(dto)
-    })
-    .await
+    blocking(move || propose_agent(&state, &editor, proposal)).await
+}
+fn propose_agent(
+    state: &ReviewState,
+    editor: &EditorState,
+    proposal: AgentProposalInput,
+) -> Result<AgentProposalDto, String> {
+    if proposal.edits.is_empty() || proposal.edits.len() > MAX_PROPOSAL_EDITS {
+        return Err(format!("a proposal carries 1-{MAX_PROPOSAL_EDITS} edits"));
+    }
+    let title = proposal.title.trim().to_owned();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err("a proposal title is 1-200 characters".to_owned());
+    }
+    let mut transaction = VerifiedTransaction::new(
+        proposal
+            .edits
+            .into_iter()
+            .map(|edit| VerifiedEdit {
+                range: edit.start..edit.end,
+                expected: edit.expected,
+                replacement: edit.replacement,
+            })
+            .collect(),
+    );
+    if let Some(precondition) = &proposal.precondition {
+        let hash = ContentHash::from_hex(precondition).map_err(|error| error.to_string())?;
+        transaction = transaction.with_precondition(hash);
+    }
+    let document_name = {
+        let mut documents = lock(&editor)?;
+        let open = documents.get_mut(proposal.document_id)?;
+        ensure_text(open)?;
+        open.name()
+    };
+    let stored = AgentProposal {
+        document_id: proposal.document_id,
+        document_name,
+        title,
+        transaction,
+    };
+    let mut registry = state.registry()?;
+    if registry.proposals.len() >= MAX_SESSIONS {
+        return Err("too many proposals; discard one first".to_owned());
+    }
+    registry.next_id += 1;
+    let id = registry.next_id;
+    let dto = proposal_dto(id, &stored, &editor);
+    registry.proposals.insert(id, stored);
+    Ok(dto)
 }
 
 /// Approves and applies a proposal, revalidating against
@@ -584,48 +628,52 @@ pub async fn agent_apply(
 ) -> Result<AgentApplyDto, String> {
     let state = state.inner().clone();
     let editor = editor.inner().clone();
-    blocking(move || {
-        let proposal = {
-            let registry = state.registry()?;
-            let stored = registry
-                .proposals
-                .get(&proposal_id)
-                .ok_or_else(|| format!("proposal {proposal_id} does not exist"))?;
-            AgentProposal {
-                document_id: stored.document_id,
-                document_name: stored.document_name.clone(),
-                title: stored.title.clone(),
-                transaction: stored.transaction.clone(),
-            }
-        };
-        let (applied, document_stats) = {
-            let mut documents = lock(&editor)?;
-            let open = documents.get_mut(proposal.document_id)?;
-            ensure_text(open)?;
-            let applied = open
-                .document
-                .apply_verified(&proposal.transaction)
-                .map_err(|error| error.to_string())?;
-            (applied, stats(proposal.document_id, open))
-        };
-        let mut registry = state.registry()?;
-        registry.proposals.remove(&proposal_id);
-        registry.next_id += 1;
-        let id = registry.next_id;
-        let record = AppliedRecord {
-            document_id: proposal.document_id,
-            document_name: proposal.document_name,
-            title: proposal.title,
-            applied,
-        };
-        let dto = applied_dto(id, &record);
-        registry.applied.insert(id, record);
-        Ok(AgentApplyDto {
-            stats: document_stats,
-            applied: dto,
-        })
+    blocking(move || apply_agent(&state, &editor, proposal_id)).await
+}
+fn apply_agent(
+    state: &ReviewState,
+    editor: &EditorState,
+    proposal_id: u64,
+) -> Result<AgentApplyDto, String> {
+    let proposal = {
+        let registry = state.registry()?;
+        let stored = registry
+            .proposals
+            .get(&proposal_id)
+            .ok_or_else(|| format!("proposal {proposal_id} does not exist"))?;
+        AgentProposal {
+            document_id: stored.document_id,
+            document_name: stored.document_name.clone(),
+            title: stored.title.clone(),
+            transaction: stored.transaction.clone(),
+        }
+    };
+    let (applied, document_stats) = {
+        let mut documents = lock(&editor)?;
+        let open = documents.get_mut(proposal.document_id)?;
+        ensure_text(open)?;
+        let applied = open
+            .document
+            .apply_verified(&proposal.transaction)
+            .map_err(|error| error.to_string())?;
+        (applied, stats(proposal.document_id, open))
+    };
+    let mut registry = state.registry()?;
+    registry.proposals.remove(&proposal_id);
+    registry.next_id += 1;
+    let id = registry.next_id;
+    let record = AppliedRecord {
+        document_id: proposal.document_id,
+        document_name: proposal.document_name,
+        title: proposal.title,
+        applied,
+    };
+    let dto = applied_dto(id, &record);
+    registry.applied.insert(id, record);
+    Ok(AgentApplyDto {
+        stats: document_stats,
+        applied: dto,
     })
-    .await
 }
 
 /// Discards a proposal without applying it.
@@ -658,48 +706,52 @@ pub async fn agent_rollback(
 ) -> Result<AgentApplyDto, String> {
     let state = state.inner().clone();
     let editor = editor.inner().clone();
-    blocking(move || {
-        let (document_id, document_name, title, applied) = {
-            let registry = state.registry()?;
-            let record = registry
-                .applied
-                .get(&applied_id)
-                .ok_or_else(|| format!("applied record {applied_id} does not exist"))?;
-            (
-                record.document_id,
-                record.document_name.clone(),
-                record.title.clone(),
-                record.applied.clone(),
-            )
-        };
-        let (rolled_back, document_stats) = {
-            let mut documents = lock(&editor)?;
-            let open = documents.get_mut(document_id)?;
-            ensure_text(open)?;
-            let rolled_back = open
-                .document
-                .rollback_verified(&applied)
-                .map_err(|error| error.to_string())?;
-            (rolled_back, stats(document_id, open))
-        };
-        let mut registry = state.registry()?;
-        registry.applied.remove(&applied_id);
-        registry.next_id += 1;
-        let id = registry.next_id;
-        let record = AppliedRecord {
-            document_id,
-            document_name,
-            title,
-            applied: rolled_back,
-        };
-        let dto = applied_dto(id, &record);
-        registry.applied.insert(id, record);
-        Ok(AgentApplyDto {
-            stats: document_stats,
-            applied: dto,
-        })
+    blocking(move || rollback_agent(&state, &editor, applied_id)).await
+}
+fn rollback_agent(
+    state: &ReviewState,
+    editor: &EditorState,
+    applied_id: u64,
+) -> Result<AgentApplyDto, String> {
+    let (document_id, document_name, title, applied) = {
+        let registry = state.registry()?;
+        let record = registry
+            .applied
+            .get(&applied_id)
+            .ok_or_else(|| format!("applied record {applied_id} does not exist"))?;
+        (
+            record.document_id,
+            record.document_name.clone(),
+            record.title.clone(),
+            record.applied.clone(),
+        )
+    };
+    let (rolled_back, document_stats) = {
+        let mut documents = lock(&editor)?;
+        let open = documents.get_mut(document_id)?;
+        ensure_text(open)?;
+        let rolled_back = open
+            .document
+            .rollback_verified(&applied)
+            .map_err(|error| error.to_string())?;
+        (rolled_back, stats(document_id, open))
+    };
+    let mut registry = state.registry()?;
+    registry.applied.remove(&applied_id);
+    registry.next_id += 1;
+    let id = registry.next_id;
+    let record = AppliedRecord {
+        document_id,
+        document_name,
+        title,
+        applied: rolled_back,
+    };
+    let dto = applied_dto(id, &record);
+    registry.applied.insert(id, record);
+    Ok(AgentApplyDto {
+        stats: document_stats,
+        applied: dto,
     })
-    .await
 }
 
 /// Lists merge sessions, proposals, and applied records.
@@ -736,7 +788,143 @@ pub async fn review_list(
 
 #[cfg(test)]
 mod tests {
-    use super::{preview, PREVIEW_BYTES};
+    use super::{
+        apply_agent, apply_merge, preview, propose_agent, rollback_agent, start_merge,
+        AgentEditDto, AgentProposalInput, ResolutionDto, ReviewState, PREVIEW_BYTES,
+    };
+    use crate::state::{lock, EditorState};
+    use palim_core::Document;
+
+    fn editor_with(text: &str) -> (EditorState, u64) {
+        let editor = EditorState::default();
+        let mut document = Document::untitled();
+        document.insert(0, text).unwrap();
+        let id = lock(&editor)
+            .unwrap()
+            .insert(document, Some("Untitled".to_owned()));
+        (editor, id)
+    }
+
+    fn document_text(editor: &EditorState, id: u64) -> String {
+        let mut documents = lock(editor).unwrap();
+        let open = documents.get_mut(id).unwrap();
+        open.document.table().text().unwrap()
+    }
+
+    fn scratch_file(tag: &str, text: &str) -> String {
+        let path =
+            std::env::temp_dir().join(format!("palim-review-{tag}-{}.txt", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    }
+
+    #[test]
+    fn merge_review_resolves_and_applies() {
+        let (editor, id) = editor_with("one\nours\nthree\n");
+        let base = scratch_file("base", "one\ntwo\nthree\n");
+        let theirs = scratch_file("theirs", "one\ntheirs\nthree\n");
+        let state = ReviewState::default();
+        let session = start_merge(&state, &editor, id, &base, &theirs, "line").unwrap();
+        assert_eq!(session.conflicts, 1);
+        let applied = apply_merge(
+            &state,
+            &editor,
+            session.id,
+            &[ResolutionDto {
+                kind: "theirs".to_owned(),
+                custom: None,
+            }],
+        )
+        .unwrap();
+        assert!(applied.changed);
+        assert_eq!(document_text(&editor, id), "one\ntheirs\nthree\n");
+        /* The session is consumed by a successful apply. */
+        assert!(apply_merge(&state, &editor, session.id, &[]).is_err());
+    }
+
+    #[test]
+    fn merge_apply_refuses_when_the_document_moved_on() {
+        let (editor, id) = editor_with("one\nours\n");
+        let base = scratch_file("base2", "one\ntwo\n");
+        let theirs = scratch_file("theirs2", "one\ntheirs\n");
+        let state = ReviewState::default();
+        let session = start_merge(&state, &editor, id, &base, &theirs, "line").unwrap();
+        {
+            let mut documents = lock(&editor).unwrap();
+            documents
+                .get_mut(id)
+                .unwrap()
+                .document
+                .insert(0, "edited ")
+                .unwrap();
+        }
+        let refused = apply_merge(
+            &state,
+            &editor,
+            session.id,
+            &[ResolutionDto {
+                kind: "theirs".to_owned(),
+                custom: None,
+            }],
+        );
+        assert!(refused.is_err());
+        assert_eq!(document_text(&editor, id), "edited one\nours\n");
+    }
+
+    #[test]
+    fn agent_proposal_applies_and_rolls_back() {
+        let (editor, id) = editor_with("hello world");
+        let state = ReviewState::default();
+        let proposal = propose_agent(
+            &state,
+            &editor,
+            AgentProposalInput {
+                document_id: id,
+                title: "Rename".to_owned(),
+                precondition: None,
+                edits: vec![AgentEditDto {
+                    start: 6,
+                    end: 11,
+                    expected: "world".to_owned(),
+                    replacement: "palim".to_owned(),
+                }],
+            },
+        )
+        .unwrap();
+        assert!(proposal.valid, "{:?}", proposal.failures);
+        let applied = apply_agent(&state, &editor, proposal.id).unwrap();
+        assert_eq!(document_text(&editor, id), "hello palim");
+        let rolled = rollback_agent(&state, &editor, applied.applied.id).unwrap();
+        assert_eq!(document_text(&editor, id), "hello world");
+        /* The rollback record re-applies the change. */
+        rollback_agent(&state, &editor, rolled.applied.id).unwrap();
+        assert_eq!(document_text(&editor, id), "hello palim");
+    }
+
+    #[test]
+    fn agent_proposal_that_does_not_verify_applies_nothing() {
+        let (editor, id) = editor_with("hello world");
+        let state = ReviewState::default();
+        let proposal = propose_agent(
+            &state,
+            &editor,
+            AgentProposalInput {
+                document_id: id,
+                title: "Stale".to_owned(),
+                precondition: None,
+                edits: vec![AgentEditDto {
+                    start: 6,
+                    end: 11,
+                    expected: "mars".to_owned(),
+                    replacement: "palim".to_owned(),
+                }],
+            },
+        )
+        .unwrap();
+        assert!(!proposal.valid);
+        assert!(apply_agent(&state, &editor, proposal.id).is_err());
+        assert_eq!(document_text(&editor, id), "hello world");
+    }
 
     #[test]
     fn previews_truncate_on_a_boundary_and_say_so() {
