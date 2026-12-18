@@ -304,15 +304,11 @@ impl Journal {
     ///
     /// Returns an I/O error if the file cannot be opened or written.
     pub fn open(path: &Path, base: &BaseFingerprint) -> Result<Self> {
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).append(true);
-        /* Write as well as append on Windows: an append-only
-         * handle cannot truncate there, and checkpointing is
-         * set_len on this handle. Append still forces every
-         * write to the end, so records cannot overwrite. */
-        #[cfg(windows)]
-        options.write(true);
-        let mut file = options.open(path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
         let existing = file.metadata()?.len();
         let header_bytes = if existing == 0 {
             let header = base.header();
@@ -411,10 +407,16 @@ impl Journal {
     /// Returns an I/O error if truncation or flushing fails.
     pub fn checkpoint(&mut self, base: &BaseFingerprint) -> Result<()> {
         let header = base.header();
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&header)?;
-        self.file.sync_data()?;
+        /* Truncate through a second handle: the append
+         * handle cannot set_len on Windows (append access
+         * is not write access there, and the write option
+         * is ignored beside append). The append handle
+         * stays valid; its writes still land at the end,
+         * which is now the end of the new header. */
+        let mut file = OpenOptions::new().write(true).open(&self.path)?;
+        file.set_len(0)?;
+        file.write_all(&header)?;
+        file.sync_data()?;
         self.header_bytes = header.len() as u64;
         Ok(())
     }
@@ -427,9 +429,12 @@ impl Journal {
     ///
     /// Returns an I/O error if truncation or flushing fails.
     pub fn checkpoint_keep_header(&mut self) -> Result<()> {
-        self.file.set_len(self.header_bytes)?;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.sync_data()?;
+        /* Second handle for the truncation, as in
+         * checkpoint: the append handle cannot set_len on
+         * Windows. */
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        file.set_len(self.header_bytes)?;
+        file.sync_data()?;
         Ok(())
     }
 
