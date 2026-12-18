@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -20,7 +21,28 @@ pub(super) struct Server {
     pub(super) pending: Mutex<HashMap<i64, std::sync::mpsc::Sender<Result<Value, String>>>>,
     pub(super) diagnostics: Mutex<HashMap<String, Vec<Value>>>,
     pub(super) diagnostics_version: AtomicU64,
-    pub(super) open_versions: Mutex<HashMap<String, i64>>,
+    /// Synced document versions by URI, with a hash of the
+    /// synced text so an unchanged re-sync neither bumps
+    /// the version nor re-sends the document.
+    pub(super) open_versions: Mutex<HashMap<String, (i64, u64, usize)>>,
+    /// Server-initiated `workspace/applyEdit` state. An edit
+    /// is only accepted while a command thread is actively
+    /// waiting for one (`waiting`); unsolicited edits are
+    /// refused immediately and never stored, so a later
+    /// command cannot pick up a stale edit meant for
+    /// nobody. One at a time: the reader thread blocks on
+    /// the answer, which keeps later messages in order.
+    pub(super) apply_slot: Mutex<ApplySlot>,
+    /// Serializes requests that accept apply-edits, so at
+    /// most one waiter exists per server and every accepted
+    /// edit is attributed to the command that asked for it.
+    pub(super) apply_lock: Mutex<()>,
+}
+
+#[derive(Default)]
+pub(super) struct ApplySlot {
+    pub(super) waiting: bool,
+    pub(super) pending: Option<(Value, std::sync::mpsc::Sender<Result<(), String>>)>,
 }
 
 impl Server {
@@ -63,11 +85,208 @@ impl Server {
         })
     }
 
+    /// A request whose handling may send `workspace/applyEdit`
+    /// back at us (executing a code-action command). The
+    /// waiter registers before the request is sent and
+    /// unregisters on every exit path, answering any edit
+    /// still pending with a refusal: an apply-edit that
+    /// arrives with no waiter, or after the waiter left, is
+    /// answered `applied: false` promptly and is never
+    /// stored for a later command to pick up. While
+    /// waiting, each apply-edit is handed to `apply` on this
+    /// thread and answered with its outcome, so the server
+    /// only hears `applied: true` for edits that landed.
+    pub(super) fn request_with_apply_edit(
+        &self,
+        method: &str,
+        params: &Value,
+        apply: &mut dyn FnMut(&Value) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let _serialized = self
+            .apply_lock
+            .lock()
+            .map_err(|_| "language server apply lock poisoned".to_owned())?;
+        let waiter = ApplyWaiter::register(self);
+        let result = self.request_with_apply_edit_inner(method, params, apply);
+        drop(waiter);
+        result
+    }
+
+    fn request_with_apply_edit_inner(
+        &self,
+        method: &str,
+        params: &Value,
+        apply: &mut dyn FnMut(&Value) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.pending
+            .lock()
+            .map_err(|_| "language server pending lock poisoned".to_owned())?
+            .insert(id, sender);
+        if let Err(error) = self.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
+        })) {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
+            }
+            return Err(error);
+        }
+        let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
+        let mut apply_error: Option<String> = None;
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(25)) {
+                Ok(result) => {
+                    /* Drain an edit that arrived just before
+                     * the response: it was solicited by this
+                     * command, and leaving it pending would
+                     * answer it with a refusal for no reason
+                     * other than message ordering. */
+                    self.drain_pending_apply(apply, &mut apply_error);
+                    if let Some(error) = apply_error {
+                        return Err(error);
+                    }
+                    return result;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("{} exited", self.kind.label()));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            self.drain_pending_apply(apply, &mut apply_error);
+            if std::time::Instant::now() >= deadline {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&id);
+                }
+                return Err(apply_error
+                    .unwrap_or_else(|| format!("{} did not answer {method}", self.kind.label())));
+            }
+        }
+    }
+
+    fn drain_pending_apply(
+        &self,
+        apply: &mut dyn FnMut(&Value) -> Result<(), String>,
+        apply_error: &mut Option<String>,
+    ) {
+        let waiting = self
+            .apply_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.pending.take());
+        if let Some((edit, answer)) = waiting {
+            let outcome = apply(&edit);
+            if let Err(error) = &outcome {
+                apply_error.get_or_insert_with(|| error.clone());
+            }
+            let _ = answer.send(outcome);
+        }
+    }
+
     pub(super) fn is_alive(&self) -> bool {
         self.child
             .lock()
             .is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
     }
+}
+
+/// Registration of the one thread currently accepting
+/// server apply-edits. Dropping it unregisters and refuses
+/// any edit still pending, so the reader thread is never
+/// left waiting on a command that already finished, and a
+/// stale edit can never be picked up by the next command.
+struct ApplyWaiter<'a> {
+    server: &'a Server,
+}
+
+impl<'a> ApplyWaiter<'a> {
+    fn register(server: &'a Server) -> Self {
+        if let Ok(mut slot) = server.apply_slot.lock() {
+            slot.waiting = true;
+        }
+        Self { server }
+    }
+}
+
+impl Drop for ApplyWaiter<'_> {
+    fn drop(&mut self) {
+        let pending = self.server.apply_slot.lock().ok().and_then(|mut slot| {
+            slot.waiting = false;
+            slot.pending.take()
+        });
+        if let Some((_edit, answer)) = pending {
+            let _ = answer.send(Err(
+                "the command that requested this edit already finished".to_owned()
+            ));
+        }
+    }
+}
+
+/// What the client supports. Anything not listed here is
+/// not implemented, and servers must not send it.
+fn client_capabilities() -> Value {
+    json!({
+                "general": { "positionEncodings": ["utf-16"] },
+                "workspace": {
+                    "configuration": true,
+                    "applyEdit": true,
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": [],
+                        "failureHandling": "abort",
+                        "normalizesLineEndings": true
+                    },
+                    "executeCommand": { "dynamicRegistration": false }
+                },
+                "textDocument": {
+                    "synchronization": { "didSave": true },
+                    "publishDiagnostics": { "relatedInformation": false },
+                    "completion": {
+                        "completionItem": {
+                            "snippetSupport": false,
+                            "documentationFormat": ["markdown", "plaintext"]
+                        }
+                    },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "definition": { "linkSupport": true },
+                    "references": { "dynamicRegistration": false },
+                    "rename": {
+                        "dynamicRegistration": false,
+                        "prepareSupport": true,
+                        "prepareSupportDefaultBehavior": 1,
+                        "honorsChangeAnnotations": false
+                    },
+                    "codeAction": {
+                        "dynamicRegistration": false,
+                        "isPreferredSupport": true,
+                        "disabledSupport": true,
+                        "dataSupport": true,
+                        "resolveSupport": { "properties": ["edit"] },
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "", "quickfix", "refactor",
+                                    "refactor.extract", "refactor.inline",
+                                    "refactor.rewrite", "source",
+                                    "source.organizeImports",
+                                    "source.fixAll"
+                                ]
+                            }
+                        }
+                    },
+                    "signatureHelp": {
+                        "dynamicRegistration": false,
+                        "contextSupport": true,
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "parameterInformation": {
+                                "labelOffsetSupport": true
+                            },
+                            "activeParameterSupport": true
+                        }
+                    }
+                }
+    })
 }
 
 pub(super) fn spawn_server(kind: ServerKind, root: &Path) -> Result<Arc<Server>, String> {
@@ -97,9 +316,11 @@ pub(super) fn spawn_server(kind: ServerKind, root: &Path) -> Result<Arc<Server>,
         diagnostics: Mutex::new(HashMap::new()),
         diagnostics_version: AtomicU64::new(0),
         open_versions: Mutex::new(HashMap::new()),
+        apply_slot: Mutex::new(ApplySlot::default()),
+        apply_lock: Mutex::new(()),
     });
     let reader_server = Arc::clone(&server);
-    std::thread::spawn(move || read_loop(&reader_server, stdout));
+    std::thread::spawn(move || super::reader::read_loop(&reader_server, stdout));
     let root_uri = path_to_uri(root);
     server.request(
         "initialize",
@@ -107,22 +328,7 @@ pub(super) fn spawn_server(kind: ServerKind, root: &Path) -> Result<Arc<Server>,
             "processId": std::process::id(),
             "rootUri": root_uri,
             "workspaceFolders": [{ "uri": root_uri, "name": "workspace" }],
-            "capabilities": {
-                "general": { "positionEncodings": ["utf-16"] },
-                "workspace": { "configuration": true },
-                "textDocument": {
-                    "synchronization": { "didSave": true },
-                    "publishDiagnostics": { "relatedInformation": false },
-                    "completion": {
-                        "completionItem": {
-                            "snippetSupport": false,
-                            "documentationFormat": ["markdown", "plaintext"]
-                        }
-                    },
-                    "hover": { "contentFormat": ["markdown", "plaintext"] },
-                    "definition": { "linkSupport": true }
-                }
-            }
+            "capabilities": client_capabilities()
         }),
     )?;
     server.notify("initialized", &json!({}))?;
@@ -131,122 +337,4 @@ pub(super) fn spawn_server(kind: ServerKind, root: &Path) -> Result<Arc<Server>,
         &json!({ "settings": {} }),
     )?;
     Ok(server)
-}
-
-/// Reads framed messages until the server exits, dispatching
-/// responses to waiters, storing published diagnostics, and
-/// answering server-initiated requests with the minimum the
-/// protocol requires.
-pub(super) fn read_loop(server: &Arc<Server>, stdout: std::process::ChildStdout) {
-    let mut reader = BufReader::new(stdout);
-    while let Some(message) = read_message(&mut reader) {
-        let id = message.get("id").and_then(Value::as_i64);
-        let method = message.get("method").and_then(Value::as_str);
-        match (id, method) {
-            (Some(id), Some(method)) => {
-                /* Server-initiated request. */
-                let result = match method {
-                    "workspace/configuration" => {
-                        let count = message
-                            .get("params")
-                            .and_then(|params| params.get("items"))
-                            .and_then(Value::as_array)
-                            .map_or(0, Vec::len);
-                        Value::Array(vec![Value::Null; count])
-                    }
-                    "workspace/applyEdit" => json!({ "applied": false }),
-                    _ => Value::Null,
-                };
-                let _ = server.send(&json!({
-                    "jsonrpc": "2.0", "id": id, "result": result
-                }));
-            }
-            (Some(id), None) => {
-                let sender = server
-                    .pending
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.remove(&id));
-                if let Some(sender) = sender {
-                    let result = message.get("error").map_or_else(
-                        || Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                        |error| {
-                            Err(error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("language server error")
-                                .to_owned())
-                        },
-                    );
-                    let _ = sender.send(result);
-                }
-            }
-            (None, Some("textDocument/publishDiagnostics")) => {
-                if let Some(params) = message.get("params") {
-                    if let (Some(uri), Some(items)) = (
-                        params.get("uri").and_then(Value::as_str),
-                        params.get("diagnostics").and_then(Value::as_array),
-                    ) {
-                        if let Ok(mut diagnostics) = server.diagnostics.lock() {
-                            diagnostics.insert(uri.to_owned(), items.clone());
-                        }
-                        server.diagnostics_version.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    /* Server exited: fail every waiter instead of hanging. */
-    if let Ok(mut pending) = server.pending.lock() {
-        for (_, sender) in pending.drain() {
-            let _ = sender.send(Err(format!("{} exited", server.kind.label())));
-        }
-    }
-}
-
-/// One `Content-Length` framed message, or `None` at EOF or on a
-/// malformed header (the stream cannot resynchronize after one).
-/// Largest framed message accepted. A language server is a
-/// subprocess, not a trusted peer: an unbounded `Content-Length`
-/// or header line must not allocate without limit.
-const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_HEADER_LINE_BYTES: u64 = 8 * 1024;
-const MAX_HEADERS: usize = 64;
-
-pub(super) fn read_message(reader: &mut impl BufRead) -> Option<Value> {
-    let mut length: Option<usize> = None;
-    let mut headers = 0_usize;
-    loop {
-        headers += 1;
-        if headers > MAX_HEADERS {
-            return None;
-        }
-        let mut line = String::new();
-        if reader
-            .by_ref()
-            .take(MAX_HEADER_LINE_BYTES)
-            .read_line(&mut line)
-            .ok()?
-            == 0
-        {
-            return None;
-        }
-        if line.len() as u64 >= MAX_HEADER_LINE_BYTES && !line.ends_with('\n') {
-            return None;
-        }
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().ok();
-            }
-        }
-    }
-    let length = length.filter(|length| *length <= MAX_MESSAGE_BYTES)?;
-    let mut body = vec![0_u8; length];
-    reader.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
 }

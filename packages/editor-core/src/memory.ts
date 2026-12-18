@@ -1406,6 +1406,81 @@ export function createMemoryBackend(
     async lspDefinition() {
       return [];
     },
+    async lspPrepareRename() {
+      return null;
+    },
+    async lspRename() {
+      return { files: [] };
+    },
+    async lspReferences() {
+      return [];
+    },
+    async lspCodeActions() {
+      return [];
+    },
+    async lspResolveCodeAction(_id, action) {
+      return action;
+    },
+    async lspExecuteCommand() {
+      return { files: 0, edits: 0, savedFiles: 0 };
+    },
+    async lspApplyEdit() {
+      return { files: 0, edits: 0, savedFiles: 0 };
+    },
+    async lspSignatureHelp() {
+      return null;
+    },
+    /* No filesystem in a browser tab: Git is a desktop
+     * capability, reported as such instead of faked. */
+    async gitStatus() {
+      return {
+        state: "unavailable" as const,
+        message: "Git is available in the desktop app",
+        root: null,
+        branch: null,
+        detached: null,
+        unborn: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        operation: null,
+        entries: [],
+        stagedTotal: 0,
+        unstagedTotal: 0,
+        untrackedTotal: 0,
+        conflictedTotal: 0,
+        truncated: false,
+      };
+    },
+    async gitDiff(): Promise<never> {
+      throw new Error("Git is available in the desktop app");
+    },
+    async gitStage(): Promise<never> {
+      throw new Error("Git is available in the desktop app");
+    },
+    async gitUnstage(): Promise<never> {
+      throw new Error("Git is available in the desktop app");
+    },
+    async gitCommit(): Promise<never> {
+      throw new Error("Git is available in the desktop app");
+    },
+    /* No filesystem in a browser tab: database browsing is a
+     * desktop capability, reported as such instead of faked. */
+    async dbPickOpen(): Promise<never> {
+      throw new Error("Database browsing is available in the desktop app");
+    },
+    async dbOpen(): Promise<never> {
+      throw new Error("Database browsing is available in the desktop app");
+    },
+    async dbClose(): Promise<never> {
+      throw new Error("Database browsing is available in the desktop app");
+    },
+    async dbTablePage(): Promise<never> {
+      throw new Error("Database browsing is available in the desktop app");
+    },
+    async dbQuery(): Promise<never> {
+      throw new Error("Database browsing is available in the desktop app");
+    },
   };
   return backend;
 }

@@ -55,7 +55,15 @@
   JavaScript/TypeScript, spawned by the Rust backend over
   stdio JSON-RPC. Diagnostics, completion (Ctrl+Space or after
   a dot), hover (Ctrl+Shift+H or mouse dwell), and go to
-  definition (F12 or Ctrl+click). Servers are discovered from
+  definition (F12 or Ctrl+click), rename (F2), references
+  (Shift+F12), code actions (Ctrl+.), and signature help
+  (Ctrl+Shift+Space, or typing a call). Rename and code
+  actions apply across files as one journaled transaction
+  per open file; files that are not open are saved to disk.
+  Server edits are contained to the workspace folder and
+  open documents, stale versioned edits are refused, and a
+  code action with both an edit and a command runs both.
+  Servers are discovered from
   environment overrides, project `node_modules/.bin`, or
   `PATH`; a missing server is reported with its install
   command, never downloaded silently.
@@ -187,3 +195,54 @@
   http, https, and mailto links open. Where no desktop
   backend exists, the panel states that the terminal is
   available in the desktop app and never simulates a shell.
+- Git panel (Space g in Normal mode, or the rail): branch and
+  upstream distance, staged and unstaged changes with a
+  bounded diff per file, and explicit stage, unstage, and
+  commit actions -- nothing is staged or committed
+  implicitly. It runs on libgit2 in the Rust backend, which
+  never executes repository code: hooks and external filter
+  or diff drivers do not run, so commits skip hooks and Git
+  LFS pointers are not created. No network operations; the
+  browser preview reports Git as unavailable.
+- Database panel (the rail): open a SQLite database and
+  browse its tables and views one page at a time, or run one
+  read-only statement with bound parameters. The file is
+  opened read-only and never modified; writes, `ATTACH`,
+  extension loading, and write pragmas are rejected, cell
+  previews are truncated with their true lengths shown, and
+  a query that runs past its time budget is interrupted.
+  There is no write mode. The browser preview reports the
+  panel as unavailable.
+- WebAssembly plugin host foundation: a plugin is a binary
+  `.wasm` module plus a JSON manifest naming the
+  capabilities it requests. Plugins run in an interpreter
+  sandbox with bounded memory, stack, and per-call execution
+  budget, and receive nothing ambiently -- no filesystem,
+  network, environment, or WASI; the only host functions are
+  the capabilities the manifest requests and the user
+  explicitly grants (`log`, `clock`). There is no plugin
+  management interface yet; loading and calling are backend
+  commands.
+- Structural three-way merge in the `palim-core` library:
+  two descendants of a common base merge at line or
+  blank-line-separated block units, disjoint changes
+  combine, and overlapping changes return as explicit
+  conflicts carrying base, ours, and theirs verbatim --
+  never guessed at, never dropped, and conflict markers are
+  produced only on explicit request. Input size, unit count,
+  and diff time are bounded; a diff that runs out of time
+  degrades to a coarser replacement, which can only widen a
+  conflict. Core-library API only; there is no merge
+  interface in the editor yet.
+- Verified agent transactions in the `palim-core` library:
+  a proposed set of edits, each carrying the exact text it
+  expects to replace and optionally a whole-document
+  SHA-256 precondition, is validated in full before anything
+  is applied as one undo step; a transaction that fails
+  validation changes nothing and reports every failure
+  together. Rollback is verified the same way and refuses to
+  run over later edits, and the multi-document form
+  validates every document before touching any, with
+  compensating rollback if a journal write fails partway.
+  Core-library API only; there is no agent-transaction
+  interface in the editor yet.

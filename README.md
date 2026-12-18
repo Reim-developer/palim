@@ -29,7 +29,8 @@ unsaved state.
   JavaScript, and TypeScript.
 - Language servers through the Rust backend: Pyright for
   Python, vtsls for JavaScript and TypeScript. Diagnostics,
-  completion, hover, and go-to-definition. Servers are not
+  completion, hover, go-to-definition, rename, references,
+  code actions, and signature help. Servers are not
   bundled; install them once with `npm install -g pyright`
   and `npm install -g @vtsls/language-server`, or let Palim
   find them in the project's `node_modules/.bin`.
@@ -50,6 +51,45 @@ unsaved state.
   file, and a scope selector for subfolders (also Find in
   Folder from the tree). Unsaved edits are searched from
   memory.
+- Git panel (Space g in Normal mode, or the rail): branch and
+  upstream distance, staged and unstaged changes with a bounded
+  diff per file, and explicit stage, unstage, and commit
+  actions -- nothing is staged or committed implicitly. It runs
+  on libgit2 in the Rust backend, which never executes
+  repository code: hooks and external filter or diff drivers do
+  not run, so commits skip hooks and Git LFS pointers are not
+  created. No network operations; the browser preview reports
+  Git as unavailable.
+- Database panel (the rail): open a SQLite database and
+  browse its tables and views one page at a time, or run one
+  read-only statement. The file is opened read-only and
+  never modified; writes, `ATTACH`, extension loading, and
+  write pragmas are rejected, parameters are bound, cell
+  previews are truncated with their true lengths shown, and
+  a query that runs past its time budget is interrupted.
+  There is no write mode. The browser preview reports the
+  panel as unavailable.
+- WebAssembly plugin host foundation: a plugin is a binary
+  `.wasm` module plus a JSON manifest naming the
+  capabilities it requests. Plugins run in an interpreter
+  sandbox with bounded memory, stack, and per-call execution
+  budget, and receive nothing ambiently -- no filesystem,
+  network, environment, or WASI; the only host functions are
+  the capabilities the manifest requests and the user
+  explicitly grants (`log`, `clock`). There is no plugin
+  management interface yet; loading and calling are backend
+  commands.
+- Structural three-way merge and verified agent transactions
+  in the `palim-core` Rust library: disjoint line or block
+  changes combine, overlapping changes return as explicit
+  conflicts carrying base, ours, and theirs verbatim (markers
+  only on explicit request), and an agent transaction is
+  validated in full -- expected text and an optional
+  whole-document hash -- before anything is applied as one
+  undo step, with a verified rollback that refuses to run
+  over later edits. These are core-library APIs only: there
+  is no merge or agent-transaction interface in the editor
+  yet. See the `merge_and_agent` example in `palim-core`.
 - Integrated terminal (Ctrl+`): real shell sessions in a
   resizable bottom panel with tabs, in the workspace folder
   when one is open. The shell is explicit and user-scoped:

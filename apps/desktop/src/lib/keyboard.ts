@@ -73,6 +73,7 @@ const WELCOME_COMMANDS: ReadonlySet<CommandId> = new Set([
   "searchFolder",
   "panelFiles",
   "panelSearch",
+  "panelGit",
   "panelLayers",
   "panelOutline",
   "splitRight",
@@ -188,6 +189,18 @@ function dispatch(command: CommandId): void {
     case "goToDefinition":
       void editor.goToDefinition();
       break;
+    case "renameSymbol":
+      void editor.lsp.renameSymbol();
+      break;
+    case "findReferences":
+      void editor.lsp.findReferences();
+      break;
+    case "codeActions":
+      void editor.lsp.showCodeActions();
+      break;
+    case "signatureHelp":
+      void editor.lsp.showSignatureHelp();
+      break;
     case "focusMode":
       editor.toggleFocusMode();
       focusEditor();
@@ -210,6 +223,9 @@ function dispatch(command: CommandId): void {
       break;
     case "panelFiles":
       editor.togglePanel("files");
+      break;
+    case "panelGit":
+      editor.togglePanel("git");
       break;
     case "panelLayers":
       editor.togglePanel("layers");
@@ -526,6 +542,40 @@ export function attachKeyboard(): () => void {
       editor.closeHover();
       return;
     }
+    /* References and code-action lists own navigation keys
+     * while open, like the completion popup. */
+    if (editor.references || editor.codeActions) {
+      const move = editor.references
+        ? editor.lsp.moveReferences.bind(editor.lsp)
+        : editor.lsp.moveCodeActions.bind(editor.lsp);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        move(1);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        move(-1);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (editor.references) void editor.lsp.openReference().then(focusEditor);
+        else void editor.lsp.applyCodeAction().then(focusEditor);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        editor.lsp.closeReferences();
+        editor.lsp.closeCodeActions();
+        return;
+      }
+    }
+    if (editor.signatureHelp && event.key === "Escape") {
+      event.preventDefault();
+      editor.lsp.closeSignatureHelp();
+      return;
+    }
 
     if (chord) {
       const binding = findBinding(keyBindings.bindings, chord, scope());
@@ -652,7 +702,19 @@ export function attachKeyboard(): () => void {
       }
       default:
         if (event.key.length === 1 && !event.altKey) {
-          handled(() => void editor.insertText(event.key));
+          handled(() => {
+            void editor.insertText(event.key);
+            /* Call-site punctuation asks for signature help;
+             * other typing refreshes an open popup. Both are
+             * quiet: no signature here is not an error. */
+            if (event.key === "(" || event.key === ",") {
+              void editor.lsp.showSignatureHelp(true);
+            } else if (event.key === ")") {
+              editor.lsp.closeSignatureHelp();
+            } else {
+              editor.lsp.scheduleSignatureRefresh();
+            }
+          });
         }
     }
   };

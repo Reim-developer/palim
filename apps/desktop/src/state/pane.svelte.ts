@@ -5,7 +5,10 @@
  */
 import type {
   ImageData,
+  LspCodeAction,
   LspCompletion,
+  LspLocation,
+  LspSignatureHelp,
   LspStatus,
   Match,
 } from "@palim/editor-core";
@@ -71,6 +74,18 @@ export class PaneView {
   } | null>(null);
   /** Open hover tooltip. */
   hover = $state<{ text: string; line: number; column: number } | null>(null);
+  /** Open rename prompt, anchored at the symbol it renames. */
+  rename = $state<{ name: string; line: number; column: number } | null>(null);
+  /** Open references list. */
+  references = $state<{ items: LspLocation[]; index: number } | null>(null);
+  /** Open code-actions list. */
+  codeActions = $state<{ items: LspCodeAction[]; index: number } | null>(null);
+  /** Open signature help, anchored at the cursor. */
+  signatureHelp = $state<{
+    help: LspSignatureHelp;
+    line: number;
+    column: number;
+  } | null>(null);
   viewportLines = $state(40);
 
   selection: SelectionRange | null = $derived(

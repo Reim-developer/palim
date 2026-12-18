@@ -3,7 +3,35 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::types::{LspCompletion, LspDiagnostic, LspHover, LspLocation, LspRange};
-use super::COMPLETION_LIMIT;
+use super::{
+    COMPLETION_INSERT_BYTES_LIMIT, COMPLETION_LIMIT, DISPLAY_TEXT_LIMIT,
+    LOCATION_CACHE_BYTES_LIMIT, LOCATION_LIMIT, LOCATION_SCAN_BYTES_LIMIT, MAX_SYNC_BYTES,
+};
+
+/// Display text from the server, capped by characters so a
+/// hostile payload cannot flood the webview. Edit text is
+/// never capped this way; it is refused whole instead.
+pub(super) fn cap_display(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut capped: String = text.chars().take(limit).collect();
+    capped.push_str("...");
+    capped
+}
+
+/// Documentation in any of its LSP shapes: a plain string or
+/// markup content. Markdown is flattened like hover text by
+/// the caller when it renders plain.
+pub(super) fn documentation_text(value: Option<&Value>) -> Option<String> {
+    let text = match value? {
+        Value::String(text) => text.clone(),
+        Value::Object(_) => value?.get("value")?.as_str()?.to_owned(),
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| cap_display(text, DISPLAY_TEXT_LIMIT))
+}
 
 /// Editor column (scalar count) to LSP UTF-16 code units.
 pub(super) fn char_column_to_utf16(line: &str, column: usize) -> usize {
@@ -61,11 +89,11 @@ pub(super) fn normalize_diagnostic(
         end_line,
         end_column: utf16_column_to_char(&line_text(end_line), end),
         severity: severity.to_owned(),
-        message,
+        message: cap_display(&message, DISPLAY_TEXT_LIMIT),
         source: diagnostic
             .get("source")
             .and_then(Value::as_str)
-            .map(str::to_owned),
+            .map(|source| cap_display(source, 200)),
     })
 }
 
@@ -121,8 +149,15 @@ pub(super) fn normalize_completion(result: &Value, line_text: &str) -> Vec<LspCo
                 .and_then(|edit| edit.get("newText"))
                 .and_then(Value::as_str)
                 .or_else(|| item.get("insertText").and_then(Value::as_str))
-                .unwrap_or(&label)
-                .to_owned();
+                .unwrap_or(&label);
+            /* Insert text is edit text: past the cap the
+             * item is dropped whole, never truncated into a
+             * different edit, and never cloned to the
+             * frontend at message size. */
+            if insert_text.len() > COMPLETION_INSERT_BYTES_LIMIT {
+                return None;
+            }
+            let insert_text = insert_text.to_owned();
             let range = edit.and_then(|edit| {
                 let range = edit.get("range").or_else(|| edit.get("insert"))?;
                 let (line, start) = position_parts(range.get("start"))?;
@@ -134,11 +169,11 @@ pub(super) fn normalize_completion(result: &Value, line_text: &str) -> Vec<LspCo
                 })
             });
             Some(LspCompletion {
-                label,
+                label: cap_display(&label, 500),
                 detail: item
                     .get("detail")
                     .and_then(Value::as_str)
-                    .map(str::to_owned),
+                    .map(|detail| cap_display(detail, DISPLAY_TEXT_LIMIT)),
                 kind: completion_kind(item.get("kind").and_then(Value::as_u64)),
                 insert_text,
                 range,
@@ -171,26 +206,40 @@ pub(super) fn hover_text(contents: &Value) -> Option<String> {
 
 pub(super) fn normalize_hover(result: &Value) -> Option<LspHover> {
     let text = hover_text(result.get("contents")?)?;
-    let text = text.trim().to_owned();
+    let text = cap_display(text.trim(), 16_384);
     (!text.is_empty()).then_some(LspHover { text })
 }
 
-/// Most definition targets reported; a server returning more
-/// is malfunctioning, and each target costs a file read.
-const LOCATION_LIMIT: usize = 100;
+/// Definition and reference targets, capped. `current` is
+/// the requesting document's path and in-memory text: its
+/// locations convert and preview against the text being
+/// edited, not the stale copy on disk. Other targets read
+/// from disk once per path: regular files only, a bounded
+/// scan, and only the lines a location actually references
+/// are retained, under a total cache budget across every
+/// target, so `LOCATION_LIMIT` distinct large files cannot
+/// multiply into an unbounded cache.
+pub(super) fn normalize_locations(
+    result: &Value,
+    current: Option<(&Path, &str)>,
+) -> Vec<LspLocation> {
+    use std::collections::{BTreeSet, HashMap};
 
-pub(super) fn normalize_locations(result: &Value) -> Vec<LspLocation> {
+    struct Target {
+        path: PathBuf,
+        line: usize,
+        character: usize,
+        end_line: usize,
+        end_character: usize,
+    }
+
     let empty: &[Value] = &[];
     let items: &[Value] = match result {
         Value::Array(items) => items,
         Value::Object(_) => std::slice::from_ref(result),
         _ => empty,
     };
-    /* Target files are read once per path, not once per
-     * location in that file. */
-    let mut file_lines: std::collections::HashMap<PathBuf, Option<Vec<String>>> =
-        std::collections::HashMap::new();
-    items
+    let targets: Vec<Target> = items
         .iter()
         .take(LOCATION_LIMIT)
         .filter_map(|item| {
@@ -205,27 +254,174 @@ pub(super) fn normalize_locations(result: &Value) -> Vec<LspLocation> {
                 .or_else(|| item.get("targetSelectionRange"))
                 .or_else(|| item.get("targetRange"))?;
             let (line, character) = position_parts(range.get("start"))?;
-            let path = uri_to_path(uri)?;
-            /* Convert against the target line on disk; the
-             * document may not be open yet. */
-            let line_text = file_lines
-                .entry(path.clone())
-                .or_insert_with(|| {
-                    std::fs::read_to_string(&path)
-                        .ok()
-                        .map(|text| text.lines().map(str::to_owned).collect())
-                })
-                .as_ref()
-                .and_then(|lines| lines.get(line).cloned());
-            Some(LspLocation {
-                path: path.display().to_string(),
+            let (end_line, end_character) =
+                position_parts(range.get("end")).unwrap_or((line, character));
+            Some(Target {
+                path: uri_to_path(uri)?,
                 line,
-                /* Unreadable target: keep the raw column rather
-                 * than clamping it to an empty line. */
-                column: line_text.map_or(character, |text| utf16_column_to_char(&text, character)),
+                character,
+                end_line,
+                end_character,
             })
         })
+        .collect();
+    /* Needed lines per path, in first-appearance order so
+     * budget exhaustion is deterministic. */
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut needed: HashMap<PathBuf, BTreeSet<usize>> = HashMap::new();
+    for target in &targets {
+        if !needed.contains_key(&target.path) {
+            order.push(target.path.clone());
+        }
+        let lines = needed.entry(target.path.clone()).or_default();
+        lines.insert(target.line);
+        lines.insert(target.end_line);
+    }
+    let mut cache: HashMap<PathBuf, HashMap<usize, String>> = HashMap::new();
+    let mut cached_bytes = 0_usize;
+    let mut scan_budget = LOCATION_SCAN_BYTES_LIMIT;
+    /* The requesting document wins the cache budget first:
+     * its locations are the ones being edited. Only its
+     * referenced lines are copied, never the whole text. */
+    if let Some((path, text)) = current {
+        if let Some(lines) = needed.get(path) {
+            let entry = cache.entry(path.to_path_buf()).or_default();
+            for (index, line) in text.lines().enumerate() {
+                if lines.contains(&index)
+                    && cached_bytes.saturating_add(line.len()) <= LOCATION_CACHE_BYTES_LIMIT
+                {
+                    cached_bytes += line.len();
+                    entry.insert(index, line.to_owned());
+                }
+            }
+        }
+    }
+    for path in &order {
+        if current.is_some_and(|(current_path, _)| current_path == path) {
+            continue;
+        }
+        let entry = cache.entry(path.clone()).or_default();
+        cache_needed_lines(
+            path,
+            &needed[path],
+            entry,
+            &mut cached_bytes,
+            &mut scan_budget,
+        );
+    }
+    targets
+        .into_iter()
+        .map(|target| {
+            let lines = cache.get(&target.path);
+            let line_text = lines.and_then(|lines| lines.get(&target.line));
+            let end_text = lines.and_then(|lines| lines.get(&target.end_line));
+            /* Unreadable or uncached target: keep the raw
+             * column rather than clamping it to an empty
+             * line. */
+            let convert = |text: Option<&String>, column: usize| {
+                text.map_or(column, |text| utf16_column_to_char(text, column))
+            };
+            LspLocation {
+                path: target.path.display().to_string(),
+                line: target.line,
+                column: convert(line_text, target.character),
+                end_line: target.end_line,
+                end_column: convert(end_text, target.end_character),
+                preview: line_text
+                    .map(|text| cap_display(text.trim(), 160))
+                    .filter(|text| !text.is_empty()),
+            }
+        })
         .collect()
+}
+
+/// Reads only `needed` lines of one target file into `cache`,
+/// charging retained text to `cached_bytes` (capped at
+/// `LOCATION_CACHE_BYTES_LIMIT` across all targets) and
+/// every byte scanned to `scan_budget`. Anything else -- a
+/// non-regular file, a file past the sync cap, invalid
+/// UTF-8, a line that does not fit the remaining cache
+/// budget -- leaves the line uncached, and its location
+/// keeps the raw column.
+pub(super) fn cache_needed_lines(
+    path: &Path,
+    needed: &std::collections::BTreeSet<usize>,
+    cache: &mut std::collections::HashMap<usize, String>,
+    cached_bytes: &mut usize,
+    scan_budget: &mut usize,
+) {
+    use std::io::{BufRead, BufReader, Read};
+
+    let Some(&last_needed) = needed.iter().next_back() else {
+        return;
+    };
+    /* Regular files only: a FIFO or device at a target URI
+     * (/dev/zero) must not be opened, let alone read. A
+     * target past the sync cap is not scanned either. */
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() || metadata.len() > u64::try_from(MAX_SYNC_BYTES).unwrap_or(u64::MAX) {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    /* Re-check the opened file, and bound the read itself:
+     * the path may have been swapped or grown since the
+     * metadata check. */
+    match file.metadata() {
+        Ok(opened) if opened.is_file() => {}
+        _ => return,
+    }
+    let allowance = (*scan_budget).min(MAX_SYNC_BYTES);
+    if allowance == 0 {
+        return;
+    }
+    let mut reader = BufReader::new(file.take(u64::try_from(allowance).unwrap_or(u64::MAX)));
+    let mut buffer = String::new();
+    let mut scanned = 0_usize;
+    let mut index = 0_usize;
+    let mut retained: Vec<usize> = Vec::new();
+    let mut retained_bytes = 0_usize;
+    loop {
+        buffer.clear();
+        match reader.read_line(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                scanned = scanned.saturating_add(read);
+                *scan_budget = scan_budget.saturating_sub(read);
+                /* A final line cut short by the scan bound is
+                 * not the line the server meant; do not cache
+                 * a prefix as if it were whole. */
+                let complete = buffer.ends_with('\n') || scanned < allowance;
+                if complete && needed.contains(&index) {
+                    let text = buffer.strip_suffix('\n').unwrap_or(&buffer);
+                    let text = text.strip_suffix('\r').unwrap_or(text);
+                    if cached_bytes.saturating_add(text.len()) <= LOCATION_CACHE_BYTES_LIMIT {
+                        *cached_bytes += text.len();
+                        retained_bytes += text.len();
+                        retained.push(index);
+                        cache.insert(index, text.to_owned());
+                    }
+                }
+                if index >= last_needed {
+                    break;
+                }
+                index += 1;
+            }
+            Err(_) => {
+                /* Invalid UTF-8 or an IO error: the target is
+                 * unreadable, not half-readable. Drop what
+                 * was retained for it and refund the budget. */
+                for line in retained {
+                    cache.remove(&line);
+                }
+                *cached_bytes = cached_bytes.saturating_sub(retained_bytes);
+                return;
+            }
+        }
+    }
 }
 
 /// `file://` URI for a path, through the url crate: percent

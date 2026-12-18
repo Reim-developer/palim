@@ -55,7 +55,7 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 /// document's journal owns its text, and an external replacement
 /// would strand unsaved edits. The frontend edits the open
 /// settings document through the editor instead.
-pub fn refuse_if_open(state: &State<'_, EditorState>, target: &Path) -> Result<(), String> {
+pub fn refuse_if_open(state: &EditorState, target: &Path) -> Result<(), String> {
     let documents = lock(state)?;
     let open = documents.id_for_path(target).is_some();
     drop(documents);

@@ -7,11 +7,10 @@ use serde_json::{json, Value};
 use super::discovery::project_root;
 use super::kind::{language_of, ServerKind};
 use super::normalize::{
-    char_column_to_utf16, normalize_completion, normalize_diagnostic, normalize_hover,
-    normalize_locations, path_to_uri,
+    char_column_to_utf16, normalize_completion, normalize_diagnostic, normalize_hover, path_to_uri,
 };
 use super::server::{spawn_server, Server};
-use super::types::{LspCompletion, LspDiagnostic, LspHover, LspLocation, LspStatus, Snapshot};
+use super::types::{LspCompletion, LspDiagnostic, LspHover, LspStatus, Snapshot};
 use super::MAX_SYNC_BYTES;
 
 /// Owns at most one server per language family, spawned lazily on
@@ -38,8 +37,19 @@ impl LspManager {
             message,
         };
         if let Ok(servers) = self.servers.lock() {
-            if servers.get(&kind).is_some_and(|server| server.is_alive()) {
-                return base("ready", String::new());
+            if let Some(server) = servers.get(&kind) {
+                if server.is_alive() {
+                    return base("ready", String::new());
+                }
+                /* A spawned server that died restarts on
+                 * the next request, so report starting (the
+                 * state that lets a request through to
+                 * respawn it) with the reason, not a plain
+                 * "starting" that hides the crash. */
+                return base(
+                    "starting",
+                    format!("{} exited; restarting on the next request", kind.label()),
+                );
             }
         }
         if let Ok(failures) = self.failures.lock() {
@@ -122,13 +132,24 @@ impl LspManager {
         let root = project_root(&snapshot.path);
         let server = self.ensure(kind, &root)?;
         let uri = path_to_uri(&snapshot.path);
+        /* Unchanged text is not re-sent and does not bump
+         * the version: every request syncs first, and a
+         * version that moves without a text change would
+         * invalidate versioned edits the server just
+         * computed against that same text. */
+        let fingerprint = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            snapshot.text.hash(&mut hasher);
+            (hasher.finish(), snapshot.text.len())
+        };
         let mut versions = server
             .open_versions
             .lock()
             .map_err(|_| "language server versions lock poisoned".to_owned())?;
         match versions.get_mut(&uri) {
             None => {
-                versions.insert(uri.clone(), 1);
+                versions.insert(uri.clone(), (1, fingerprint.0, fingerprint.1));
                 drop(versions);
                 server.notify(
                     "textDocument/didOpen",
@@ -140,8 +161,13 @@ impl LspManager {
                     }}),
                 )
             }
-            Some(version) => {
+            Some((version, hash, len)) => {
+                if (*hash, *len) == fingerprint {
+                    return Ok(());
+                }
                 *version += 1;
+                *hash = fingerprint.0;
+                *len = fingerprint.1;
                 let version = *version;
                 drop(versions);
                 server.notify(
@@ -153,6 +179,27 @@ impl LspManager {
                 )
             }
         }
+    }
+
+    /// The version `path` last synced at, across servers, or
+    /// `None` when no server holds it open. Paths compare
+    /// canonically: the edit's spelling and the document's
+    /// may differ by symlink or `.` segments.
+    pub fn open_version(&self, path: &Path) -> Option<i64> {
+        let target = super::edit::canonical_path_key(path);
+        let servers = self.servers.lock().ok()?;
+        for server in servers.values() {
+            let versions = server.open_versions.lock().ok()?;
+            for (uri, (version, _, _)) in versions.iter() {
+                if super::normalize::uri_to_path(uri)
+                    .is_some_and(|synced| super::edit::canonical_path_key(&synced) == target)
+                {
+                    return Some(*version);
+                }
+            }
+        }
+        drop(servers);
+        None
     }
 
     pub fn saved(&self, path: &Path) {
@@ -277,23 +324,5 @@ impl LspManager {
             &json!({}),
         )?;
         Ok(normalize_hover(&result))
-    }
-
-    pub fn definition(
-        &self,
-        snapshot: &Snapshot,
-        line: usize,
-        column: usize,
-        line_text: &str,
-    ) -> Result<Vec<LspLocation>, String> {
-        let result = self.position_request(
-            snapshot,
-            line,
-            column,
-            line_text,
-            "textDocument/definition",
-            &json!({}),
-        )?;
-        Ok(normalize_locations(&result))
     }
 }

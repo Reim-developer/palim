@@ -6,6 +6,7 @@
    */
   import { isSettingsPath } from "@palim/settings";
   import ContextMenu from "@/components/ContextMenu.svelte";
+  import LspPopups from "@/components/LspPopups.svelte";
   import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
   import ImageViewer from "@/components/ImageViewer.svelte";
@@ -929,6 +930,11 @@
       </div>
     {/if}
 
+    {#if isActive && pane.stats && !pane.completion &&
+      (pane.rename || pane.references || pane.codeActions || pane.signatureHelp)}
+      <LspPopups {pane} anchor={popupAnchor(pane.cursor)} />
+    {/if}
+
     {#if isActive && pane.hover && pane.stats && !pane.completion}
       {@const anchor = popupAnchor(pane.hover)}
       <div
@@ -1067,6 +1073,18 @@
         </button>
         <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.triggerCompletion())}>
           <span class="menu-label">Completion</span><span class="menu-hint">{keyBindings.hintFor("completion")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => { contextMenu = null; void editor.lsp.renameSymbol(); }}>
+          <span class="menu-label">Rename symbol</span><span class="menu-hint">{keyBindings.hintFor("renameSymbol")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.lsp.findReferences())}>
+          <span class="menu-label">Find references</span><span class="menu-hint">{keyBindings.hintFor("findReferences")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.lsp.showCodeActions())}>
+          <span class="menu-label">Code actions</span><span class="menu-hint">{keyBindings.hintFor("codeActions")}</span>
+        </button>
+        <button class="menu-item" role="menuitem" onclick={() => runContext(() => editor.lsp.showSignatureHelp())}>
+          <span class="menu-label">Signature help</span><span class="menu-hint">{keyBindings.hintFor("signatureHelp")}</span>
         </button>
         {#if pane.selection}
           <button class="menu-item" role="menuitem" onclick={searchSelection}>

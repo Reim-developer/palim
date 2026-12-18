@@ -40,6 +40,7 @@ import {
   splitLayout,
 } from "@/lib/groups";
 import type { LayoutNode, SplitOrientation } from "@/lib/groups";
+import { LspController } from "@/state/lsp.svelte";
 import { NotificationCenter } from "@/state/notifications.svelte";
 import { createGroup, PaneView } from "@/state/pane.svelte";
 import type { EditorGroup } from "@/state/pane.svelte";
@@ -60,7 +61,13 @@ import type { Notification } from "@/state/notifications.svelte";
  * open in several groups is one backend document with several
  * views; it closes only when its last tab closes. */
 
-export type PanelId = "files" | "search" | "layers" | "settings";
+export type PanelId =
+  | "files"
+  | "search"
+  | "git"
+  | "database"
+  | "layers"
+  | "settings";
 export type Mode = "insert" | "normal";
 export type EncodingMenuFocus = "encoding" | "eol";
 
@@ -159,6 +166,10 @@ export class EditorStore {
   set completion(value: PaneView["completion"]) { this.pane.completion = value; }
   get hover(): PaneView["hover"] { return this.pane.hover; }
   set hover(value: PaneView["hover"]) { this.pane.hover = value; }
+  get rename(): PaneView["rename"] { return this.pane.rename; }
+  get references(): PaneView["references"] { return this.pane.references; }
+  get codeActions(): PaneView["codeActions"] { return this.pane.codeActions; }
+  get signatureHelp(): PaneView["signatureHelp"] { return this.pane.signatureHelp; }
   get viewportLines(): PaneView["viewportLines"] { return this.pane.viewportLines; }
   set viewportLines(value: PaneView["viewportLines"]) { this.pane.viewportLines = value; }
 
@@ -233,6 +244,18 @@ export class EditorStore {
 
   readonly backendKind: "tauri" | "memory";
   #backend: Backend;
+  /** Rename, references, code actions, signature help. */
+  readonly lsp = new LspController({
+    backend,
+    pane: () => this.pane,
+    enqueue: (operation) => this.#enqueue(operation),
+    message: (text, sticky) => this.#setMessage(text, sticky),
+    refreshDocuments: () => this.#refreshDocumentsLocked(),
+    openLocation: (path, line, column, endColumn) =>
+      this.#openLocationLocked(path, line, column, endColumn),
+    lineText: (line) => this.lines[this.rowLines.indexOf(line)] ?? "",
+    workspaceRoot: () => this.workspacePath || null,
+  });
   #queue = new SerialQueue((error) => this.#setMessage(String(error), true));
   #booted = false;
   #listeners = new ListenerSet<[string, string | null]>();
@@ -457,6 +480,10 @@ export class EditorStore {
     pane.lspStatus = null;
     pane.completion = null;
     pane.hover = null;
+    pane.rename = null;
+    pane.references = null;
+    pane.codeActions = null;
+    pane.signatureHelp = null;
     pane.filterOpen = false;
     pane.filterQuery = "";
     pane.filterTotal = null;
@@ -1953,6 +1980,8 @@ export class EditorStore {
   insertText(text: string): Promise<void> {
     this.completion = null;
     this.hover = null;
+    this.pane.references = null;
+    this.pane.codeActions = null;
     return this.#enqueue(async () => {
       if (this.isImage) return;
       if (!this.stats || this.#blockedByFilter()) return;
@@ -2237,6 +2266,7 @@ export class EditorStore {
   /* ------------------------------------------------------------ */
 
   mouseDown(pos: Pos, extend: boolean): Promise<void> {
+    this.lsp.closePopups();
     return this.#enqueue(async () => {
       this.anchor = extend && this.anchor ? this.anchor : { ...pos };
       this.cursor = pos;
@@ -2746,6 +2776,39 @@ export class EditorStore {
         this.#setMessage(String(error), true);
       }
     });
+  }
+
+  /* Rename, references, code actions, and signature help
+   * live in the LSP controller: callers use editor.lsp.*
+   * directly, with no delegating layer here. */
+
+  /** Reloads every pane's document after a workspace edit
+   * changed open files under them. Runs locked. */
+  async #refreshDocumentsLocked(): Promise<void> {
+    this.docs = (await this.#backend.listDocuments()).map((doc) => ({ ...doc }));
+    const refreshed = new Set<number>();
+    for (const group of this.groups) {
+      const pane = group.pane;
+      if (!pane.stats || pane.isImage || refreshed.has(pane.stats.id)) continue;
+      refreshed.add(pane.stats.id);
+      await this.#applyStats(await this.#backend.activate(pane.stats.id), {}, pane);
+    }
+  }
+
+  /** Opens a location and selects its span. Runs locked. */
+  async #openLocationLocked(
+    path: string,
+    line: number,
+    column: number,
+    endColumn: number,
+  ): Promise<void> {
+    if (path !== this.stats?.path) {
+      await this.#switchTo(await this.#backend.open(path));
+    }
+    this.anchor = endColumn > column ? { line, column } : null;
+    this.cursor = { line, column: endColumn };
+    this.selecting = false;
+    await this.#refresh("recenter");
   }
 
   /* ------------------------------------------------------------ */

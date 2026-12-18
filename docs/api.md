@@ -146,6 +146,101 @@ across layers. Diagnostics are capped at 500 per document,
 with the omitted remainder summarized in one diagnostic;
 producing them is linear in the document size.
 
+## Structural merge
+
+`merge3(base, ours, theirs, options)` performs a three-way
+merge over structural units: `MergeUnit::Line` (terminator
+included, so a trailing-newline change is a change) or
+`MergeUnit::Block` (blank-line-separated paragraphs).
+Disjoint and adjacent changes combine; identical changes are
+taken once; overlapping changes, delete-versus-edit, and
+different insertions at one point become explicit
+`MergeConflict` values carrying the base, ours, and theirs
+text verbatim. No conflict markers are inserted implicitly:
+`render_with_markers(labels)` is opt-in, and
+`resolve(&[Resolution])` requires exactly one resolution
+(`Ours`, `Theirs`, `Base`, or `Custom`) per conflict.
+Segment base ranges partition the base, so every base unit
+is accounted for exactly once and no text is silently lost.
+Inputs are bounded by `MergeOptions` (16 MiB per input,
+200000 units, a 5 second diff deadline by default); an
+expired deadline can only widen conflicts, never drop text.
+The merge is unit-structural, not syntax-aware.
+
+## Verified transactions
+
+A `VerifiedTransaction` is a set of edits in original
+coordinates, each carrying the exact `expected` text it
+replaces, with an optional SHA-256 `ContentHash`
+precondition over the whole document. Validation checks
+every edit before any is applied and reports all failures
+together: precondition or expected-text mismatch, overlap,
+no-op edits, out-of-range or character-splitting positions,
+and limit violations (10000 edits, 16 MiB of replacement
+and of expected text by default). A rejected transaction
+changes nothing, including undo history and the journal.
+`Document::apply_verified` applies as one journaled undo
+step and returns an `AppliedTransaction` whose verified
+inverse powers `rollback()`, which refuses when the
+document has moved since application.
+`MultiDocumentTransaction` validates every document before
+applying to any; a failure partway rolls already-applied
+documents back through their verified inverses. This is
+validate-all with compensating rollback, not cross-file
+atomicity.
+
+## Plugins
+
+Plugins are binary WebAssembly modules with a JSON
+manifest (`name`, `version`, `api`, `entry`, `capabilities`,
+optional `limits`), loaded through `plugin_load` with an
+explicit capability grant set. The capability vocabulary is
+`log` and `clock`; filesystem, network, and environment
+access do not exist to grant, and there is no WASI layer.
+Every import is audited by name and exact signature before
+instantiation. Execution is bounded by fuel, memory
+(16 MiB by default, 64 MiB ceiling), table, and log-buffer
+limits; manifest overrides outside the bounds are rejected,
+never silently clamped. `plugin_list`, `plugin_call`, and
+`plugin_unload` complete the command surface. The plugin
+ABI is scalar-only, and there is no plugin management
+interface yet.
+
+## Database viewer
+
+The Database panel opens a SQLite database read-only:
+`db_open`, `db_schema`, `db_columns`, `db_table_page`,
+`db_query`, and `db_close`. No read-write path exists in
+the viewer. Queries are single statements with bound
+parameters, stepped lazily in pages of at most 1000 rows
+with the cap and any cell truncation reported; a query
+budget interrupts long-running statements. Schema listings
+are capped at 1000 objects with truncation reported.
+
+## Git panel
+
+The desktop application reads and writes the repository
+containing the workspace folder through libgit2 (the `git2`
+crate, built without network features). The interface commands
+are `git_status`, `git_diff`, `git_stage`, `git_unstage`, and
+`git_commit`; all run off the UI thread. A folder outside any
+repository is a plain state, not an error, and the browser
+preview reports Git as unavailable. Repository code is never
+executed: hooks, external diff drivers, textconv, and
+clean/smudge filter drivers from repository configuration do
+not run, so commits skip hooks and staging does not create
+Git LFS pointers. Settings cannot configure Git behavior, and
+the `panelGit` binding only opens the panel.
+
+| Aspect | Specification |
+| --- | --- |
+| Status | Branch (or detached short id, or the unborn branch before the first commit), upstream name with ahead/behind counts, the operation in progress (merge, rebase, cherry-pick, revert, bisect), and staged, unstaged, untracked, and conflicted entries with true totals. At most 2000 entries cross to the interface; truncation is reported. Reading status never writes the index. Entry paths are repository-relative; a path that is not valid UTF-8 is listed lossy and cannot be staged or diffed from the panel |
+| Diff | One file at a time: HEAD against the index when staged, the index against the working tree (untracked content included) when unstaged. At most 2000 lines and 256 KiB of text, each line at most 1000 characters, with truncation reported; binary files carry no content lines. The delta is found by exact path, never a pathspec, so glob characters in a file name cannot match neighbors |
+| Stage | Explicit, per named path: a present file is added to the index, a missing one is staged as a deletion, and both sides of a rename move together. Ignored files are refused. Absolute paths, `..` segments, backslashes, and anything under `.git` are refused. The index is written once after every path applies, so a failure partway leaves it untouched |
+| Unstage | Explicit, per named path: the index entry is restored from HEAD, or removed when HEAD has no such path. A conflicted path is refused |
+| Commit | Exactly what is staged, with the message as written (at most 10000 characters); nothing is staged implicitly. Refused when nothing is staged, when conflicts remain, when a rebase, cherry-pick, revert, or bisect is in progress, or when no `user.name`/`user.email` identity is configured. A merge in progress commits with both parents and clears the merge state. Hooks do not run |
+| Refresh | On panel open, on workspace change, after every action, and on the refresh button. There is no file watcher and no network operation (no fetch, pull, or push) |
+
 ## Integrated terminal
 
 The desktop application runs real shell sessions over a

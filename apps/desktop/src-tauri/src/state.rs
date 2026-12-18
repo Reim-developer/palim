@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use palim_core::Document;
 use serde::Serialize;
-use tauri::State;
 
 use crate::commands::settings::same_path;
 use crate::lsp;
@@ -119,11 +118,15 @@ impl Documents {
     }
 }
 
-/// Editor state shared by commands.
-#[derive(Default)]
+/// Editor state shared by commands. Every field is a
+/// shared handle, so cloning the state is cheap and a
+/// command can move its clone into `spawn_blocking`
+/// instead of blocking the command thread on a language
+/// server, a database, or a plugin.
+#[derive(Clone, Default)]
 pub struct EditorState {
-    pub documents: Mutex<Documents>,
-    pub lsp: std::sync::Arc<lsp::LspManager>,
+    pub documents: Arc<Mutex<Documents>>,
+    pub lsp: Arc<lsp::LspManager>,
     pub terminals: TerminalManager,
 }
 
@@ -231,9 +234,7 @@ pub fn summaries(documents: &Documents) -> Vec<DocumentSummary> {
         .collect()
 }
 
-pub fn lock<'a>(
-    state: &'a State<'_, EditorState>,
-) -> Result<std::sync::MutexGuard<'a, Documents>, String> {
+pub fn lock(state: &EditorState) -> Result<std::sync::MutexGuard<'_, Documents>, String> {
     state
         .documents
         .lock()
@@ -241,7 +242,7 @@ pub fn lock<'a>(
 }
 
 pub fn with_document<T>(
-    state: &State<'_, EditorState>,
+    state: &EditorState,
     id: u64,
     action: impl FnOnce(&mut OpenDocument) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -285,7 +286,7 @@ pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Snapshot of a document for the language server, or `None`
 /// while it is untitled (no path, no language).
-pub fn lsp_snapshot(state: &State<'_, EditorState>, id: u64) -> Option<lsp::Snapshot> {
+pub fn lsp_snapshot(state: &EditorState, id: u64) -> Option<lsp::Snapshot> {
     let mut documents = lock(state).ok()?;
     let snapshot = documents.by_id.get_mut(&id).and_then(|open| {
         if open.image.is_some() {
@@ -303,9 +304,9 @@ pub fn lsp_snapshot(state: &State<'_, EditorState>, id: u64) -> Option<lsp::Snap
 /// thread: first spawn plus initialize can take seconds, and an
 /// edit must never wait on it. Failures surface through
 /// `lsp_status`, not as edit errors.
-pub fn lsp_sync_async(state: &State<'_, EditorState>, id: u64) {
+pub fn lsp_sync_async(state: &EditorState, id: u64) {
     if let Some(snapshot) = lsp_snapshot(state, id) {
-        let manager = std::sync::Arc::clone(&state.lsp);
+        let manager = Arc::clone(&state.lsp);
         std::thread::spawn(move || {
             let _ = manager.sync(&snapshot);
         });

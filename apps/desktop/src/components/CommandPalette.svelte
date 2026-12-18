@@ -152,6 +152,13 @@
       },
       {
         kind: "command",
+        label: "Toggle Git panel",
+        hint: hint("panelGit"),
+        refocusEditor: true,
+        run: () => editor.togglePanel("git"),
+      },
+      {
+        kind: "command",
         label: "Toggle Layers panel",
         hint: hint("panelLayers"),
         refocusEditor: true,
@@ -215,6 +222,34 @@
         hint: hint("completion"),
         refocusEditor: true,
         run: () => editor.triggerCompletion(),
+      },
+      {
+        kind: "command",
+        label: "Rename symbol",
+        hint: hint("renameSymbol"),
+        refocusEditor: false,
+        run: () => editor.lsp.renameSymbol(),
+      },
+      {
+        kind: "command",
+        label: "Find references",
+        hint: hint("findReferences"),
+        refocusEditor: true,
+        run: () => editor.lsp.findReferences(),
+      },
+      {
+        kind: "command",
+        label: "Code actions",
+        hint: hint("codeActions"),
+        refocusEditor: true,
+        run: () => editor.lsp.showCodeActions(),
+      },
+      {
+        kind: "command",
+        label: "Signature help",
+        hint: hint("signatureHelp"),
+        refocusEditor: true,
+        run: () => editor.lsp.showSignatureHelp(),
       },
       {
         kind: "command",
@@ -345,6 +380,10 @@
         "Go to definition",
         "Hover",
         "Completion",
+        "Rename symbol",
+        "Find references",
+        "Code actions",
+        "Signature help",
         "Enter Normal mode",
         "Enter Insert mode",
         "Open to side",
@@ -368,6 +407,10 @@
         "Go to definition",
         "Hover",
         "Completion",
+        "Rename symbol",
+        "Find references",
+        "Code actions",
+        "Signature help",
         "Enter Normal mode",
         "Enter Insert mode",
       ]) {
@@ -378,6 +421,10 @@
         unavailable.add("Go to definition");
         unavailable.add("Hover");
         unavailable.add("Completion");
+        unavailable.add("Rename symbol");
+        unavailable.add("Find references");
+        unavailable.add("Code actions");
+        unavailable.add("Signature help");
       }
       if (stats.undoDepth === 0) unavailable.add("Undo");
       if (stats.redoDepth === 0) unavailable.add("Redo");

@@ -21,7 +21,7 @@ use super::TERMINATE_GRACE;
 /// Every live and exited-but-unclosed terminal session. Ids are
 /// stable and never reused, so a late event for a closed session
 /// can never land in a newer one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TerminalManager {
     pub(super) registry: Arc<Mutex<Registry>>,
 }

@@ -44,11 +44,27 @@
   </button>
   <button
     class="rail-btn"
+    class:active={editor.leftOpen && editor.panel === "git"}
+    title="Git ({keyBindings.hintFor('panelGit')})"
+    onclick={() => toggle("git")}
+  >
+    <Icon name="git" /><span>Git</span>
+  </button>
+  <button
+    class="rail-btn"
     class:active={editor.leftOpen && editor.panel === "layers"}
     title="Layers: undo and redo ({keyBindings.hintFor('panelLayers')})"
     onclick={() => toggle("layers")}
   >
     <Icon name="layers" /><span>Layers</span>
+  </button>
+  <button
+    class="rail-btn"
+    class:active={editor.leftOpen && editor.panel === "database"}
+    title="Database"
+    onclick={() => toggle("database")}
+  >
+    <Icon name="database" /><span>Database</span>
   </button>
   <button
     class="rail-btn"

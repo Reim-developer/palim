@@ -268,6 +268,220 @@ export interface LspLocation {
   path: string;
   line: number;
   column: number;
+  endLine: number;
+  endColumn: number;
+  /** The target line, trimmed, for list display. */
+  preview: string | null;
+}
+
+/** The span a rename would replace, in editor columns. */
+export interface LspPrepareRename {
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  placeholder: string | null;
+}
+
+/** One replacement in a workspace edit. Columns are UTF-16
+ * code units as the server sent them: the edit is opaque
+ * here and converted against each target document's current
+ * text when the backend applies it. */
+export interface LspTextEdit {
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  newText: string;
+}
+
+export interface LspFileEdits {
+  path: string;
+  edits: LspTextEdit[];
+  /** Document version the edits were computed against, or
+   * null when the server made no claim. Opaque here; the
+   * backend refuses a stale version at apply time. */
+  expectedVersion: number | null;
+}
+
+/** A rename or code-action edit across files. Apply it
+ * through `lspApplyEdit`; do not interpret the ranges. */
+export interface LspWorkspaceEdit {
+  files: LspFileEdits[];
+}
+
+/** A server command attached to a code action. `arguments`
+ * is opaque JSON handed back to the server unchanged. */
+export interface LspCommand {
+  title: string;
+  command: string;
+  arguments: unknown;
+}
+
+export interface LspCodeAction {
+  title: string;
+  kind: string | null;
+  isPreferred: boolean;
+  edit: LspWorkspaceEdit | null;
+  command: LspCommand | null;
+  /** Opaque payload for resolving the edit on demand. */
+  data: unknown;
+  /** Why the action cannot run, when it cannot. */
+  disabledReason: string | null;
+}
+
+export interface LspParameter {
+  label: string;
+  /** Character offsets into the signature label. */
+  start: number | null;
+  end: number | null;
+  documentation: string | null;
+}
+
+export interface LspSignature {
+  label: string;
+  documentation: string | null;
+  parameters: LspParameter[];
+}
+
+export interface LspSignatureHelp {
+  signatures: LspSignature[];
+  activeSignature: number;
+  activeParameter: number | null;
+}
+
+/** What applying a workspace edit did. Open files stay
+ * dirty; `savedFiles` were written to disk. */
+export interface LspApplySummary {
+  files: number;
+  edits: number;
+  savedFiles: number;
+}
+
+
+/** How one file changed, on either side of the index. */
+export type GitChangeKind =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "typechange"
+  | "untracked"
+  | "conflicted";
+
+/** One changed file. Edited again after staging, it carries
+ * both `staged` and `unstaged` and is listed in both sections. */
+export interface GitEntry {
+  /** Repository-relative path, "/" separated. */
+  path: string;
+  /** The real path is not valid UTF-8, so `path` is lossy and
+   * the entry cannot be staged or diffed from the panel. */
+  lossyPath: boolean;
+  /** Previous path for a detected rename. */
+  oldPath: string | null;
+  staged: GitChangeKind | null;
+  unstaged: GitChangeKind | null;
+}
+
+/** Repository status. `not-repository` and `unavailable` carry
+ * no entries; `message` says why for `unavailable`. Totals are
+ * true even when the entry list is truncated. */
+export interface GitStatus {
+  state: "ok" | "not-repository" | "unavailable";
+  message: string;
+  /** Working-tree root; entry paths are relative to it. */
+  root: string | null;
+  /** Branch name, null on a detached HEAD. */
+  branch: string | null;
+  /** Short commit id on a detached HEAD. */
+  detached: string | null;
+  /** Before the first commit. */
+  unborn: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  /** Operation in progress ("merge", "rebase", ...). */
+  operation: string | null;
+  entries: GitEntry[];
+  stagedTotal: number;
+  unstagedTotal: number;
+  untrackedTotal: number;
+  conflictedTotal: number;
+  truncated: boolean;
+}
+
+export interface GitDiffLine {
+  kind: "meta" | "hunk" | "context" | "add" | "del";
+  text: string;
+}
+
+/** One file's bounded diff. Binary files carry no content
+ * lines; `truncated` means lines past the cap were omitted. */
+export interface GitDiff {
+  path: string;
+  staged: boolean;
+  binary: boolean;
+  truncated: boolean;
+  lines: GitDiffLine[];
+}
+
+export interface GitCommitResult {
+  id: string;
+  shortId: string;
+}
+
+/** One database cell. Text and blob previews are truncated
+ * backend-side; `bytes` is the true length, so a partial
+ * value is never shown as whole. */
+export type DbCell =
+  | { kind: "null" }
+  | { kind: "integer"; value: number }
+  | { kind: "real"; value: number }
+  | { kind: "text"; value: string; bytes: number; truncated: boolean }
+  | { kind: "blob"; previewHex: string; bytes: number; truncated: boolean };
+
+/** A value bound to a query parameter, never interpolated
+ * into the statement text. */
+export type DbParam =
+  | { kind: "null" }
+  | { kind: "integer"; value: number }
+  | { kind: "real"; value: number }
+  | { kind: "text"; value: string };
+
+/** One page of rows; `hasMore` says another page follows,
+ * and `truncated` says the backend byte budget cut the page
+ * short of its row limit. */
+export interface DbPage {
+  columns: string[];
+  rows: DbCell[][];
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+export interface DbSchemaObject {
+  kind: string;
+  name: string;
+  tableName: string;
+  sql: string | null;
+  sqlTruncated: boolean;
+}
+
+export interface DbSchema {
+  tables: DbSchemaObject[];
+  views: DbSchemaObject[];
+  indexes: DbSchemaObject[];
+  triggers: DbSchemaObject[];
+  truncated: boolean;
+}
+
+/** An open read-only database and its schema listing. */
+export interface DbSummary {
+  id: number;
+  name: string;
+  path: string;
+  schema: DbSchema;
 }
 
 export interface Backend {
@@ -417,4 +631,88 @@ export interface Backend {
     line: number,
     column: number,
   ): Promise<LspLocation[]>;
+  lspPrepareRename(
+    id: number,
+    line: number,
+    column: number,
+  ): Promise<LspPrepareRename | null>;
+  /** The workspace edit for a rename; apply it explicitly
+   * with `lspApplyEdit`. */
+  lspRename(
+    id: number,
+    line: number,
+    column: number,
+    newName: string,
+  ): Promise<LspWorkspaceEdit>;
+  lspReferences(
+    id: number,
+    line: number,
+    column: number,
+  ): Promise<LspLocation[]>;
+  lspCodeActions(
+    id: number,
+    startLine: number,
+    startColumn: number,
+    endLine: number,
+    endColumn: number,
+  ): Promise<LspCodeAction[]>;
+  lspResolveCodeAction(
+    id: number,
+    action: LspCodeAction,
+  ): Promise<LspCodeAction>;
+  /** Executes a code-action command; edits the server sends
+   * back are applied and summarized. `workspaceRoot`
+   * contains every applied edit: targets outside it that
+   * are not open documents are refused. */
+  lspExecuteCommand(
+    id: number,
+    command: LspCommand,
+    workspaceRoot: string | null,
+  ): Promise<LspApplySummary>;
+  lspApplyEdit(
+    edit: LspWorkspaceEdit,
+    workspaceRoot: string | null,
+  ): Promise<LspApplySummary>;
+  lspSignatureHelp(
+    id: number,
+    line: number,
+    column: number,
+  ): Promise<LspSignatureHelp | null>;
+  /** Git status of the repository containing the workspace
+   * folder. The preview has no filesystem and reports
+   * `unavailable` honestly. */
+  gitStatus(root: string): Promise<GitStatus>;
+  /** Bounded diff of one repository-relative path. */
+  gitDiff(root: string, path: string, staged: boolean): Promise<GitDiff>;
+  /** Stage exactly the named paths; nothing implicit. */
+  gitStage(root: string, paths: string[]): Promise<void>;
+  /** Unstage exactly the named paths. */
+  gitUnstage(root: string, paths: string[]): Promise<void>;
+  /** Commit exactly what is staged, with this message. */
+  gitCommit(root: string, message: string): Promise<GitCommitResult>;
+  /** Native open-file dialog, then open the chosen SQLite
+   * database read-only. Null when the user cancels. The
+   * preview has no filesystem and reports the panel as a
+   * desktop capability instead of faking a database. */
+  dbPickOpen(): Promise<DbSummary | null>;
+  /** Open a SQLite database read-only; the file is never
+   * modified and there is no write mode. */
+  dbOpen(path: string): Promise<DbSummary>;
+  dbClose(id: number): Promise<void>;
+  /** One page of a table or view. */
+  dbTablePage(
+    id: number,
+    table: string,
+    offset: number,
+    limit: number,
+  ): Promise<DbPage>;
+  /** One page of a single read-only statement, with bound
+   * parameters. Writes are rejected backend-side. */
+  dbQuery(
+    id: number,
+    sql: string,
+    params: DbParam[],
+    offset: number,
+    limit: number,
+  ): Promise<DbPage>;
 }

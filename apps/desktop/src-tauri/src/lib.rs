@@ -9,6 +9,7 @@
 //! copy, which would fight over the same journal.
 
 mod commands;
+mod git;
 mod lsp;
 mod state;
 mod terminal;
@@ -17,6 +18,18 @@ mod webview;
 use state::EditorState;
 use tauri::Manager;
 use webview::{evict_network_process, trim_webview};
+
+#[cfg(target_os = "linux")]
+fn default_linux_env() {
+    for key in ["JSC_useDFGJIT", "JSC_useFTLJIT"] {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, "false");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_linux_env() {}
 
 /// Runs the Palim desktop application.
 ///
@@ -29,12 +42,7 @@ pub fn run() {
     // resident memory for no editor-visible gain, so default them
     // off on Linux unless the user already set them. Must happen
     // before the web process spawns to be inherited.
-    #[cfg(target_os = "linux")]
-    for key in ["JSC_useDFGJIT", "JSC_useFTLJIT"] {
-        if std::env::var_os(key).is_none() {
-            std::env::set_var(key, "false");
-        }
-    }
+    default_linux_env();
     tauri::Builder::default()
         .on_page_load(|_window, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
@@ -48,6 +56,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(EditorState::default())
+        .manage(commands::database::DatabaseState::default())
+        .manage(commands::plugin::PluginState::default())
         .invoke_handler(tauri::generate_handler![
             commands::documents::open_document,
             commands::documents::new_document,
@@ -89,11 +99,34 @@ pub fn run() {
             commands::lsp::lsp_completion,
             commands::lsp::lsp_hover,
             commands::lsp::lsp_definition,
+            commands::lsp::lsp_prepare_rename,
+            commands::lsp::lsp_rename,
+            commands::lsp::lsp_references,
+            commands::lsp::lsp_code_actions,
+            commands::lsp::lsp_resolve_code_action,
+            commands::lsp::lsp_execute_command,
+            commands::lsp::lsp_apply_edit,
+            commands::lsp::lsp_signature_help,
             commands::terminal::terminal_spawn,
             commands::terminal::terminal_ack,
             commands::terminal::terminal_write,
             commands::terminal::terminal_resize,
-            commands::terminal::terminal_close
+            commands::terminal::terminal_close,
+            commands::git::git_status,
+            commands::git::git_diff,
+            commands::git::git_stage,
+            commands::git::git_unstage,
+            commands::git::git_commit,
+            commands::database::db_open,
+            commands::database::db_schema,
+            commands::database::db_columns,
+            commands::database::db_table_page,
+            commands::database::db_query,
+            commands::database::db_close,
+            commands::plugin::plugin_load,
+            commands::plugin::plugin_list,
+            commands::plugin::plugin_call,
+            commands::plugin::plugin_unload
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Palim")

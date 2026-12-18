@@ -47,6 +47,10 @@ export type CommandId =
   | "completion"
   | "hover"
   | "goToDefinition"
+  | "renameSymbol"
+  | "findReferences"
+  | "codeActions"
+  | "signatureHelp"
   | "followTail"
   | "splitRight"
   | "splitDown"
@@ -62,6 +66,7 @@ export type CommandId =
   | "newTerminal"
   | "panelFiles"
   | "panelSearch"
+  | "panelGit"
   | "panelLayers"
   | "panelOutline"
   | "normalMode"
@@ -154,6 +159,10 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "completion",
   "hover",
   "goToDefinition",
+  "renameSymbol",
+  "findReferences",
+  "codeActions",
+  "signatureHelp",
   "followTail",
   "splitRight",
   "splitDown",
@@ -169,6 +178,7 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "newTerminal",
   "panelFiles",
   "panelSearch",
+  "panelGit",
   "panelLayers",
   "panelOutline",
   "normalMode",
@@ -216,6 +226,10 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "completion", label: "Completion", keys: "ctrl+space", scope: "global" },
   { command: "hover", label: "Hover", keys: "ctrl+shift+h", scope: "global" },
   { command: "goToDefinition", label: "Go to definition", keys: "f12", scope: "global" },
+  { command: "renameSymbol", label: "Rename symbol", keys: "f2", scope: "global" },
+  { command: "findReferences", label: "Find references", keys: "shift+f12", scope: "global" },
+  { command: "codeActions", label: "Code actions", keys: "ctrl+.", scope: "global" },
+  { command: "signatureHelp", label: "Signature help", keys: "ctrl+shift+space", scope: "global" },
   { command: "splitRight", label: "Split editor right", keys: "ctrl+\\", scope: "global" },
   { command: "splitDown", label: "Split editor down", keys: "ctrl+alt+\\", scope: "global" },
   { command: "openToSide", label: "Open to side", keys: "ctrl+alt+o", scope: "global" },
@@ -231,6 +245,7 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
   { command: "panelSearch", label: "Search panel", keys: "space s", scope: "normal" },
+  { command: "panelGit", label: "Git panel", keys: "space g", scope: "normal" },
   { command: "panelLayers", label: "Layers panel", keys: "space l", scope: "normal" },
   { command: "panelOutline", label: "Outline panel", keys: "space o", scope: "normal" },
   { command: "followTail", label: "Follow tail", keys: "space t", scope: "normal" },

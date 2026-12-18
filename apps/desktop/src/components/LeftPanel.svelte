@@ -7,6 +7,8 @@
   import ContextMenu from "@/components/ContextMenu.svelte";
   import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
+  import GitPanel from "@/components/GitPanel.svelte";
+  import DatabasePanel from "@/components/DatabasePanel.svelte";
   import SearchPanel from "@/components/SearchPanel.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
   import { imageMimeForName } from "@palim/editor-core";
@@ -22,6 +24,8 @@
   const PANEL_TITLES: Record<PanelId, string> = {
     files: "Files",
     search: "Search",
+    git: "Git",
+    database: "Database",
     layers: "Layers",
     settings: "Settings",
   };
@@ -568,8 +572,9 @@
   }
 </script>
 
-<!-- Left card: Files, Search, Layers, or Settings. Bodies stay
-     mounted while hidden so input values survive panel switches. -->
+<!-- Left card: Files, Search, Git, Database, Layers, or
+     Settings. Bodies stay mounted while hidden so input
+     values survive panel switches. -->
 <aside
   class="card side-panel left-panel"
   style:width="{width}px"
@@ -869,6 +874,14 @@
     hidden={editor.panel !== "search"}
   >
     <SearchPanel />
+  </section>
+
+  <section class="panel-body git-body" hidden={editor.panel !== "git"}>
+    <GitPanel />
+  </section>
+
+  <section class="panel-body" hidden={editor.panel !== "database"}>
+    <DatabasePanel />
   </section>
 
   <section class="panel-body" hidden={editor.panel !== "layers"}>

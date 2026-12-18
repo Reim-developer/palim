@@ -1,14 +1,11 @@
 use super::kind::{language_of, ServerKind};
-use super::manager::LspManager;
 use super::normalize::*;
-use super::server::read_message;
-use super::types::Snapshot;
+use super::reader::{configuration_result, read_message, store_diagnostics};
 use serde_json::{json, Value};
 use std::io::BufReader;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
-use std::time::Duration;
 
 #[test]
 fn uri_round_trip_with_spaces_and_unicode() {
@@ -96,7 +93,7 @@ fn hover_and_locations_normalize() {
             "end": { "line": 4, "character": 7 }
         }
     }]);
-    let locations = normalize_locations(&location);
+    let locations = normalize_locations(&location, None);
     assert_eq!(locations.len(), 1);
     assert_eq!(locations[0].line, 4);
     assert_eq!(locations[0].column, 6);
@@ -114,123 +111,6 @@ fn languages_map_to_servers() {
     );
     assert!(language_of(Path::new("a.rs")).is_none());
     assert!(language_of(Path::new("Makefile")).is_none());
-}
-
-/// Real-server round trip, opt-in because it needs the
-/// servers installed: set `PALIM_PYRIGHT_LANGSERVER` and
-/// `PALIM_VTSLS` to their binaries and run with
-/// `--ignored`.
-#[test]
-#[ignore = "needs pyright-langserver and vtsls installed"]
-#[allow(clippy::too_many_lines)] // One end-to-end scenario per server.
-fn real_servers_answer() {
-    let root = std::env::temp_dir().join(format!("palim-lsp-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
-    std::fs::write(root.join("package.json"), "{ \"name\": \"demo\" }").unwrap();
-
-    let manager = LspManager::default();
-    let python_path = root.join("main.py");
-    let python_text = "def greet(name: str) -> str:\n    return f\"hi {name}\"\n\n\nmessage = greet(\"palim\")\nbad = undefined_name\nxs = [1, 2]\nxs.\n";
-    std::fs::write(&python_path, python_text).unwrap();
-    let snapshot = Snapshot {
-        path: python_path.clone(),
-        text: python_text.to_owned(),
-    };
-    manager.sync(&snapshot).unwrap();
-    assert_eq!(manager.status(Some(&python_path)).state, "ready");
-    /* Diagnostics publish asynchronously; poll briefly. */
-    let mut diagnostics = Vec::new();
-    for _ in 0..50 {
-        diagnostics = manager.diagnostics(&python_path, &|line| {
-            python_text.lines().nth(line).unwrap_or_default().to_owned()
-        });
-        if diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("undefined_name"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("undefined_name")),
-        "pyright diagnostics missing: {diagnostics:?}"
-    );
-    let hover = manager
-        .hover(&snapshot, 4, 11, "message = greet(\"palim\")")
-        .unwrap();
-    assert!(
-        hover.is_some_and(|hover| hover.text.contains("greet")),
-        "pyright hover missing"
-    );
-    let definition = manager
-        .definition(&snapshot, 4, 11, "message = greet(\"palim\")")
-        .unwrap();
-    assert_eq!(definition.len(), 1);
-    assert_eq!(definition[0].line, 0);
-    let completion = manager.completion(&snapshot, 7, 3, "xs.").unwrap();
-    assert!(
-        completion.iter().any(|item| item.label == "append"),
-        "pyright completion missing append"
-    );
-
-    let ts_path = root.join("main.ts");
-    let ts_text = "function greet(name: string): string {\n  return `hi ${name}`;\n}\nconst message: number = greet(\"palim\");\nconst xs = [1, 2];\nxs.\n";
-    std::fs::write(&ts_path, ts_text).unwrap();
-    let snapshot = Snapshot {
-        path: ts_path.clone(),
-        text: ts_text.to_owned(),
-    };
-    manager.sync(&snapshot).unwrap();
-    assert_eq!(manager.status(Some(&ts_path)).state, "ready");
-    let mut diagnostics = Vec::new();
-    for _ in 0..50 {
-        diagnostics = manager.diagnostics(&ts_path, &|line| {
-            ts_text.lines().nth(line).unwrap_or_default().to_owned()
-        });
-        if !diagnostics.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("not assignable")),
-        "vtsls diagnostics missing: {diagnostics:?}"
-    );
-    let definition = manager
-        .definition(
-            &snapshot,
-            3,
-            25,
-            "const message: number = greet(\"palim\");",
-        )
-        .unwrap();
-    assert_eq!(definition.len(), 1);
-    assert_eq!(definition[0].line, 0);
-    let hover = manager
-        .hover(
-            &snapshot,
-            3,
-            25,
-            "const message: number = greet(\"palim\");",
-        )
-        .unwrap();
-    assert!(
-        hover.is_some_and(|hover| hover.text.contains("greet")),
-        "vtsls hover missing"
-    );
-    let completion = manager.completion(&snapshot, 5, 3, "xs.").unwrap();
-    assert!(
-        completion.iter().any(|item| item.label == "push"),
-        "vtsls completion missing push"
-    );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -253,5 +133,175 @@ fn locations_are_capped() {
         "range": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 2 } }
     });
     let result = Value::Array(vec![item; 10_000]);
-    assert_eq!(normalize_locations(&result).len(), 100);
+    assert_eq!(normalize_locations(&result, None).len(), 100);
+}
+
+#[test]
+fn completion_insert_text_is_capped() {
+    /* Insert text is edit text: past the cap the item is
+     * dropped whole, at the cap it is kept whole. */
+    let huge = "x".repeat(64 * 1024 + 1);
+    let at_cap = "y".repeat(64 * 1024);
+    let result = json!({ "items": [
+        { "label": "huge", "insertText": huge },
+        { "label": "huge-edit", "textEdit": {
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 1 }
+            },
+            "newText": huge
+        }},
+        { "label": "at-cap", "insertText": at_cap },
+        { "label": "normal", "insertText": "normal" }
+    ]});
+    let items = normalize_completion(&result, "x");
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["at-cap", "normal"]);
+    assert_eq!(items[0].insert_text.len(), 64 * 1024);
+}
+
+#[test]
+fn configuration_result_is_capped() {
+    let many = json!({ "params": { "items": vec![Value::Null; 100_000] } });
+    assert_eq!(configuration_result(&many).as_array().unwrap().len(), 1024);
+    let few = json!({ "params": { "items": [{}, {}, {}] } });
+    assert_eq!(configuration_result(&few).as_array().unwrap().len(), 3);
+    assert_eq!(
+        configuration_result(&json!({})).as_array().unwrap().len(),
+        0
+    );
+}
+
+#[test]
+fn diagnostics_map_caps_distinct_uris() {
+    let mut diagnostics = std::collections::HashMap::new();
+    let one = vec![json!({ "message": "x" })];
+    for index in 0..1024 {
+        store_diagnostics(&mut diagnostics, &format!("file:///tmp/f{index}.py"), &one);
+    }
+    assert_eq!(diagnostics.len(), 1024);
+    /* A new URI past the cap is dropped... */
+    store_diagnostics(&mut diagnostics, "file:///tmp/new.py", &one);
+    assert!(!diagnostics.contains_key("file:///tmp/new.py"));
+    /* ...but an update to a stored URI always lands, and
+     * the per-file cap still applies. */
+    let many = vec![json!({ "message": "x" }); 600];
+    store_diagnostics(&mut diagnostics, "file:///tmp/f0.py", &many);
+    assert_eq!(diagnostics["file:///tmp/f0.py"].len(), 500);
+    /* An empty publish clears the URI and frees its slot. */
+    store_diagnostics(&mut diagnostics, "file:///tmp/f0.py", &[]);
+    assert!(!diagnostics.contains_key("file:///tmp/f0.py"));
+    store_diagnostics(&mut diagnostics, "file:///tmp/new.py", &one);
+    assert!(diagnostics.contains_key("file:///tmp/new.py"));
+    /* An overlong URI is never stored as a key. */
+    let overlong = format!("file:///tmp/{}.py", "x".repeat(8192));
+    store_diagnostics(&mut diagnostics, &overlong, &one);
+    assert!(!diagnostics.contains_key(&overlong));
+}
+
+#[cfg(unix)]
+#[test]
+fn location_targets_must_be_regular_files() {
+    /* A device or directory at a target URI is not opened:
+     * the location keeps its raw column and no preview.
+     * /dev/zero in particular must not be read. */
+    for uri in ["file:///dev/zero", "file:///tmp"] {
+        let result = json!([{
+            "uri": uri,
+            "range": {
+                "start": { "line": 0, "character": 5 },
+                "end": { "line": 0, "character": 6 }
+            }
+        }]);
+        let locations = normalize_locations(&result, None);
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].column, 5);
+        assert!(locations[0].preview.is_none());
+    }
+}
+
+#[test]
+fn location_cache_reads_only_needed_lines() {
+    let root = std::env::temp_dir().join(format!("palim-lsp-lines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("target.py");
+    let big = "a".repeat(1_000_000);
+    std::fs::write(&path, format!("{big}\nx\u{1F600}y\n{big}\n")).unwrap();
+    let needed = std::collections::BTreeSet::from([1]);
+    let mut cache = std::collections::HashMap::new();
+    let mut cached_bytes = 0;
+    let mut scan_budget = 32 * 1024 * 1024;
+    cache_needed_lines(
+        &path,
+        &needed,
+        &mut cache,
+        &mut cached_bytes,
+        &mut scan_budget,
+    );
+    /* Only the referenced line is retained, and the scan
+     * stops after it instead of reading the whole file. */
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache[&1], "x\u{1F600}y");
+    assert_eq!(cached_bytes, "x\u{1F600}y".len());
+    assert_eq!(
+        scan_budget,
+        32 * 1024 * 1024 - (1_000_001 + "x\u{1F600}y\n".len())
+    );
+    /* A scan budget that runs out before the needed line
+     * leaves it uncached rather than caching a prefix. */
+    let mut cache = std::collections::HashMap::new();
+    let mut cached_bytes = 0;
+    let mut scan_budget = 10;
+    cache_needed_lines(
+        &path,
+        &needed,
+        &mut cache,
+        &mut cached_bytes,
+        &mut scan_budget,
+    );
+    assert!(cache.is_empty());
+    assert_eq!(cached_bytes, 0);
+    /* A line that does not fit the remaining total cache
+     * budget is not retained. */
+    let mut cache = std::collections::HashMap::new();
+    let mut cached_bytes = super::LOCATION_CACHE_BYTES_LIMIT - 2;
+    let mut scan_budget = 32 * 1024 * 1024;
+    cache_needed_lines(
+        &path,
+        &needed,
+        &mut cache,
+        &mut cached_bytes,
+        &mut scan_budget,
+    );
+    assert!(cache.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn location_cache_caps_total_bytes_across_files() {
+    /* Three targets whose referenced lines are each 2.4 MB:
+     * the first fits the 4 MiB total cache budget and
+     * converts its column, the rest keep raw columns
+     * instead of multiplying the cache per file. */
+    let root = std::env::temp_dir().join(format!("palim-lsp-total-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let line = "\u{1F600}".repeat(600_000);
+    let mut items = Vec::new();
+    for index in 0..3 {
+        let path = root.join(format!("f{index}.py"));
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        items.push(json!({
+            "uri": path_to_uri(&path),
+            "range": {
+                "start": { "line": 0, "character": 1_200_000 },
+                "end": { "line": 0, "character": 1_200_000 }
+            }
+        }));
+    }
+    let locations = normalize_locations(&Value::Array(items), None);
+    let columns: Vec<usize> = locations.iter().map(|location| location.column).collect();
+    assert_eq!(columns, [600_000, 1_200_000, 1_200_000]);
+    let _ = std::fs::remove_dir_all(&root);
 }

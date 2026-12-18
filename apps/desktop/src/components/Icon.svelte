@@ -33,7 +33,9 @@
     | "rename"
     | "split-right"
     | "split-down"
-    | "terminal";
+    | "terminal"
+    | "database"
+    | "git";
 
   let { name, class: className = "" }: { name: IconName; class?: string } =
     $props();
@@ -113,6 +115,14 @@
     {:else if name === "terminal"}
       <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.5" />
       <path d="m4.5 6 2.5 2-2.5 2M8.5 10.5h3" />
+    {:else if name === "git"}
+      <circle cx="5" cy="3.5" r="1.8" /><circle cx="5" cy="12.5" r="1.8" />
+      <circle cx="11.5" cy="5.5" r="1.8" />
+      <path d="M5 5.3v5.4M11.5 7.3c0 3-3.5 2.4-5.2 3.6" />
+    {:else if name === "database"}
+      <ellipse cx="8" cy="3.2" rx="5.2" ry="1.9" />
+      <path d="M2.8 3.2v9.6c0 1 2.3 1.9 5.2 1.9s5.2-.9 5.2-1.9V3.2" />
+      <path d="M2.8 8c0 1 2.3 1.9 5.2 1.9s5.2-.9 5.2-1.9" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}

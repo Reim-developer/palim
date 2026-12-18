@@ -22,11 +22,6 @@ import type {
   FolderSearchResult,
   ImageData,
   ImportResult,
-  LspCompletion,
-  LspDiagnostic,
-  LspHover,
-  LspLocation,
-  LspStatus,
   ReplaceResult,
   SettingsFile,
   SettingsFiles,
@@ -37,6 +32,9 @@ import type {
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { DocumentRegistry } from "./document-registry";
+import { createDatabaseBackend } from "./tauri-database";
+import { createGitBackend } from "./tauri-git";
+import { createLspBackend } from "./tauri-lsp";
 import { inspectImageBase64 } from "./image-info";
 
 /** Directory listing as the Rust commands return it. */
@@ -323,65 +321,9 @@ export function createTauriBackend(): TauriBackend {
         scope,
         workspaceHint: workspaceHint ?? null,
       }),
-    lspStatus: (id: number) => invoke<LspStatus>("lsp_status", { id }),
-    async lspDiagnostics(id: number): Promise<LspDiagnostic[]> {
-      const raw = await invoke<
-        {
-          line: number;
-          column: number;
-          end_line: number;
-          end_column: number;
-          severity: LspDiagnostic["severity"];
-          message: string;
-          source: string | null;
-        }[]
-      >("lsp_diagnostics", { id });
-      return raw.map((diagnostic) => ({
-        line: diagnostic.line,
-        column: diagnostic.column,
-        endLine: diagnostic.end_line,
-        endColumn: diagnostic.end_column,
-        severity: diagnostic.severity,
-        message: diagnostic.message,
-        source: diagnostic.source,
-      }));
-    },
-    async lspCompletion(
-      id: number,
-      line: number,
-      column: number,
-    ): Promise<LspCompletion[]> {
-      const raw = await invoke<
-        {
-          label: string;
-          detail: string | null;
-          kind: string | null;
-          insert_text: string;
-          range: {
-            line: number;
-            start_column: number;
-            end_column: number;
-          } | null;
-        }[]
-      >("lsp_completion", { id, line, column });
-      return raw.map((item) => ({
-        label: item.label,
-        detail: item.detail,
-        kind: item.kind,
-        insertText: item.insert_text,
-        range: item.range
-          ? {
-              line: item.range.line,
-              startColumn: item.range.start_column,
-              endColumn: item.range.end_column,
-            }
-          : null,
-      }));
-    },
-    lspHover: (id: number, line: number, column: number) =>
-      invoke<LspHover | null>("lsp_hover", { id, line, column }),
-    lspDefinition: (id: number, line: number, column: number) =>
-      invoke<LspLocation[]>("lsp_definition", { id, line, column }),
+    ...createLspBackend(invoke),
+    ...createGitBackend(invoke),
+    ...createDatabaseBackend(invoke),
   };
   return backend;
 }
