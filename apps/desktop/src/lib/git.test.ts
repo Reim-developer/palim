@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { GitEntry, GitStatus } from "@palim/editor-core";
 import {
+  branchActions,
   branchParts,
   canCommit,
   diffPrefix,
@@ -14,6 +15,7 @@ import {
   kindBadge,
   splitPath,
   stagedEntries,
+  stashLabel,
   unstagedEntries,
 } from "./git";
 
@@ -120,5 +122,30 @@ describe("presentation bits", () => {
     expect(diffPrefix("del")).toBe("-");
     expect(diffPrefix("context")).toBe(" ");
     expect(diffPrefix("hunk")).toBe("");
+  });
+});
+
+describe("branchActions", () => {
+  it("offers switch and delete only for local non-current branches", () => {
+    expect(branchActions({ remote: false, current: false })).toEqual({
+      switchable: true,
+      deletable: true,
+    });
+    expect(branchActions({ remote: false, current: true })).toEqual({
+      switchable: false,
+      deletable: false,
+    });
+    expect(branchActions({ remote: true, current: false })).toEqual({
+      switchable: false,
+      deletable: false,
+    });
+  });
+});
+
+describe("stashLabel", () => {
+  it("names the entry index and message", () => {
+    expect(stashLabel({ index: 2, message: "WIP on main" })).toBe(
+      "stash@{2} WIP on main",
+    );
   });
 });

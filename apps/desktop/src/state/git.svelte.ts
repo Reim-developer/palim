@@ -4,17 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { GitDiff, GitEntry, GitStatus } from "@palim/editor-core";
+import type {
+  GitBranch,
+  GitCredentials,
+  GitDiff,
+  GitEntry,
+  GitRemote,
+  GitStashEntry,
+  GitStatus,
+} from "@palim/editor-core";
 import { backend } from "@/lib/backend";
 import { entryPaths } from "@/lib/git";
 
 /* Git panel state. The panel passes the workspace folder to
  * every call; entry paths are repository-relative, exactly as
  * the backend reported them. Mutations are explicit button
- * actions -- stage, unstage, commit -- and each one refreshes
- * status afterward so the panel never shows a stale index.
- * Errors and the commit confirmation live here, shown once in
- * the panel, not repeated as notifications. */
+ * actions -- stage, unstage, commit, branch, stash, fetch,
+ * push -- and each one refreshes afterward so the panel never
+ * shows stale state. Credentials are passed per action and
+ * never kept here. Errors and confirmations live here, shown
+ * once in the panel, not repeated as notifications. */
 
 export interface GitSelection {
   path: string;
@@ -23,6 +32,10 @@ export interface GitSelection {
 
 class GitStore {
   status = $state<GitStatus | null>(null);
+  branches = $state<GitBranch[]>([]);
+  branchesTruncated = $state(false);
+  stash = $state<GitStashEntry[]>([]);
+  remotes = $state<GitRemote[]>([]);
   diff = $state<GitDiff | null>(null);
   selected = $state<GitSelection | null>(null);
   /** Commit message draft; survives panel switches. */
@@ -39,6 +52,9 @@ class GitStore {
     if (this.#root !== root) {
       this.#root = root;
       this.status = null;
+      this.branches = [];
+      this.stash = [];
+      this.remotes = [];
       this.diff = null;
       this.selected = null;
       this.notice = "";
@@ -48,6 +64,22 @@ class GitStore {
       const status = await backend.gitStatus(root);
       if (sequence !== this.#statusSequence) return;
       this.status = status;
+      if (status.state === "ok") {
+        const [branches, stash, remotes] = await Promise.all([
+          backend.gitBranches(root),
+          backend.gitStashList(root),
+          backend.gitRemotes(root),
+        ]);
+        if (sequence !== this.#statusSequence) return;
+        this.branches = branches.branches;
+        this.branchesTruncated = branches.truncated;
+        this.stash = stash;
+        this.remotes = remotes;
+      } else {
+        this.branches = [];
+        this.stash = [];
+        this.remotes = [];
+      }
       this.error = "";
       this.#dropStaleSelection();
     } catch (error) {
@@ -99,6 +131,98 @@ class GitStore {
       this.notice = `Committed ${shortId}`;
       this.closeDiff();
     }
+  }
+
+  async createBranch(
+    root: string,
+    name: string,
+    checkout: boolean,
+  ): Promise<boolean> {
+    const done = await this.#act(root, () =>
+      backend.gitCreateBranch(root, name, checkout),
+    );
+    if (done) this.notice = `Created branch ${name}`;
+    return done;
+  }
+
+  async switchBranch(root: string, name: string): Promise<void> {
+    const done = await this.#act(root, () =>
+      backend.gitSwitchBranch(root, name),
+    );
+    if (done) {
+      this.notice = `Switched to ${name}`;
+      this.closeDiff();
+    }
+  }
+
+  async deleteBranch(root: string, name: string): Promise<void> {
+    const done = await this.#act(root, () =>
+      backend.gitDeleteBranch(root, name),
+    );
+    if (done) this.notice = `Deleted branch ${name}`;
+  }
+
+  async stashPush(
+    root: string,
+    message: string,
+    includeUntracked: boolean,
+    keepIndex: boolean,
+  ): Promise<boolean> {
+    let id = "";
+    const done = await this.#act(root, async () => {
+      id = await backend.gitStashPush(
+        root,
+        message,
+        includeUntracked,
+        keepIndex,
+      );
+    });
+    if (done) this.notice = `Stashed ${id.slice(0, 8)}`;
+    return done;
+  }
+
+  async stashPop(root: string, index: number): Promise<void> {
+    const done = await this.#act(root, () => backend.gitStashPop(root, index));
+    if (done) this.notice = `Applied stash@{${index}}`;
+  }
+
+  async stashDrop(root: string, index: number): Promise<void> {
+    const done = await this.#act(root, () =>
+      backend.gitStashDrop(root, index),
+    );
+    if (done) this.notice = `Dropped stash@{${index}}`;
+  }
+
+  async fetch(
+    root: string,
+    remote: string,
+    prune: boolean,
+    credentials: GitCredentials,
+  ): Promise<boolean> {
+    let message = "";
+    const done = await this.#act(root, async () => {
+      message = (await backend.gitFetch(root, remote, prune, credentials))
+        .message;
+    });
+    if (done) this.notice = message;
+    return done;
+  }
+
+  async push(
+    root: string,
+    remote: string,
+    branch: string | null,
+    setUpstream: boolean,
+    credentials: GitCredentials,
+  ): Promise<boolean> {
+    let message = "";
+    const done = await this.#act(root, async () => {
+      message = (
+        await backend.gitPush(root, remote, branch, setUpstream, credentials)
+      ).message;
+    });
+    if (done) this.notice = message;
+    return done;
   }
 
   /** Runs one explicit mutation, then refreshes. Returns

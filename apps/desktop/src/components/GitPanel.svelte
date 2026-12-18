@@ -5,6 +5,9 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import { untrack } from "svelte";
+  import GitBranches from "@/components/GitBranches.svelte";
+  import GitRemotes from "@/components/GitRemotes.svelte";
+  import GitStash from "@/components/GitStash.svelte";
   import Icon from "@/components/Icon.svelte";
   import type { GitEntry } from "@palim/editor-core";
   import {
@@ -239,6 +242,12 @@
         <div class="git-note">More changed files not shown</div>
       {/if}
     </div>
+
+    {#if root}
+      <GitBranches {root} />
+      <GitStash {root} />
+      <GitRemotes {root} />
+    {/if}
 
     {#if git.selected}
       <div class="git-diff">

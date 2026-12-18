@@ -100,3 +100,20 @@ export function diffPrefix(kind: "meta" | "hunk" | "context" | "add" | "del"): s
       return "";
   }
 }
+
+/** Whether a branch row offers switch/delete: local,
+ * non-current branches only. Remote-tracking branches are
+ * shown for context; switching to one would detach HEAD,
+ * which this panel does not do implicitly. */
+export function branchActions(branch: {
+  remote: boolean;
+  current: boolean;
+}): { switchable: boolean; deletable: boolean } {
+  const local = !branch.remote && !branch.current;
+  return { switchable: local, deletable: local };
+}
+
+/** One-line label for a stash entry. */
+export function stashLabel(entry: { index: number; message: string }): string {
+  return `stash@{${entry.index}} ${entry.message}`;
+}
