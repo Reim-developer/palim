@@ -324,15 +324,31 @@ impl VerifiedTransaction {
                 .then(a.range.end.cmp(&b.range.end))
         });
         let mut shift: i128 = 0;
-        let mut inverse_edits = Vec::with_capacity(ordered.len());
+        let mut inverse_edits: Vec<VerifiedEdit> = Vec::with_capacity(ordered.len());
         for edit in ordered {
             let start = usize::try_from(edit.range.start as i128 + shift).unwrap_or(usize::MAX);
-            inverse_edits.push(VerifiedEdit {
+            let inverse = VerifiedEdit {
                 range: start..start.saturating_add(edit.replacement.len()),
                 expected: edit.replacement.clone(),
                 replacement: edit.expected.clone(),
-            });
+            };
             shift += edit.replacement.len() as i128 - edit.expected.len() as i128;
+            /* Adjacent forward edits touch in post-apply
+             * coordinates: two adjacent deletions become two
+             * insertions at one point, which validation
+             * refuses as overlapping, so the inverse could
+             * never roll back. Coalesce touching inverse
+             * edits into one; the expected text is contiguous
+             * after the apply and the replacement restores
+             * the original span whole. */
+            match inverse_edits.last_mut() {
+                Some(previous) if previous.range.end == inverse.range.start => {
+                    previous.range.end = inverse.range.end;
+                    previous.expected.push_str(&inverse.expected);
+                    previous.replacement.push_str(&inverse.replacement);
+                }
+                _ => inverse_edits.push(inverse),
+            }
         }
         Self {
             precondition: Some(after),

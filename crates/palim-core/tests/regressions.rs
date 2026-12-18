@@ -23,3 +23,6 @@ mod expected_mismatch_display_cap;
 
 #[path = "regressions/008_MergeLimitsBeforeSplit.rs"]
 mod merge_limits_before_split;
+
+#[path = "regressions/009_AdjacentDeletionRollback.rs"]
+mod adjacent_deletion_rollback;

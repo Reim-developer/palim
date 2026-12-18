@@ -58,7 +58,8 @@ pub struct MergeOptions {
     pub max_input_bytes: usize,
     /// Maximum units accepted in each input.
     pub max_units: usize,
-    /// Deadline for each of the two diffs. Expiry widens conflicts;
+    /// Deadline for the whole merge, shared by both diffs.
+    /// Expiry widens conflicts;
     /// it never loses text, but the result may differ between runs
     /// on a machine too slow to finish the diff in time.
     pub diff_deadline: Duration,
@@ -390,13 +391,13 @@ pub fn merge3(
     let ours_units = split_units(ours, options.unit);
     let theirs_units = split_units(theirs, options.unit);
 
-    let mut changes = diff_changes(&base_units, &ours_units, true, options.diff_deadline);
-    changes.extend(diff_changes(
-        &base_units,
-        &theirs_units,
-        false,
-        options.diff_deadline,
-    ));
+    /* One deadline for the whole merge, shared by both
+     * diffs: a per-diff deadline doubles the time a hostile
+     * input can hold the review surface. The second diff
+     * gets whatever time the first left. */
+    let deadline = Instant::now().checked_add(options.diff_deadline);
+    let mut changes = diff_changes(&base_units, &ours_units, true, deadline);
+    changes.extend(diff_changes(&base_units, &theirs_units, false, deadline));
     /* Document order; at one point an insertion precedes a change
      * starting there, so "insert before line N" stays before the
      * other side's replacement of line N. */
@@ -702,7 +703,7 @@ fn diff_changes(
     base_units: &[&str],
     side_units: &[&str],
     ours: bool,
-    deadline: Duration,
+    deadline: Option<Instant>,
 ) -> Vec<Change> {
     if base_units == side_units {
         return Vec::new();
@@ -718,7 +719,7 @@ fn diff_changes(
         0..base_units.len(),
         side_units,
         0..side_units.len(),
-        Instant::now().checked_add(deadline),
+        deadline,
     );
     capture.flush();
     if !alignment_is_consistent(base_units, side_units, &capture.changes) {
