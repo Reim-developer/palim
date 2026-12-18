@@ -185,6 +185,23 @@ impl Writable {
                 "statement does not write; run it as a query".to_owned(),
             ));
         }
+        /* RETURNING rows are stepped over, but SQLite still
+         * materializes each one: scale the per-value length
+         * limit by the returned column count, as a page does,
+         * and restore it whatever the write does. A write
+         * returning nothing keeps the full allowance. */
+        self.session.apply_value_limit(statement.column_count());
+        let result = Self::step_write(&mut statement, bound, connection);
+        drop(statement);
+        self.session.restore_value_limit();
+        result
+    }
+
+    fn step_write(
+        statement: &mut rusqlite::Statement<'_>,
+        bound: &[rusqlite::types::Value],
+        connection: &rusqlite::Connection,
+    ) -> Result<u64> {
         /* Step to completion so RETURNING rows and triggers
          * finish; the deadline interrupts a runaway write
          * the same way it interrupts a runaway read. */
@@ -193,7 +210,6 @@ impl Writable {
             .map_err(Viewer::map_step_error)?;
         while rows.next().map_err(Viewer::map_step_error)?.is_some() {}
         drop(rows);
-        drop(statement);
         Ok(connection.changes())
     }
 

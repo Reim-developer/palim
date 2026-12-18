@@ -34,6 +34,13 @@ pub const MAX_COLUMNS: usize = 256;
 /// Most parameters one statement may bind.
 pub const MAX_PARAMS: usize = 256;
 
+/// Largest single value SQLite may materialize, in bytes.
+/// During a page this is scaled down by the result column
+/// count (see [`Viewer::apply_value_limit`]) so one row of
+/// many wide values cannot materialize past
+/// [`MAX_PAGE_BYTES`] before its previews are cut.
+const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Default per-query time budget. A query that runs past it is
 /// interrupted by SQLite's progress handler, which is what
 /// stops an unbounded recursive CTE or a cross join.
@@ -106,7 +113,7 @@ impl Viewer {
     /// reachable only from [`crate::Writable::open`]; the
     /// public viewer constructors always pass `false`.
     pub(crate) fn open_mode(path: &Path, budget: Duration, writable: bool) -> Result<Self> {
-        if budget.is_zero() || budget > Duration::from_secs(60) {
+        if budget < Duration::from_millis(1) || budget > Duration::from_secs(60) {
             return Err(DbError::InvalidRequest(
                 "query budget must be between 1ms and 60s".to_owned(),
             ));
@@ -335,13 +342,61 @@ impl Viewer {
                     .collect()
             })
             .collect();
+        /* The page budget bounds the previews kept, but a
+         * row is materialized inside SQLite before any
+         * preview is cut: 256 columns of 4 MiB is about a
+         * GiB in one row. Scaling the per-value length limit
+         * by the column count bounds that row by the same
+         * budget. The limit is restored whatever the page
+         * does, so it never leaks into a later query or a
+         * write on this connection. */
+        self.apply_value_limit(column_count);
+        let result = Self::step_page(&mut statement, columns, bound, offset, limit);
+        self.restore_value_limit();
+        result
+    }
+
+    /// Scales SQLite's per-value length limit so a row of
+    /// `column_count` values cannot materialize past
+    /// [`MAX_PAGE_BYTES`]: one column keeps the full
+    /// [`MAX_VALUE_BYTES`] allowance, 256 columns get
+    /// 32 KiB each. A value past its scaled limit is refused
+    /// by SQLite instead of materialized; selecting fewer
+    /// columns raises the allowance again.
+    pub(crate) fn apply_value_limit(&self, column_count: usize) {
+        let per_value = MAX_PAGE_BYTES
+            .checked_div(column_count)
+            .map_or(MAX_VALUE_BYTES, |per_value| per_value.min(MAX_VALUE_BYTES));
+        let per_value = i32::try_from(per_value).unwrap_or(i32::MAX);
+        let _ = self
+            .connection
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, per_value);
+    }
+
+    /// Restores the full per-value length limit after a page
+    /// or a `RETURNING` write ran under a scaled one.
+    pub(crate) fn restore_value_limit(&self) {
+        let full = i32::try_from(MAX_VALUE_BYTES).unwrap_or(i32::MAX);
+        let _ = self
+            .connection
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, full);
+    }
+
+    fn step_page(
+        statement: &mut rusqlite::Statement<'_>,
+        columns: Vec<String>,
+        bound: &[rusqlite::types::Value],
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page> {
+        let column_count = columns.len();
         let mut rows = statement
             .query(rusqlite::params_from_iter(bound.iter()))
-            .map_err(Self::map_step_error)?;
+            .map_err(Self::map_page_error)?;
 
         let mut skipped = 0;
         while skipped < offset {
-            match rows.next().map_err(Self::map_step_error)? {
+            match rows.next().map_err(Self::map_page_error)? {
                 Some(_) => skipped += 1,
                 None => {
                     return Ok(Page {
@@ -362,23 +417,32 @@ impl Viewer {
         let mut collected = Vec::with_capacity(limit);
         let mut has_more = false;
         let mut truncated = false;
-        while let Some(row) = rows.next().map_err(Self::map_step_error)? {
+        while let Some(row) = rows.next().map_err(Self::map_page_error)? {
             if collected.len() == limit {
                 has_more = true;
                 break;
             }
             let mut cells = Vec::with_capacity(column_count);
             let mut row_bytes = 32;
+            let mut over_budget = false;
             for index in 0..column_count {
-                let value = row.get_ref(index).map_err(Self::map_step_error)?;
+                let value = row.get_ref(index).map_err(Self::map_page_error)?;
                 let cell = Cell::from_ref(value);
                 row_bytes += cell.materialized_len();
                 cells.push(cell);
+                /* Stop extracting as soon as this row cannot
+                 * fit: the remaining columns of a row that
+                 * will be dropped are not materialized just
+                 * to be measured. One row is at most
+                 * MAX_COLUMNS previews, far below the budget,
+                 * so the first row always fits and a truncated
+                 * page is never empty. */
+                if used + row_bytes > MAX_PAGE_BYTES {
+                    over_budget = true;
+                    break;
+                }
             }
-            // One row is at most MAX_COLUMNS previews, far
-            // below the budget, so the first row always fits
-            // and a truncated page is never empty.
-            if used + row_bytes > MAX_PAGE_BYTES {
+            if over_budget {
                 has_more = true;
                 truncated = true;
                 break;
@@ -409,6 +473,27 @@ impl Viewer {
 
     pub(crate) fn disarm_deadline(&self) {
         self.deadline_ms.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// Page stepping errors: a value past the scaled length
+    /// limit is the page budget refusing the row, named as
+    /// such instead of SQLite's bare "string or blob too
+    /// big", with the remedy that raises the allowance.
+    fn map_page_error(error: rusqlite::Error) -> DbError {
+        let too_big = matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.code == rusqlite::ErrorCode::TooBig
+        );
+        if too_big {
+            DbError::InvalidRequest(
+                "a result value is too large for the page byte budget \
+                 at this column count; select fewer or narrower columns"
+                    .to_owned(),
+            )
+        } else {
+            Self::map_step_error(error)
+        }
     }
 
     pub(crate) fn map_step_error(error: rusqlite::Error) -> DbError {
@@ -442,7 +527,11 @@ fn apply_limits(connection: &Connection) {
     use rusqlite::limits::Limit;
     let caps = [
         // One cell value; previews truncate far below this.
-        (Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024),
+        // Scaled down per page by column count, then restored.
+        (
+            Limit::SQLITE_LIMIT_LENGTH,
+            i32::try_from(MAX_VALUE_BYTES).unwrap_or(i32::MAX),
+        ),
         (Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024),
         (Limit::SQLITE_LIMIT_COLUMN, 512),
         (Limit::SQLITE_LIMIT_EXPR_DEPTH, 128),

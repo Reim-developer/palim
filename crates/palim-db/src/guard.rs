@@ -96,15 +96,21 @@ pub fn authorize(context: AuthContext<'_>) -> Authorization {
     }
 }
 
-/// One lexical token. Strings, quoted identifiers, and
-/// comments never produce tokens, so a keyword inside them
-/// cannot be mistaken for statement structure -- and a
-/// keyword hidden by comment nesting cannot hide either:
-/// PostgreSQL block comments nest, and this lexer nests
-/// with them.
+/// One lexical token. Strings and comments never produce
+/// tokens, so a keyword inside them cannot be mistaken for
+/// statement structure -- and a keyword hidden by comment
+/// nesting cannot hide either: PostgreSQL block comments
+/// nest, and this lexer nests with them.
+///
+/// A quoted identifier is its own token, decoded and
+/// lowercased. It is never a keyword (`"delete"` names a
+/// column), but followed by `(` it is a function call, and
+/// `"set_config"(...)` must reach the stateful-function
+/// check exactly as the unquoted spelling does.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Token {
     Word(String),
+    QuotedIdent(String),
     Semicolon,
     OpenParen,
     Other,
@@ -115,7 +121,10 @@ enum Token {
 /// the guard must too, or a BOM before `BEGIN` would read
 /// as punctuation and smuggle transaction control past the
 /// first-keyword check). Dollar-quoted strings and
-/// `E'...'` escape strings follow PostgreSQL rules.
+/// `E'...'` escape strings follow PostgreSQL rules, as do
+/// `U&"..."` Unicode-escaped identifiers: the escapes are
+/// decoded here, so `U&"set\005fconfig"` names the same
+/// function the server would call.
 fn tokenize(sql: &str) -> Vec<Token> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
@@ -129,14 +138,28 @@ fn tokenize(sql: &str) -> Vec<Token> {
         match byte {
             byte if byte.is_ascii_whitespace() => index += 1,
             b'-' if bytes.get(index + 1) == Some(&b'-') => {
-                index = skip_until(bytes, index + 2, b'\n');
+                index = skip_line_comment(bytes, index + 2);
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
                 index = skip_block_comment(bytes, index + 2);
             }
             b'\'' => index = skip_quoted(bytes, index, b'\'', false),
-            b'"' | b'`' => index = skip_quoted(bytes, index, byte, false),
-            b'[' => index = skip_until(bytes, index + 1, b']'),
+            b'"' | b'`' => {
+                let (name, end) = quoted_ident(bytes, index, byte);
+                tokens.push(Token::QuotedIdent(name));
+                index = end;
+            }
+            b'[' => {
+                let end = skip_until(bytes, index + 1, b']');
+                let name_end = if bytes.get(end - 1) == Some(&b']') && end > index + 1 {
+                    end - 1
+                } else {
+                    end
+                };
+                let name = sql[index + 1..name_end].to_ascii_lowercase();
+                tokens.push(Token::QuotedIdent(name));
+                index = end;
+            }
             b';' => {
                 tokens.push(Token::Semicolon);
                 index += 1;
@@ -161,10 +184,29 @@ fn tokenize(sql: &str) -> Vec<Token> {
                     index += 1;
                 }
                 let word = sql[start..index].to_ascii_lowercase();
+                /* U&"..." is a Unicode-escaped identifier and
+                 * U&'...' a Unicode-escaped string; either may
+                 * carry a UESCAPE clause naming its escape
+                 * character. The identifier is decoded, so an
+                 * escaped spelling of a stateful function is
+                 * recognized as that function. */
+                if word == "u"
+                    && bytes.get(index) == Some(&b'&')
+                    && matches!(bytes.get(index + 1), Some(b'"' | b'\''))
+                {
+                    let quote = bytes[index + 1];
+                    let (decoded, end) = unicode_quoted(bytes, index + 1, quote);
+                    if quote == b'"' {
+                        tokens.push(Token::QuotedIdent(decoded.to_ascii_lowercase()));
+                    }
+                    index = end;
                 /* E'...' is an escape string: a backslash
                  * escapes the next byte, including a quote.
-                 * B'...' and X'...' are plain quoted runs. */
-                if (word == "e" || word == "b" || word == "x") && bytes.get(index) == Some(&b'\'') {
+                 * B'...', X'...', and N'...' are plain quoted
+                 * runs. */
+                } else if matches!(word.as_str(), "e" | "b" | "x" | "n")
+                    && bytes.get(index) == Some(&b'\'')
+                {
                     index = skip_quoted(bytes, index, b'\'', word == "e");
                 } else {
                     tokens.push(Token::Word(word));
@@ -240,6 +282,176 @@ fn skip_until(bytes: &[u8], start: usize, end: u8) -> usize {
     (index + 1).min(bytes.len())
 }
 
+/// Index of the end of a `--` comment whose opening dashes
+/// end at `start`. PostgreSQL ends the comment at a carriage
+/// return as well as a line feed, so this lexer does too:
+/// ending only at `\n` would read code after a bare `\r` as
+/// comment while the server executes it.
+const fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
+        index += 1;
+    }
+    index
+}
+
+/// The decoded, lowercased name of a quoted identifier
+/// starting at `start`, and the index just past it. A
+/// doubled quote inside is one literal quote. An
+/// unterminated identifier consumes the rest; the engine
+/// reports the syntax error.
+fn quoted_ident(bytes: &[u8], start: usize, quote: u8) -> (String, usize) {
+    let (raw, end) = quoted_raw(bytes, start, quote);
+    (raw.to_ascii_lowercase(), end)
+}
+
+/// The contents of a quoted run starting at `start` with
+/// doubled quotes collapsed, and the index just past the
+/// closing quote (or the end of input when unterminated).
+fn quoted_raw(bytes: &[u8], start: usize, quote: u8) -> (String, usize) {
+    let mut raw = Vec::new();
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == quote {
+            if bytes.get(index + 1) == Some(&quote) {
+                raw.push(quote);
+                index += 2;
+            } else {
+                return (String::from_utf8_lossy(&raw).into_owned(), index + 1);
+            }
+        } else {
+            raw.push(bytes[index]);
+            index += 1;
+        }
+    }
+    (String::from_utf8_lossy(&raw).into_owned(), bytes.len())
+}
+
+/// Decodes a `U&"..."` identifier or `U&'...'` string whose
+/// quote is at `start`, including its optional
+/// `UESCAPE 'x'` clause, and returns the decoded text and
+/// the index just past the whole form. Consuming the
+/// clause matters: left in the token stream, its `UESCAPE`
+/// word would sit between the identifier and a following
+/// `(`, hiding the call.
+fn unicode_quoted(bytes: &[u8], start: usize, quote: u8) -> (String, usize) {
+    let (raw, end) = quoted_raw(bytes, start, quote);
+    let (escape, end) = unicode_escape_clause(bytes, end).unwrap_or(('\\', end));
+    (decode_unicode_escapes(&raw, escape), end)
+}
+
+/// The escape character named by a `UESCAPE 'x'` clause
+/// starting at or after `start` (trivia may intervene), and
+/// the index just past it, or `None` when no well-formed
+/// clause follows.
+fn unicode_escape_clause(bytes: &[u8], start: usize) -> Option<(char, usize)> {
+    let mut index = skip_trivia(bytes, start);
+    let word = bytes.get(index..index + 7)?;
+    if !word.eq_ignore_ascii_case(b"uescape") {
+        return None;
+    }
+    index += 7;
+    if bytes
+        .get(index)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || *b >= 0x80)
+    {
+        return None;
+    }
+    index = skip_trivia(bytes, index);
+    if bytes.get(index) != Some(&b'\'') {
+        return None;
+    }
+    let (raw, end) = quoted_raw(bytes, index, b'\'');
+    let mut chars = raw.chars();
+    let escape = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some((escape, end))
+}
+
+/// Index just past whitespace, byte-order marks, and
+/// comments starting at `start`.
+fn skip_trivia(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    loop {
+        if bytes[index..].starts_with(&[0xef, 0xbb, 0xbf]) {
+            index += 3;
+        } else if bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        } else if bytes.get(index) == Some(&b'-') && bytes.get(index + 1) == Some(&b'-') {
+            index = skip_line_comment(bytes, index + 2);
+        } else if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_block_comment(bytes, index + 2);
+        } else {
+            return index;
+        }
+    }
+}
+
+/// Decodes Unicode escapes in `raw`: `escape` plus four hex
+/// digits, `escape` plus `+` and six hex digits, and a
+/// doubled escape for the escape character itself. A
+/// malformed escape is kept literally; the engine rejects
+/// it, so no spelling is invented here.
+fn decode_unicode_escapes(raw: &str, escape: char) -> String {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(char) = chars.next() {
+        if char != escape {
+            decoded.push(char);
+            continue;
+        }
+        match chars.peek() {
+            Some(next) if *next == escape => {
+                chars.next();
+                decoded.push(escape);
+            }
+            Some('+') => {
+                chars.next();
+                push_codepoint(&mut decoded, &mut chars, 6, escape, true);
+            }
+            Some(next) if next.is_ascii_hexdigit() => {
+                push_codepoint(&mut decoded, &mut chars, 4, escape, false);
+            }
+            _ => decoded.push(escape),
+        }
+    }
+    decoded
+}
+
+fn push_codepoint(
+    decoded: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+    escape: char,
+    plus: bool,
+) {
+    let mut text = String::new();
+    while text.len() < digits {
+        match chars.peek() {
+            Some(next) if next.is_ascii_hexdigit() => {
+                text.push(*next);
+                chars.next();
+            }
+            _ => break,
+        }
+    }
+    let codepoint = u32::from_str_radix(&text, 16)
+        .ok()
+        .filter(|_| text.len() == digits)
+        .and_then(char::from_u32);
+    if let Some(char) = codepoint {
+        decoded.push(char);
+    } else {
+        decoded.push(escape);
+        if plus {
+            decoded.push('+');
+        }
+        decoded.push_str(&text);
+    }
+}
+
 /// Index just past a block comment whose opening `/*` ends
 /// at `start`. Comments nest (PostgreSQL rules; SQLite
 /// treats the inner `/*` as text, which only makes this
@@ -309,15 +521,25 @@ fn is_create_trigger(tokens: &[Token]) -> bool {
 /// multi-statement input and [`DbError::InvalidRequest`]
 /// for oversized input.
 pub fn check_single_statement(sql: &str) -> Result<()> {
-    check_single_tokens(&tokenize(sql), sql.len())
+    check_sql_size(sql)?;
+    check_single_tokens(&tokenize(sql))
 }
 
-fn check_single_tokens(tokens: &[Token], bytes: usize) -> Result<()> {
-    if bytes > MAX_SQL_BYTES {
+/// Refuses oversized input by byte length alone. Every
+/// check runs this before tokenizing: tokenizing first
+/// would let a multi-megabyte statement spend the memory
+/// and time the cap exists to save, and only then be
+/// refused for its size.
+fn check_sql_size(sql: &str) -> Result<()> {
+    if sql.len() > MAX_SQL_BYTES {
         return Err(DbError::InvalidRequest(format!(
             "statement exceeds {MAX_SQL_BYTES} bytes"
         )));
     }
+    Ok(())
+}
+
+fn check_single_tokens(tokens: &[Token]) -> Result<()> {
     if !tokens.iter().any(|token| *token != Token::Semicolon) {
         return Err(DbError::NotReadOnly("statement is empty".to_owned()));
     }
@@ -408,21 +630,42 @@ pub fn authorize_write(context: AuthContext<'_>) -> Authorization {
 /// the time budget; neither runs here.
 const STATEFUL_FUNCTIONS: &[&str] = &[
     "dblink",
+    "dblink_cancel_query",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_disconnect",
+    "dblink_error_message",
     "dblink_exec",
+    "dblink_get_notify",
+    "dblink_get_result",
+    "dblink_is_busy",
+    "dblink_send_query",
+    "lo_create",
     "lo_export",
+    "lo_from_bytea",
     "lo_import",
+    "lo_put",
+    "lo_truncate",
+    "lo_truncate64",
+    "lo_unlink",
     "nextval",
     "pg_advisory_lock",
     "pg_advisory_lock_shared",
     "pg_advisory_unlock",
     "pg_advisory_unlock_all",
     "pg_advisory_unlock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
     "pg_backup_start",
     "pg_backup_stop",
     "pg_cancel_backend",
+    "pg_copy_logical_replication_slot",
+    "pg_create_logical_replication_slot",
     "pg_create_physical_replication_slot",
     "pg_create_restore_point",
     "pg_drop_replication_slot",
+    "pg_export_snapshot",
+    "pg_import_system_collations",
     "pg_logical_emit_message",
     "pg_logical_slot_get_binary_changes",
     "pg_logical_slot_get_changes",
@@ -431,30 +674,53 @@ const STATEFUL_FUNCTIONS: &[&str] = &[
     "pg_ls_dir",
     "pg_ls_logdir",
     "pg_ls_waldir",
+    "pg_notify",
     "pg_promote",
     "pg_read_binary_file",
     "pg_read_file",
     "pg_reload_conf",
+    "pg_replication_origin_advance",
+    "pg_replication_origin_create",
+    "pg_replication_origin_drop",
+    "pg_replication_origin_session_reset",
+    "pg_replication_origin_session_setup",
+    "pg_replication_origin_xact_reset",
+    "pg_replication_origin_xact_setup",
     "pg_replication_slot_advance",
     "pg_rotate_logfile",
     "pg_sleep",
     "pg_sleep_for",
     "pg_sleep_until",
     "pg_stat_file",
+    "pg_stat_reset",
+    "pg_stat_reset_shared",
+    "pg_stat_reset_single_function_counters",
+    "pg_stat_reset_single_table_counters",
+    "pg_stat_reset_slru",
     "pg_switch_wal",
     "pg_terminate_backend",
     "pg_try_advisory_lock",
     "pg_try_advisory_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
     "pg_wal_replay_pause",
     "pg_wal_replay_resume",
     "set_config",
+    "setseed",
     "setval",
 ];
 
+/// The name of a stateful function this statement calls,
+/// in any spelling the engine would resolve to it: bare,
+/// schema-qualified, quoted (`"set_config"`, `` `pg_sleep` ``,
+/// `[nextval]`), or Unicode-escaped (`U&"set\005fconfig"`).
+/// Quoting a name does not change what calling it does.
 fn calls_stateful_function(tokens: &[Token]) -> Option<&str> {
     tokens.windows(2).find_map(|pair| match pair {
-        [Token::Word(word), Token::OpenParen] if STATEFUL_FUNCTIONS.contains(&word.as_str()) => {
-            Some(word.as_str())
+        [Token::Word(name) | Token::QuotedIdent(name), Token::OpenParen]
+            if STATEFUL_FUNCTIONS.contains(&name.as_str()) =>
+        {
+            Some(name.as_str())
         }
         _ => None,
     })
@@ -524,8 +790,9 @@ const WRITE_WORDS: &[&str] = &[
 /// not one read statement and [`DbError::InvalidRequest`]
 /// for oversized input.
 pub fn check_read_statement(sql: &str) -> Result<()> {
+    check_sql_size(sql)?;
     let tokens = tokenize(sql);
-    check_single_tokens(&tokens, sql.len())?;
+    check_single_tokens(&tokens)?;
     let first = first_word(&tokens).unwrap_or_default();
     if !matches!(
         first,
@@ -594,8 +861,9 @@ const WRITE_FIRST_WORDS: &[&str] = &[
 /// multi-statement, read, or refused-class input and
 /// [`DbError::InvalidRequest`] for oversized input.
 pub fn check_write_statement(sql: &str) -> Result<()> {
+    check_sql_size(sql)?;
     let tokens = tokenize(sql);
-    check_single_tokens(&tokens, sql.len()).map_err(|error| match error {
+    check_single_tokens(&tokens).map_err(|error| match error {
         DbError::NotReadOnly(reason) => DbError::StatementRejected(reason),
         other => other,
     })?;

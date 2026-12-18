@@ -138,11 +138,7 @@ impl PgSession {
     /// As [`PgSession::connect`].
     pub fn connect_with_budget(config: PgConfig, budget: Duration) -> Result<Self> {
         config.validate()?;
-        if budget.is_zero() || budget > Duration::from_secs(60) {
-            return Err(DbError::InvalidRequest(
-                "statement budget must be between 1ms and 60s".to_owned(),
-            ));
-        }
+        let timeout_ms = statement_timeout_ms(budget)?;
         let mut client_config = Config::new();
         client_config
             .host(&config.host)
@@ -153,7 +149,7 @@ impl PgSession {
             .connect_timeout(Duration::from_secs(10))
             .options(&format!(
                 "-c statement_timeout={} -c default_transaction_read_only={}",
-                budget.as_millis(),
+                timeout_ms,
                 if config.writable { "off" } else { "on" }
             ));
         if let Some(password) = &config.password {
@@ -436,7 +432,7 @@ impl PgSession {
         self.client
             .batch_execute(&format!(
                 "SET LOCAL statement_timeout = {}",
-                self.budget.as_millis()
+                statement_timeout_ms(self.budget)?
             ))
             .map_err(|error| server_error(&error))
     }
@@ -508,12 +504,19 @@ impl PgSession {
             }
             let mut cells = Vec::with_capacity(columns.len());
             let mut row_bytes = 32;
+            let mut over_budget = false;
             for index in 0..columns.len() {
                 let cell = postgres_types::cell(&row, index)?;
                 row_bytes += cell.materialized_len();
                 cells.push(cell);
+                /* Stop converting as soon as this row cannot
+                 * fit, as the SQLite page does. */
+                if used + row_bytes > MAX_PAGE_BYTES {
+                    over_budget = true;
+                    break;
+                }
             }
-            if used + row_bytes > MAX_PAGE_BYTES {
+            if over_budget {
                 has_more = true;
                 truncated = true;
                 break;
@@ -658,6 +661,21 @@ impl Drop for PgSession {
     }
 }
 
+/// The budget as a `statement_timeout` in milliseconds.
+/// A budget under 1 ms is refused, never truncated:
+/// truncating it would spell `statement_timeout = 0`,
+/// which PostgreSQL reads as no timeout at all -- the
+/// strictest budget becoming the loosest. At or above
+/// 1 ms truncation only tightens the budget.
+fn statement_timeout_ms(budget: Duration) -> Result<u128> {
+    if budget < Duration::from_millis(1) || budget > Duration::from_secs(60) {
+        return Err(DbError::InvalidRequest(
+            "statement budget must be between 1ms and 60s".to_owned(),
+        ));
+    }
+    Ok(budget.as_millis())
+}
+
 fn split_qualified(qualified: &str) -> Result<(&str, &str)> {
     let Some((namespace, table)) = qualified.split_once('.') else {
         return Err(DbError::InvalidRequest(format!(
@@ -687,7 +705,9 @@ fn server_error(error: &postgres::Error) -> DbError {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_qualified, PgConfig, PgSslMode};
+    use std::time::Duration;
+
+    use super::{split_qualified, statement_timeout_ms, PgConfig, PgSslMode};
 
     fn config() -> PgConfig {
         PgConfig {
@@ -723,6 +743,15 @@ mod tests {
             mutate(&mut bad);
             assert!(bad.validate().is_err());
         }
+    }
+
+    #[test]
+    fn sub_millisecond_budget_never_becomes_zero_timeout() {
+        for budget in [Duration::ZERO, Duration::from_micros(500)] {
+            assert!(statement_timeout_ms(budget).is_err(), "{budget:?}");
+        }
+        assert_eq!(statement_timeout_ms(Duration::from_millis(1)).unwrap(), 1);
+        assert!(statement_timeout_ms(Duration::from_secs(61)).is_err());
     }
 
     #[test]
