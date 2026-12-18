@@ -12,10 +12,18 @@
 //! ever materialized, cell previews are truncated with their
 //! true lengths reported, parameters are bound rather than
 //! interpolated, and every statement runs under a time
-//! budget enforced by SQLite's progress handler.
+//! budget: SQLite's progress handler for files, the
+//! server's statement timeout for PostgreSQL.
+//!
+//! PostgreSQL connects only with explicit [`PgConfig`]:
+//! TLS verified unless explicitly disabled, read-only
+//! enforced by the server unless write access is explicitly
+//! requested, and the password held only in memory.
 
 mod error;
 mod guard;
+mod postgres;
+mod postgres_types;
 mod schema;
 mod value;
 mod viewer;
@@ -23,6 +31,7 @@ mod writable;
 
 pub use error::{DbError, Result};
 pub use guard::{check_single_statement, check_write_statement, MAX_SQL_BYTES};
+pub use postgres::{PgConfig, PgSession, PgSslMode};
 pub use schema::{ColumnInfo, Schema, SchemaObject, MAX_SCHEMA_OBJECTS};
 pub use value::{Cell, Param, MAX_CELL_BYTES};
 pub use viewer::{

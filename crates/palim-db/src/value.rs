@@ -63,6 +63,54 @@ impl Cell {
         payload + OVERHEAD
     }
 
+    /// A text cell from an owned string, preview-truncated
+    /// on a character boundary with the true length kept.
+    pub(crate) fn text_preview(text: String) -> Self {
+        let bytes = text.len();
+        if bytes <= MAX_CELL_BYTES {
+            return Self::Text {
+                value: text,
+                bytes,
+                truncated: false,
+            };
+        }
+        let mut end = MAX_CELL_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self::Text {
+            value: text[..end].to_owned(),
+            bytes,
+            truncated: true,
+        }
+    }
+
+    /// A blob cell from owned bytes, hex-previewed.
+    pub(crate) fn blob_preview(bytes: &[u8]) -> Self {
+        let total = bytes.len();
+        let preview = &bytes[..total.min(MAX_CELL_BYTES / 2)];
+        let mut preview_hex = String::with_capacity(preview.len() * 2);
+        for byte in preview {
+            use std::fmt::Write as _;
+            let _ = write!(preview_hex, "{byte:02x}");
+        }
+        Self::Blob {
+            preview_hex,
+            bytes: total,
+            truncated: total > preview.len(),
+        }
+    }
+
+    /// A real cell; non-finite values become text because
+    /// JSON cannot carry them.
+    pub(crate) fn real_or_text(value: f64) -> Self {
+        if value.is_finite() {
+            Self::Real { value }
+        } else {
+            Self::text_preview(value.to_string())
+        }
+    }
+
     pub(crate) fn from_ref(value: ValueRef<'_>) -> Self {
         match value {
             ValueRef::Null => Self::Null,

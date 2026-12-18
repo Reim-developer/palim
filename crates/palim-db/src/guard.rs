@@ -280,8 +280,11 @@ pub fn authorize_write(context: AuthContext<'_>) -> Authorization {
 const REFUSED_WRITE_KEYWORDS: &[&str] = &[
     "attach",
     "begin",
+    "call",
     "commit",
+    "copy",
     "detach",
+    "do",
     "end",
     "pragma",
     "release",
