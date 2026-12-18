@@ -285,7 +285,9 @@ fn strip_bom<'a>(bytes: &'a [u8], bom: &[u8]) -> &'a [u8] {
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> (String, bool) {
     let mut had_errors = !bytes.len().is_multiple_of(2);
     let units: Vec<u16> = bytes
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if little_endian {
                 u16::from_le_bytes([pair[0], pair[1]])
