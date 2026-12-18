@@ -34,10 +34,15 @@ export const KEYWORDS: ReadonlySet<string> = new Set(
   ).split(/\s+/),
 );
 
+/* Display tinting only: past this length a line renders plain
+ * instead of allocating a token per character. */
+export const MAX_TOKENIZE_LENGTH = 10_000;
+
 export function tokenize(
   text: string,
   language: TokenizeLanguage = "generic",
 ): Token[] {
+  if (text.length > MAX_TOKENIZE_LENGTH) return [{ text, cls: "" }];
   const tokens: Token[] = [];
   const pattern =
     /(\/\/.*$|\/\*.*?(?:\*\/|$)|--.*$|#.*$)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b(\d[\d_]*(?:\.\d+)?)\b|([A-Za-z_][A-Za-z0-9_]*)|(\s+)|(.)/g;
@@ -49,12 +54,13 @@ export function tokenize(
     if (comment) cls = "syn-comment";
     else if (string) {
       /* In JSONC a string followed by ":" is a property name. */
-      cls =
-        language === "jsonc" &&
-        string.startsWith('"') &&
-        /^\s*:/.test(text.slice(pattern.lastIndex))
-          ? "syn-property"
-          : "syn-string";
+      let property = false;
+      if (language === "jsonc" && string.startsWith('"')) {
+        let i = pattern.lastIndex;
+        while (i < text.length && /\s/.test(text[i] ?? "")) i += 1;
+        property = text[i] === ":";
+      }
+      cls = property ? "syn-property" : "syn-string";
     }
     else if (number) cls = "syn-number";
     else if (word && KEYWORDS.has(word)) cls = "syn-keyword";

@@ -493,6 +493,18 @@ describe("tokenize", () => {
       'let x = "hi" + 42; // note',
     );
   });
+
+  it("renders an over-long line plain instead of tokenizing it", () => {
+    const line = `"key": ${"x".repeat(20_000)}`;
+    expect(tokenize(line, "jsonc")).toEqual([{ text: line, cls: "" }]);
+  });
+
+  it("marks a JSONC property name without copying the line tail", () => {
+    const tokens = tokenize('{"key"  : 1, "value"}', "jsonc");
+    expect(
+      tokens.filter((token) => token.cls === "syn-property").map((t) => t.text),
+    ).toEqual(['"key"']);
+  });
 });
 
 describe("memory backend images", () => {
