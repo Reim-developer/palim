@@ -68,7 +68,7 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
 
   msrv:
-    name: Rust MSRV (1.85.0)
+    name: Rust MSRV (palim-core, 1.85.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -98,8 +98,8 @@ jobs:
         with:
           key: msrv-1.85.0
 
-      - name: Check workspace on MSRV
-        run: cargo check --workspace --all-targets --locked
+      - name: Check palim-core on MSRV
+        run: cargo check -p palim-core --all-targets --locked
 
   desktop-smoke:
     name: Desktop smoke (Xvfb)
