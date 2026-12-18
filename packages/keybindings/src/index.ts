@@ -113,9 +113,21 @@ export interface KeyEventLike {
 }
 
 export interface BindingConflict {
+  /** "duplicate": the same keys bound twice. "shadowed": the
+   * keys are a proper prefix of a longer binding, so the
+   * shorter binding never fires where the scopes overlap;
+   * dispatch waits for the longer sequence instead. */
+  kind: "duplicate" | "shadowed";
+  /** The duplicated keys, or the shadowed shorter keys. */
   keys: string;
+  /** Where the conflict is live: the overlap of the scopes. A
+   * global and a normal binding overlap only in Normal mode. */
   scope: BindingScope;
+  /** Duplicate: every command on the keys. Shadowed: the
+   * shadowed command first, then the shadowing commands. */
   commands: CommandId[];
+  /** Shadowed only: the longer keys doing the shadowing. */
+  shadowingKeys?: string[];
 }
 
 export const COMMAND_IDS: readonly CommandId[] = [
@@ -361,6 +373,22 @@ const BINDABLE_NAMED_KEYS: ReadonlySet<string> = new Set([
   "arrowdown",
 ]);
 
+/** Most chords in one binding sequence. Dispatch, capture,
+ * and validation all honor this one bound. */
+export const MAX_SEQUENCE_CHORDS = 3;
+
+/** How long a pending sequence prefix waits for its next
+ * chord. After this the prefix is forgotten and the next key
+ * is read fresh, so a stale prefix never eats a later
+ * Ctrl+C. */
+export const SEQUENCE_TIMEOUT_MS = 1000;
+
+/** True when a pending prefix started at `startedAt` has
+ * expired by `now` (both millisecond timestamps). */
+export function isSequenceExpired(startedAt: number, now: number): boolean {
+  return now - startedAt >= SEQUENCE_TIMEOUT_MS;
+}
+
 /**
  * Why a stored keys string is not a usable binding, or null when
  * it is. Settings diagnostics surface this verbatim, so messages
@@ -371,7 +399,9 @@ const BINDABLE_NAMED_KEYS: ReadonlySet<string> = new Set([
 export function validateKeys(keys: string): string | null {
   const chords = keys.trim().split(/\s+/).filter(Boolean);
   if (chords.length === 0) return "keys must not be empty";
-  if (chords.length > 3) return "a binding is at most three chords";
+  if (chords.length > MAX_SEQUENCE_CHORDS) {
+    return `a binding is at most ${MAX_SEQUENCE_CHORDS} chords`;
+  }
   for (const chord of chords) {
     const parts = chord.split("+");
     if (parts.some((part) => part === "")) {
@@ -493,6 +523,57 @@ export function hasSequencePrefix(
   );
 }
 
+/** The scope where two bindings are both live. Global fires
+ * in both modes, so global and normal overlap in Normal. */
+export function bindingOverlapScope(
+  first: BindingScope,
+  second: BindingScope,
+): BindingScope {
+  return first === second ? first : "normal";
+}
+
+export type SequenceStep =
+  | { action: "dispatch"; binding: KeyBinding }
+  | { action: "pending"; pending: string }
+  | { action: "none" };
+
+/**
+ * One chord against a pending sequence prefix, generically:
+ * a candidate that prefixes a longer accepted binding stays
+ * pending (up to the three-chord bound), an exact accepted
+ * binding dispatches, and anything else is "none" for the
+ * caller to pass through or swallow. A prefix wins over an
+ * exact binding on the same chords, which is why
+ * findConflicts reports that shorter binding as shadowed.
+ * `accept` restricts the bindings considered, for surfaces
+ * that intercept only some commands.
+ */
+export function sequenceStep(
+  bindings: readonly KeyBinding[],
+  pending: string,
+  chord: string,
+  scope: BindingScope,
+  accept: (binding: KeyBinding) => boolean = () => true,
+): SequenceStep {
+  if (!chord) return { action: "none" };
+  const candidate = pending ? `${pending} ${chord}` : chord;
+  const accepted = bindings.filter(
+    (binding) => accept(binding) && scopeMatches(binding, scope),
+  );
+  if (
+    candidate.split(" ").length < MAX_SEQUENCE_CHORDS &&
+    accepted.some((binding) => binding.keys.startsWith(`${candidate} `))
+  ) {
+    return { action: "pending", pending: candidate };
+  }
+  const exact =
+    accepted.find(
+      (binding) => binding.keys === candidate && binding.scope === scope,
+    ) ?? accepted.find((binding) => binding.keys === candidate);
+  if (exact) return { action: "dispatch", binding: exact };
+  return { action: "none" };
+}
+
 export function getBinding(
   bindings: readonly KeyBinding[],
   command: CommandId,
@@ -501,43 +582,68 @@ export function getBinding(
 }
 
 /**
- * Duplicate keys whose scopes overlap: same scope, or either side
- * global (a global binding also fires in Normal mode). "escape"
- * is exempt. A leader prefix is not a conflict: "space" and
- * "space e" coexist by design.
+ * Bindings that cannot all fire where their scopes overlap:
+ * duplicate keys, and a shorter binding shadowed by a longer
+ * sequence it prefixes (dispatch waits for the sequence, so
+ * the shorter binding never fires in the overlap). Exact
+ * "escape" duplicates are exempt because several surfaces
+ * also use it to dismiss themselves, and the leader command
+ * is a pure prefix by design, so it is never shadowed.
  */
 export function findConflicts(bindings: readonly KeyBinding[]): BindingConflict[] {
+  const usable = bindings
+    .map((binding) => ({ binding, keys: normalizeKeys(binding.keys) }))
+    .filter((entry) => entry.keys !== "");
+  const conflicts: BindingConflict[] = [];
+
   const byKeys = new Map<string, KeyBinding[]>();
-  for (const binding of bindings) {
-    const keys = normalizeKeys(binding.keys);
-    if (!keys || keys === "escape") continue;
+  for (const { binding, keys } of usable) {
+    if (keys === "escape") continue;
     const group = byKeys.get(keys) ?? [];
     group.push(binding);
     byKeys.set(keys, group);
   }
-  const conflicts: BindingConflict[] = [];
   for (const [keys, group] of byKeys) {
     if (group.length < 2) continue;
-    const involved = group.filter((binding, index) =>
-      group.some(
-        (other, otherIndex) =>
-          otherIndex !== index &&
-          (other.scope === binding.scope ||
-            other.scope === "global" ||
-            binding.scope === "global"),
-      ),
-    );
-    if (involved.length < 2) continue;
     const commands: CommandId[] = [];
-    for (const binding of involved) {
+    for (const binding of group) {
       if (!commands.includes(binding.command)) commands.push(binding.command);
     }
+    if (commands.length < 2) continue;
     conflicts.push({
+      kind: "duplicate",
       keys,
-      scope: involved.some((binding) => binding.scope === "global")
-        ? "global"
-        : "normal",
+      scope: group.some((binding) => binding.scope === "normal")
+        ? "normal"
+        : "global",
       commands,
+    });
+  }
+
+  for (const { binding: shorter, keys } of usable) {
+    if (shorter.command === "leader") continue;
+    const shadowing = usable.filter(
+      ({ binding: longer, keys: longerKeys }) =>
+        longer.command !== shorter.command &&
+        longerKeys.startsWith(`${keys} `),
+    );
+    if (shadowing.length === 0) continue;
+    const commands: CommandId[] = [shorter.command];
+    const shadowingKeys: string[] = [];
+    let scope: BindingScope = "normal";
+    for (const { binding: longer, keys: longerKeys } of shadowing) {
+      if (!commands.includes(longer.command)) commands.push(longer.command);
+      if (!shadowingKeys.includes(longerKeys)) shadowingKeys.push(longerKeys);
+      if (bindingOverlapScope(shorter.scope, longer.scope) === "global") {
+        scope = "global";
+      }
+    }
+    conflicts.push({
+      kind: "shadowed",
+      keys,
+      scope,
+      commands,
+      shadowingKeys,
     });
   }
   return conflicts;

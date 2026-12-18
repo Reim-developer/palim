@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import {
+  SEQUENCE_TIMEOUT_MS,
   eventToKeys,
   findBinding,
   hasSequencePrefix,
+  isSequenceExpired,
+  sequenceStep,
 } from "@palim/keybindings";
 import type { BindingScope, CommandId } from "@palim/keybindings";
 import {
@@ -26,8 +29,11 @@ import { terminal } from "@/state/terminal.svelte";
  *
  * Every command goes through the binding list: global commands in
  * both modes, normal-scope commands in Normal mode, and sequences
- * ("space e", "g g") through a pending-prefix state shown in the
- * status bar. Rebinding in Settings therefore rebinds dispatch.
+ * of up to three chords ("space e", "g g") through a
+ * pending-prefix state shown in the status bar. A pending
+ * prefix expires after SEQUENCE_TIMEOUT_MS, so a stale prefix
+ * never eats a later key. Rebinding in Settings therefore
+ * rebinds dispatch.
  *
  * Hardcoded, deliberately not bindings: the editing primitives
  * (arrows, Home/End, PageUp/PageDown, Enter, Backspace, Delete,
@@ -262,10 +268,33 @@ function dispatch(command: CommandId): void {
 /** Attach the window keydown dispatcher; returns a detach function. */
 export function attachKeyboard(): () => void {
   let pending = "";
+  let pendingSince = 0;
   let pendingTerminal = "";
+  let pendingTerminalSince = 0;
+  let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearExpired = (): void => {
+    const now = Date.now();
+    if (pending && isSequenceExpired(pendingSince, now)) pending = "";
+    if (pendingTerminal && isSequenceExpired(pendingTerminalSince, now)) {
+      pendingTerminal = "";
+    }
+    editor.pendingKeys = pending || pendingTerminal;
+  };
+  const armExpiry = (): void => {
+    if (expiryTimer !== null) clearTimeout(expiryTimer);
+    expiryTimer = setTimeout(clearExpired, SEQUENCE_TIMEOUT_MS);
+  };
   const setPending = (keys: string): void => {
     pending = keys;
+    pendingSince = Date.now();
     editor.pendingKeys = keys;
+    if (keys) armExpiry();
+  };
+  const setPendingTerminal = (keys: string): void => {
+    pendingTerminal = keys;
+    pendingTerminalSince = Date.now();
+    editor.pendingKeys = keys || pending;
+    if (keys) armExpiry();
   };
   const scope = (): BindingScope =>
     editor.mode === "normal" ? "normal" : "global";
@@ -305,6 +334,9 @@ export function attachKeyboard(): () => void {
     }
     const chord = eventToKeys(event);
     const mod = event.ctrlKey || event.metaKey;
+    /* An expired prefix is forgotten before this key is read,
+     * so the key is never eaten by a stale sequence. */
+    clearExpired();
 
     if (editor.paletteOpen) {
       if (
@@ -345,26 +377,29 @@ export function attachKeyboard(): () => void {
         if (decision.action === "dispatch") {
           event.preventDefault();
           event.stopPropagation();
-          pendingTerminal = "";
+          setPendingTerminal("");
           dispatch(decision.command);
         } else if (decision.action === "pending") {
           event.preventDefault();
           event.stopPropagation();
-          pendingTerminal = decision.pending;
+          setPendingTerminal(decision.pending);
         } else if (decision.action === "swallow") {
           event.preventDefault();
           event.stopPropagation();
-          pendingTerminal = "";
+          setPendingTerminal("");
         }
       }
       return;
     }
-    pendingTerminal = "";
 
     /* Panel chrome (tabs, buttons, separator) is not the
-     * shell: global commands still work there, and the
-     * control's own keys (arrows on tabs and the separator,
-     * Enter and Space on buttons) are never swallowed. */
+     * shell: global commands still work there, the terminal
+     * commands work however they are rebound (a sequence
+     * started on the chrome completes there, sharing the
+     * pending state with the emulator), and the control's own
+     * keys (arrows on tabs and the separator, Enter and Space
+     * on buttons) are never swallowed unless they complete or
+     * extend a pending terminal sequence. */
     if (
       event.target instanceof HTMLElement &&
       event.target.closest(".terminal-panel")
@@ -373,12 +408,25 @@ export function attachKeyboard(): () => void {
         const decision = terminalKeyDecision(
           keyBindings.bindings,
           chord,
-          "",
+          pendingTerminal,
         );
         if (decision.action === "dispatch") {
           event.preventDefault();
           event.stopPropagation();
+          setPendingTerminal("");
           dispatch(decision.command);
+          return;
+        }
+        if (decision.action === "pending") {
+          event.preventDefault();
+          event.stopPropagation();
+          setPendingTerminal(decision.pending);
+          return;
+        }
+        if (decision.action === "swallow") {
+          event.preventDefault();
+          event.stopPropagation();
+          setPendingTerminal("");
           return;
         }
         const binding = findBinding(keyBindings.bindings, chord, "global");
@@ -390,6 +438,7 @@ export function attachKeyboard(): () => void {
       }
       return;
     }
+    if (pendingTerminal) setPendingTerminal("");
 
     if (isEditableTarget(event.target)) {
       /* Inputs keep their keys; a few global commands still work. */
@@ -403,20 +452,23 @@ export function attachKeyboard(): () => void {
       return;
     }
 
-    /* Complete a pending sequence ("space e", "g g"). An unknown
-     * completion is swallowed, never typed. */
+    /* Advance a pending sequence ("space e", "g g", up to
+     * three chords). An unknown completion is swallowed,
+     * never typed; an expired prefix was already forgotten
+     * above, so this key would have been read fresh. */
     if (pending) {
       event.preventDefault();
-      const candidate = `${pending} ${chord}`;
-      setPending("");
-      const binding = chord
-        ? findBinding(keyBindings.bindings, candidate, scope())
-        : undefined;
-      if (
-        binding &&
-        (editor.stats || WELCOME_COMMANDS.has(binding.command))
-      ) {
-        dispatch(binding.command);
+      const step = sequenceStep(keyBindings.bindings, pending, chord, scope());
+      if (step.action === "pending") {
+        setPending(step.pending);
+      } else {
+        setPending("");
+        if (
+          step.action === "dispatch" &&
+          (editor.stats || WELCOME_COMMANDS.has(step.binding.command))
+        ) {
+          dispatch(step.binding.command);
+        }
       }
       return;
     }
@@ -607,6 +659,8 @@ export function attachKeyboard(): () => void {
   };
 
   window.addEventListener("keydown", onKeyDown, { capture: true });
-  return () =>
+  return () => {
+    if (expiryTimer !== null) clearTimeout(expiryTimer);
     window.removeEventListener("keydown", onKeyDown, { capture: true });
+  };
 }

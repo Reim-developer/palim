@@ -3,7 +3,11 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import { findConflicts, formatKeys, getBinding } from "@palim/keybindings";
+import {
+  findConflicts,
+  formatKeys,
+  getBinding,
+} from "@palim/keybindings";
 import type { CommandId, KeyBinding } from "@palim/keybindings";
 import { settings } from "@/state/settings.svelte";
 
@@ -52,16 +56,36 @@ export class KeyBindingsStore {
     return binding.scope === "normal" ? `${keys} (Normal)` : keys;
   }
 
-  /** Labels of bindings this command conflicts with. */
-  conflictsWith(command: CommandId): string[] {
+  /** Why this binding cannot always fire, in one line per
+   * conflict: a duplicate, being shadowed by a longer
+   * sequence, or shadowing a shorter binding. Empty when the
+   * binding is clean. */
+  conflictText(command: CommandId): string {
     const labels = new Map(this.bindings.map((b) => [b.command, b.label]));
-    return findConflicts(this.bindings)
-      .filter((conflict) => conflict.commands.includes(command))
-      .flatMap((conflict) =>
-        conflict.commands
+    const label = (other: CommandId): string => labels.get(other) ?? other;
+    const parts: string[] = [];
+    for (const conflict of findConflicts(this.bindings)) {
+      if (!conflict.commands.includes(command)) continue;
+      if (conflict.kind === "duplicate") {
+        const others = conflict.commands
           .filter((other) => other !== command)
-          .map((other) => labels.get(other) ?? other),
-      );
+          .map(label);
+        parts.push(`Conflicts with ${others.join(", ")}`);
+      } else if (conflict.commands[0] === command) {
+        const by = (conflict.shadowingKeys ?? [])
+          .map((keys) => formatKeys(keys))
+          .join(", ");
+        parts.push(`Shadowed by ${by}; this binding never fires`);
+      } else {
+        const shadowed = conflict.commands[0];
+        if (shadowed) {
+          parts.push(
+            `Shadows ${label(shadowed)} (${formatKeys(conflict.keys)})`,
+          );
+        }
+      }
+    }
+    return parts.join("; ");
   }
 
   /** Which layer a binding came from: default, user, workspace. */

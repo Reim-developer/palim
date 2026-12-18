@@ -38,6 +38,7 @@ import {
   COMMAND_IDS,
   DEFAULT_BINDINGS,
   TERMINAL_COMMANDS,
+  bindingOverlapScope,
   getBinding,
   normalizeKeys,
   validateKeys,
@@ -465,7 +466,14 @@ function validateKeyBindings(
     return bindings;
   }
   const seenCommands = new Map<CommandId, JsonNode>();
-  const seenKeys = new Map<string, CommandId>();
+  /* The entry currently in effect per command in this file.
+   * Conflict checks compare against this bounded map (one
+   * entry per command), never pairwise over every entry, and
+   * a superseded duplicate cannot raise a false conflict. */
+  const effectiveEntries = new Map<
+    CommandId,
+    { keys: string; scope: BindingScope }
+  >();
   for (const item of node.items) {
     if (item.kind !== "object" || !item.properties) {
       diagnostics.push(
@@ -608,19 +616,39 @@ function validateKeyBindings(
     seenCommands.set(id, item);
     const effectiveScope =
       scope ?? getBinding(DEFAULT_BINDINGS, id)?.scope ?? "global";
-    const conflictKey = `${effectiveScope}:${keys}`;
-    const other = seenKeys.get(conflictKey);
-    if (other && other !== id && keys !== "escape") {
-      diagnostics.push(
-        make(
-          "warning",
-          `"${keys}" is also bound to "${other}" in ${effectiveScope} scope`,
-          keysNode.start,
-          keysNode.end,
-        ),
-      );
+    for (const [other, entry] of effectiveEntries) {
+      if (other === id) continue;
+      const overlap = bindingOverlapScope(effectiveScope, entry.scope);
+      if (entry.keys === keys && keys !== "escape") {
+        diagnostics.push(
+          make(
+            "warning",
+            `"${keys}" is also bound to "${other}" in ${overlap} scope`,
+            keysNode.start,
+            keysNode.end,
+          ),
+        );
+      } else if (entry.keys.startsWith(`${keys} `) && id !== "leader") {
+        diagnostics.push(
+          make(
+            "warning",
+            `"${keys}" for "${id}" is shadowed by "${entry.keys}" for "${other}" in ${overlap} scope; the shorter binding never fires there`,
+            keysNode.start,
+            keysNode.end,
+          ),
+        );
+      } else if (keys.startsWith(`${entry.keys} `) && other !== "leader") {
+        diagnostics.push(
+          make(
+            "warning",
+            `"${entry.keys}" for "${other}" is shadowed by "${keys}" for "${id}" in ${overlap} scope; the shorter binding never fires there`,
+            keysNode.start,
+            keysNode.end,
+          ),
+        );
+      }
     }
-    seenKeys.set(conflictKey, id);
+    effectiveEntries.set(id, { keys, scope: effectiveScope });
     bindings.push(
       scope === undefined ? { command: id, keys } : { command: id, keys, scope },
     );

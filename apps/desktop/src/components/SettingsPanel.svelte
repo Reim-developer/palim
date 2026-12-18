@@ -5,10 +5,10 @@
    * SPDX-License-Identifier: Apache-2.0
    */
   import {
+    MAX_SEQUENCE_CHORDS,
     TERMINAL_COMMANDS,
     eventToKeys,
     formatKeys,
-    isSequence,
   } from "@palim/keybindings";
   import type { BindingScope, CommandId } from "@palim/keybindings";
   import { TERMINAL_LIMITS } from "@palim/settings";
@@ -30,7 +30,7 @@
 
   interface Capture {
     command: CommandId;
-    first: string | null;
+    chords: string[];
   }
 
   let capture = $state<Capture | null>(null);
@@ -41,7 +41,7 @@
   }
 
   function startCapture(command: CommandId): void {
-    capture = { command, first: null };
+    capture = { command, chords: [] };
     keyBindings.capturing = true;
   }
 
@@ -59,24 +59,25 @@
       const chord = eventToKeys(event);
       if (!chord) return; // Lone modifier: keep waiting.
       /* Sequence prefixes are whatever the current bindings
-       * use, not a hard-coded leader. */
-      const prefixes = new Set(
-        keyBindings.bindings
-          .filter((entry) => isSequence(entry.keys))
-          .map((entry) => entry.keys.split(" ")[0]),
+       * use, not a hard-coded leader. Capture continues while
+       * the chords so far prefix an existing sequence, up to
+       * the three-chord bound dispatch honors, so any command
+       * can be rebound to a sequence; the leader itself stays
+       * a single chord. */
+      const candidate = [...current.chords, chord];
+      const candidateKeys = candidate.join(" ");
+      const prefixesSequence = keyBindings.bindings.some((entry) =>
+        entry.keys.startsWith(`${candidateKeys} `),
       );
-      /* A chord that prefixes an existing sequence starts a
-       * sequence capture, so any command can be rebound to a
-       * sequence; the leader itself stays a single chord. */
       if (
-        !current.first &&
+        candidate.length < MAX_SEQUENCE_CHORDS &&
         current.command !== "leader" &&
-        prefixes.has(chord)
+        prefixesSequence
       ) {
-        capture = { command: current.command, first: chord };
+        capture = { command: current.command, chords: candidate };
         return;
       }
-      const keys = current.first ? `${current.first} ${chord}` : chord;
+      const keys = candidateKeys;
       void keyBindings.setBinding(current.command, keys).then((ok) => {
         if (ok) {
           endCapture();
@@ -356,14 +357,16 @@
               capturing ? endCapture() : startCapture(binding.command)}
           >
             {#if capturing}
-              {capture?.first ? `${formatKeys(capture.first)} …` : "Press keys…"}
+              {capture && capture.chords.length > 0
+                ? `${formatKeys(capture.chords.join(" "))} ...`
+                : "Press keys..."}
             {:else}
               <kbd>{formatKeys(binding.keys)}</kbd>
             {/if}
           </button>
           {#if keyBindings.conflicts.has(binding.command)}
             <span class="settings-conflict">
-              Conflicts with {keyBindings.conflictsWith(binding.command).join(", ")}
+              {keyBindings.conflictText(binding.command)}
             </span>
           {/if}
         </div>

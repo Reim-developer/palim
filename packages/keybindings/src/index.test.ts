@@ -7,14 +7,17 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_BINDINGS,
+  SEQUENCE_TIMEOUT_MS,
   eventToKeys,
   findBinding,
   findConflicts,
   formatKeys,
   hasSequencePrefix,
   isSequence,
+  isSequenceExpired,
   mergeBindings,
   normalizeKeys,
+  sequenceStep,
   validateKeys,
 } from "./index";
 import type { KeyBinding, KeyEventLike } from "./index";
@@ -145,15 +148,27 @@ describe("findConflicts", () => {
       { command: "moveRight", label: "Move right", keys: "h", scope: "normal" },
     ];
     expect(findConflicts(sameScope)).toEqual([
-      { keys: "h", scope: "normal", commands: ["moveLeft", "moveRight"] },
+      {
+        kind: "duplicate",
+        keys: "h",
+        scope: "normal",
+        commands: ["moveLeft", "moveRight"],
+      },
     ]);
 
     const crossScope: KeyBinding[] = [
       { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
       { command: "leader", label: "Leader", keys: "ctrl+s", scope: "normal" },
     ];
+    /* Global and normal overlap only in Normal mode, and the
+     * report says so instead of claiming both modes. */
     expect(findConflicts(crossScope)).toEqual([
-      { keys: "ctrl+s", scope: "global", commands: ["save", "leader"] },
+      {
+        kind: "duplicate",
+        keys: "ctrl+s",
+        scope: "normal",
+        commands: ["save", "leader"],
+      },
     ]);
   });
 
@@ -165,6 +180,70 @@ describe("findConflicts", () => {
       { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
     ];
     expect(findConflicts(bindings)).toEqual([]);
+  });
+  it("reports a shorter binding shadowed by a longer sequence", () => {
+    const bindings: KeyBinding[] = [
+      { command: "moveLeft", label: "Move left", keys: "g", scope: "normal" },
+      { command: "goTop", label: "Go to top", keys: "g g", scope: "normal" },
+      { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
+      {
+        command: "saveAs",
+        label: "Save as",
+        keys: "ctrl+s ctrl+a",
+        scope: "global",
+      },
+    ];
+    expect(findConflicts(bindings)).toEqual([
+      {
+        kind: "shadowed",
+        keys: "g",
+        scope: "normal",
+        commands: ["moveLeft", "goTop"],
+        shadowingKeys: ["g g"],
+      },
+      {
+        kind: "shadowed",
+        keys: "ctrl+s",
+        scope: "global",
+        commands: ["save", "saveAs"],
+        shadowingKeys: ["ctrl+s ctrl+a"],
+      },
+    ]);
+  });
+});
+
+describe("sequenceStep", () => {
+  const bindings: KeyBinding[] = [
+    { command: "goTop", label: "Go to top", keys: "g g g", scope: "normal" },
+    { command: "moveLeft", label: "Move left", keys: "g", scope: "normal" },
+    { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
+  ];
+
+  it("walks a three-chord sequence chord by chord", () => {
+    expect(sequenceStep(bindings, "", "g", "normal")).toEqual({
+      action: "pending",
+      pending: "g",
+    });
+    expect(sequenceStep(bindings, "g", "g", "normal")).toEqual({
+      action: "pending",
+      pending: "g g",
+    });
+    expect(sequenceStep(bindings, "g g", "g", "normal")).toEqual({
+      action: "dispatch",
+      binding: bindings[0],
+    });
+    expect(sequenceStep(bindings, "g", "x", "normal")).toEqual({
+      action: "none",
+    });
+    expect(sequenceStep(bindings, "", "ctrl+s", "normal")).toEqual({
+      action: "dispatch",
+      binding: bindings[2],
+    });
+  });
+
+  it("expires a pending prefix so a late key reads fresh", () => {
+    expect(isSequenceExpired(1000, 1000 + SEQUENCE_TIMEOUT_MS - 1)).toBe(false);
+    expect(isSequenceExpired(1000, 1000 + SEQUENCE_TIMEOUT_MS)).toBe(true);
   });
 });
 
@@ -257,7 +336,8 @@ describe("validateKeys", () => {
     expect(validateKeys("banana")).toContain("not a key name");
     expect(validateKeys("ctrl+ctrl+k")).toContain("repeats");
     expect(validateKeys("ctrl+")).toContain("empty part");
-    expect(validateKeys("a b c d")).toContain("at most three");
+    expect(validateKeys("a b c d")).toContain("at most 3 chords");
+    expect(validateKeys("a b c")).toBeNull();
   });
 });
 

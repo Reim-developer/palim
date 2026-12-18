@@ -201,6 +201,37 @@ describe("terminalKeyDecision", () => {
     });
   });
 
+  it("supports a three-chord sequence and forgets an expired prefix", () => {
+    const three: KeyBinding[] = [
+      {
+        command: "toggleTerminal",
+        label: "Toggle terminal",
+        keys: "space t t",
+        scope: "normal",
+      },
+    ];
+    expect(terminalKeyDecision(three, "space", "")).toEqual({
+      action: "pending",
+      pending: "space",
+    });
+    expect(terminalKeyDecision(three, "t", "space")).toEqual({
+      action: "pending",
+      pending: "space t",
+    });
+    expect(terminalKeyDecision(three, "t", "space t")).toEqual({
+      action: "dispatch",
+      command: "toggleTerminal",
+    });
+    /* Within the timeout an unknown completion is swallowed;
+     * after expiry Ctrl+C belongs to the shell again. */
+    expect(terminalKeyDecision(three, "ctrl+c", "space")).toEqual({
+      action: "swallow",
+    });
+    expect(terminalKeyDecision(three, "ctrl+c", "space", true)).toEqual({
+      action: "pass",
+    });
+  });
+
   it("supports a sequence rebound in normal scope", () => {
     expect(terminalKeyDecision(bindings, "space", "")).toEqual({
       action: "pending",

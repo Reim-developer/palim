@@ -11,7 +11,7 @@
  * so the hostile cases (exit twice, close the active tab,
  * huge paste, a rebound sequence) are unit-testable. */
 
-import { findBinding } from "@palim/keybindings";
+import { TERMINAL_COMMANDS, sequenceStep } from "@palim/keybindings";
 import type { CommandId, KeyBinding } from "@palim/keybindings";
 
 export type TerminalStatus = "starting" | "running" | "exited" | "error";
@@ -305,42 +305,34 @@ export type TerminalKeyDecision =
   | { action: "swallow" }
   | { action: "pass" };
 
-const TERMINAL_COMMANDS: ReadonlySet<CommandId> = new Set([
-  "toggleTerminal",
-  "newTerminal",
-]);
-
 /** What a chord inside the terminal means. Only the toggle and
  * new-terminal commands are intercepted; everything else
  * belongs to the shell. Both commands work however they are
- * rebound: a single chord, a sequence (the prefix chord is
- * held, the completion dispatches, an unknown completion is
- * swallowed rather than typed into the shell), and either
- * binding scope, because terminal focus is its own surface. */
+ * rebound: a single chord, a sequence of up to three chords
+ * (each prefix chord is held, the completion dispatches, an
+ * unknown completion is swallowed rather than typed into the
+ * shell), and either binding scope, because terminal focus is
+ * its own surface. An expired pending prefix is forgotten
+ * first, so the chord is read fresh: a late Ctrl+C still
+ * interrupts the shell. */
 export function terminalKeyDecision(
   bindings: readonly KeyBinding[],
   chord: string,
   pending: string,
+  pendingExpired = false,
 ): TerminalKeyDecision {
   if (!chord) return { action: "pass" };
-  if (pending) {
-    const binding = findBinding(bindings, `${pending} ${chord}`, "normal");
-    if (binding && TERMINAL_COMMANDS.has(binding.command)) {
-      return { action: "dispatch", command: binding.command };
-    }
-    return { action: "swallow" };
-  }
-  const binding = findBinding(bindings, chord, "normal");
-  if (binding && TERMINAL_COMMANDS.has(binding.command)) {
-    return { action: "dispatch", command: binding.command };
-  }
-  const isPrefix = bindings.some(
-    (entry) =>
-      TERMINAL_COMMANDS.has(entry.command) &&
-      entry.keys.startsWith(`${chord} `),
+  const livePending = pendingExpired ? "" : pending;
+  const step = sequenceStep(bindings, livePending, chord, "normal", (binding) =>
+    TERMINAL_COMMANDS.has(binding.command),
   );
-  if (isPrefix) return { action: "pending", pending: chord };
-  return { action: "pass" };
+  if (step.action === "dispatch") {
+    return { action: "dispatch", command: step.binding.command };
+  }
+  if (step.action === "pending") {
+    return { action: "pending", pending: step.pending };
+  }
+  return livePending ? { action: "swallow" } : { action: "pass" };
 }
 
 /* Strata theme for the terminal emulator: warm ink on the

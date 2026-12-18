@@ -127,6 +127,46 @@ describe("parseSettings", () => {
     ).toBe("ctrl+o");
   });
 
+  it("warns accurately on shadowed and cross-scope bindings", () => {
+    const shadowed = parseSettings(`{
+      "keyBindings": [
+        { "command": "moveLeft", "keys": "g" },
+        { "command": "goTop", "keys": "g g" },
+        { "command": "save", "keys": "ctrl+s", "scope": "normal" },
+        { "command": "saveAs", "keys": "ctrl+s" },
+      ],
+    }`);
+    const messages = shadowed.diagnostics.map((d) => d.message);
+    expect(messages).toContain(
+      '"g" for "moveLeft" is shadowed by "g g" for "goTop" in normal scope; the shorter binding never fires there',
+    );
+    /* save is normal here and saveAs global by default: they
+     * overlap only in Normal mode. */
+    expect(messages).toContain(
+      '"ctrl+s" is also bound to "save" in normal scope',
+    );
+    const reversed = parseSettings(`{
+      "keyBindings": [
+        { "command": "goTop", "keys": "g g" },
+        { "command": "moveLeft", "keys": "g" },
+      ],
+    }`);
+    expect(reversed.diagnostics.map((d) => d.message)).toContain(
+      '"g" for "moveLeft" is shadowed by "g g" for "goTop" in normal scope; the shorter binding never fires there',
+    );
+    /* A superseded duplicate raises no false conflict. */
+    const superseded = parseSettings(`{
+      "keyBindings": [
+        { "command": "palette", "keys": "ctrl+k" },
+        { "command": "palette", "keys": "ctrl+p" },
+        { "command": "save", "keys": "ctrl+k" },
+      ],
+    }`);
+    expect(
+      superseded.diagnostics.some((d) => d.message.includes("also bound")),
+    ).toBe(false);
+  });
+
   it("reports syntax errors with a position and no entries", () => {
     const parsed = parseSettings('{ "keyBindings": [ }');
     expect(parsed.validSyntax).toBe(false);
