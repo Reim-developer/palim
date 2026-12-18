@@ -31,6 +31,7 @@ pub(super) struct LeaderIdentity {
 
 #[cfg(unix)]
 impl LeaderIdentity {
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::missing_const_for_fn))]
     pub(super) fn record(pid: u32) -> Self {
         Self {
             pid,
