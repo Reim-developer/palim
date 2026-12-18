@@ -58,14 +58,14 @@ enum Session {
 }
 
 impl Session {
-    fn kind(&self) -> &'static str {
+    const fn kind(&self) -> &'static str {
         match self {
             Self::SqliteViewer(_) | Self::SqliteWritable(_) => "sqlite",
             Self::Postgres(_) => "postgres",
         }
     }
 
-    fn writable(&self) -> bool {
+    const fn writable(&self) -> bool {
         match self {
             Self::SqliteViewer(_) => false,
             Self::SqliteWritable(_) => true,
@@ -73,7 +73,7 @@ impl Session {
         }
     }
 
-    fn in_transaction(&self) -> bool {
+    const fn in_transaction(&self) -> bool {
         match self {
             Self::SqliteViewer(_) => false,
             Self::SqliteWritable(session) => session.in_transaction(),

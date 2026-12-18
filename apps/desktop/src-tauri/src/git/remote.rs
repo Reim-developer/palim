@@ -237,7 +237,7 @@ pub fn push(
         None => repository
             .head()
             .ok()
-            .filter(|head| head.is_branch())
+            .filter(git2::Reference::is_branch)
             .and_then(|head| head.shorthand().ok().map(str::to_owned))
             .ok_or_else(|| "No current branch to push".to_owned())?,
     };

@@ -80,10 +80,10 @@ impl PluginState {
             .by_id
             .get(&id)
             .ok_or_else(|| format!("plugin {id} is not installed"))?;
-        entry
-            .plugin
-            .clone()
-            .ok_or_else(|| format!("plugin {} is disabled", entry.summary.name))
+        let plugin = entry.plugin.clone();
+        let name = entry.summary.name.clone();
+        drop(registry);
+        plugin.ok_or_else(|| format!("plugin {name} is disabled"))
     }
 }
 
@@ -328,13 +328,17 @@ pub async fn plugin_enable(
                 .get(&id)
                 .ok_or_else(|| format!("plugin {id} is not installed"))?;
             if entry.plugin.is_some() {
-                return Ok(entry.summary.clone());
+                let summary = entry.summary.clone();
+                drop(registry);
+                return Ok(summary);
             }
-            (
+            let found = (
                 entry.directory.clone(),
                 entry.granted.clone(),
                 entry.summary.name.clone(),
-            )
+            );
+            drop(registry);
+            found
         };
         let (root, manifest) = read_manifest(&directory)?;
         if manifest.name != name {
@@ -351,7 +355,9 @@ pub async fn plugin_enable(
             .ok_or_else(|| format!("plugin {id} is not installed"))?;
         entry.summary = summary(id, &directory, &granted, &plugin);
         entry.plugin = Some(Arc::new(Mutex::new(plugin)));
-        Ok(entry.summary.clone())
+        let summary = entry.summary.clone();
+        drop(registry);
+        Ok(summary)
     })
     .await
 }
@@ -376,7 +382,9 @@ pub async fn plugin_disable(
                 .get_mut(&id)
                 .ok_or_else(|| format!("plugin {id} is not installed"))?;
             entry.summary.enabled = false;
-            entry.plugin.take()
+            let plugin = entry.plugin.take();
+            drop(registry);
+            plugin
         };
         if let Some(plugin) = plugin {
             let _guard = plugin

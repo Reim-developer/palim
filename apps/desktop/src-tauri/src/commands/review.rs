@@ -253,6 +253,7 @@ fn document_text(editor: &EditorState, document_id: u64) -> Result<(String, Stri
         .table()
         .text()
         .map_err(|error| error.to_string())?;
+    drop(documents);
     Ok((name, text))
 }
 
@@ -296,9 +297,9 @@ fn start_merge(
         "block" => MergeUnit::Block,
         other => return Err(format!("unknown merge unit {other:?}")),
     };
-    let (document_name, ours_text) = document_text(&editor, document_id)?;
-    let base_text = read_capped_text(&base_path)?;
-    let theirs_text = read_capped_text(&theirs_path)?;
+    let (document_name, ours_text) = document_text(editor, document_id)?;
+    let base_text = read_capped_text(base_path)?;
+    let theirs_text = read_capped_text(theirs_path)?;
     let outcome = merge3(
         &base_text,
         &ours_text,
@@ -319,13 +320,14 @@ fn start_merge(
     let session = MergeSession {
         document_id,
         document_name,
-        base_name: file_name(&base_path),
-        theirs_name: file_name(&theirs_path),
+        base_name: file_name(base_path),
+        theirs_name: file_name(theirs_path),
         ours_text,
         outcome,
     };
     let dto = session_dto(id, &session);
     registry.merges.insert(id, session);
+    drop(registry);
     Ok(dto)
 }
 
@@ -372,21 +374,23 @@ fn apply_merge(
             .merges
             .get(&session_id)
             .ok_or_else(|| format!("merge session {session_id} does not exist"))?;
-        MergeSession {
+        let session = MergeSession {
             document_id: stored.document_id,
             document_name: stored.document_name.clone(),
             base_name: stored.base_name.clone(),
             theirs_name: stored.theirs_name.clone(),
             ours_text: stored.ours_text.clone(),
             outcome: stored.outcome.clone(),
-        }
+        };
+        drop(registry);
+        session
     };
     let resolved = session
         .outcome
         .resolve(&resolutions)
         .map_err(|error| error.to_string())?;
     let changed = resolved != session.ours_text;
-    let mut documents = lock(&editor)?;
+    let mut documents = lock(editor)?;
     let open = documents.get_mut(session.document_id)?;
     ensure_text(open)?;
     if changed {
@@ -594,10 +598,12 @@ fn propose_agent(
         transaction = transaction.with_precondition(hash);
     }
     let document_name = {
-        let mut documents = lock(&editor)?;
+        let mut documents = lock(editor)?;
         let open = documents.get_mut(proposal.document_id)?;
         ensure_text(open)?;
-        open.name()
+        let name = open.name();
+        drop(documents);
+        name
     };
     let stored = AgentProposal {
         document_id: proposal.document_id,
@@ -611,8 +617,9 @@ fn propose_agent(
     }
     registry.next_id += 1;
     let id = registry.next_id;
-    let dto = proposal_dto(id, &stored, &editor);
+    let dto = proposal_dto(id, &stored, editor);
     registry.proposals.insert(id, stored);
+    drop(registry);
     Ok(dto)
 }
 
@@ -641,22 +648,26 @@ fn apply_agent(
             .proposals
             .get(&proposal_id)
             .ok_or_else(|| format!("proposal {proposal_id} does not exist"))?;
-        AgentProposal {
+        let proposal = AgentProposal {
             document_id: stored.document_id,
             document_name: stored.document_name.clone(),
             title: stored.title.clone(),
             transaction: stored.transaction.clone(),
-        }
+        };
+        drop(registry);
+        proposal
     };
     let (applied, document_stats) = {
-        let mut documents = lock(&editor)?;
+        let mut documents = lock(editor)?;
         let open = documents.get_mut(proposal.document_id)?;
         ensure_text(open)?;
         let applied = open
             .document
             .apply_verified(&proposal.transaction)
             .map_err(|error| error.to_string())?;
-        (applied, stats(proposal.document_id, open))
+        let document_stats = stats(proposal.document_id, open);
+        drop(documents);
+        (applied, document_stats)
     };
     let mut registry = state.registry()?;
     registry.proposals.remove(&proposal_id);
@@ -670,6 +681,7 @@ fn apply_agent(
     };
     let dto = applied_dto(id, &record);
     registry.applied.insert(id, record);
+    drop(registry);
     Ok(AgentApplyDto {
         stats: document_stats,
         applied: dto,
@@ -719,22 +731,26 @@ fn rollback_agent(
             .applied
             .get(&applied_id)
             .ok_or_else(|| format!("applied record {applied_id} does not exist"))?;
-        (
+        let found = (
             record.document_id,
             record.document_name.clone(),
             record.title.clone(),
             record.applied.clone(),
-        )
+        );
+        drop(registry);
+        found
     };
     let (rolled_back, document_stats) = {
-        let mut documents = lock(&editor)?;
+        let mut documents = lock(editor)?;
         let open = documents.get_mut(document_id)?;
         ensure_text(open)?;
         let rolled_back = open
             .document
             .rollback_verified(&applied)
             .map_err(|error| error.to_string())?;
-        (rolled_back, stats(document_id, open))
+        let document_stats = stats(document_id, open);
+        drop(documents);
+        (rolled_back, document_stats)
     };
     let mut registry = state.registry()?;
     registry.applied.remove(&applied_id);
@@ -748,6 +764,7 @@ fn rollback_agent(
     };
     let dto = applied_dto(id, &record);
     registry.applied.insert(id, record);
+    drop(registry);
     Ok(AgentApplyDto {
         stats: document_stats,
         applied: dto,
@@ -808,7 +825,9 @@ mod tests {
     fn document_text(editor: &EditorState, id: u64) -> String {
         let mut documents = lock(editor).unwrap();
         let open = documents.get_mut(id).unwrap();
-        open.document.table().text().unwrap()
+        let text = open.document.table().text().unwrap();
+        drop(documents);
+        text
     }
 
     fn scratch_file(tag: &str, text: &str) -> String {

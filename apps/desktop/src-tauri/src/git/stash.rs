@@ -4,7 +4,7 @@
 //! files and the index are included; nothing is stashed as
 //! a side effect of another action. Popping applies one
 //! named entry and drops it only when the apply succeeds,
-//! which is libgit2's stash_pop contract.
+//! which is libgit2's `stash_pop` contract.
 
 use std::path::Path;
 
