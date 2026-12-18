@@ -172,11 +172,18 @@
   acknowledgement flow control. Closing a tab or exiting the
   application terminates the shell's session on Linux
   (verified against the leader's start time, so a reused pid
-  is never signalled) and its job object on Windows, where a
-  session that cannot join a job object does not start; on
-  other Unix platforms it terminates the shell's process
-  group while the shell runs, and a `setsid` daemon escapes
-  cleanup on Unix. Signal exits name the signal, and only
+  is never signalled, and nothing is signalled when identity
+  cannot be verified) and its job object on Windows, where a
+  session that cannot join a job object does not start and a
+  grandchild spawned before the shell joins the job can
+  escape it; on other Unix platforms it terminates the
+  shell's process group while the shell runs, and a
+  `setsid` daemon escapes cleanup on Unix. Quitting within
+  the termination grace period finishes pending
+  terminations, dropped or expired early output is
+  acknowledged when its tab appears instead of stalling
+  delivery, and a lone modifier does not cancel a pending
+  key sequence. Signal exits name the signal, and only
   http, https, and mailto links open. Where no desktop
   backend exists, the panel states that the terminal is
   available in the desktop app and never simulates a shell.

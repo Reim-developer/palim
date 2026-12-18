@@ -61,11 +61,15 @@ unsaved state.
   Empty selects the user's shell on Unix and PowerShell on
   Windows. Input and output are flow-controlled with bounded
   queues and acknowledgements. Closing a tab terminates the
-  shell's session on Linux and its job object on Windows
-  (a session that cannot join a job object does not start);
-  on other Unix platforms it terminates the shell's process
-  group while the shell runs, and a program that starts its
-  own session with `setsid` escapes cleanup on Unix.
+  shell's session on Linux, verified by leader start time,
+  and its job object on Windows (a session that cannot join
+  a job object does not start; a grandchild spawned before
+  the shell joins the job, or by a shell that exits
+  instantly, can escape it); on other Unix platforms it
+  terminates the shell's process group while the shell
+  runs, and a program that starts its own session with
+  `setsid` escapes cleanup on Unix. Quitting within the
+  termination grace period finishes pending terminations.
   Scrollback is bounded by `terminal.scrollback` (default
   5000 lines, 100000 across all sessions). Ctrl+Shift+C
   copies the selection and Ctrl+Shift+V pastes; Ctrl+C stays

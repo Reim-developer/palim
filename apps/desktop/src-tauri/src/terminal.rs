@@ -403,7 +403,11 @@ impl SessionShared {
 /// A Windows job object holding the session process tree.
 /// `KILL_ON_JOB_CLOSE` also covers application exit: when this
 /// process dies, the operating system closes the handle and
-/// terminates every process in the job.
+/// terminates every process in the job. The shell is assigned
+/// after it spawns, because the pseudo-terminal API offers no
+/// suspended spawn: a shell that exits instantly, or spawns a
+/// grandchild before assignment completes, can leave that
+/// grandchild outside the job, and it then escapes cleanup.
 #[cfg(windows)]
 struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
 
