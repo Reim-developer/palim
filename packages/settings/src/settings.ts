@@ -18,7 +18,11 @@
  *
  * User settings live in ~/.palim/settings.json, workspace
  * settings in <workspace>/.palim/settings.json, and workspace
- * wins. Validation is built in rather than fetched from a schema
+ * wins, with one exception: terminal.shell and terminal.args
+ * name a program to execute, so only user settings may set
+ * them. A workspace value is ignored with a diagnostic, and
+ * shell and arguments never compose across layers.
+ * Validation is built in rather than fetched from a schema
  * URL, so a typo is underlined the moment it is typed, offline,
  * with a "did you mean" suggestion. The same schema is shipped
  * as settings.schema.json for other editors.
@@ -38,8 +42,13 @@ import {
 import type { BindingScope, CommandId, KeyBinding } from "@palim/keybindings";
 import { applyEdits, modify } from "jsonc-parser";
 import { distance } from "fastest-levenshtein";
-import { findProperty, makeDiagnostic, parseJsonc } from "./jsonc";
-import type { Diagnostic, JsonNode, JsonProperty } from "./jsonc";
+import { diagnosticFactory, findProperty, parseJsonc } from "./jsonc";
+import type {
+  Diagnostic,
+  DiagnosticFactory,
+  JsonNode,
+  JsonProperty,
+} from "./jsonc";
 
 export type SettingsScope = "user" | "workspace";
 
@@ -49,13 +58,15 @@ export interface EditorSettings {
 }
 
 export interface TerminalSettings {
-  /** Shell program to run, exactly as written. Empty selects
-   * the platform default: the user's shell on Unix,
-   * PowerShell on Windows. */
+  /** Shell program to run, exactly as written. User settings
+   * only; a workspace value is ignored. Empty selects the
+   * platform default: the user's shell on Unix, PowerShell
+   * on Windows. */
   shell: string;
-  /** Arguments passed to the shell, exactly as written. No
-   * flags are added implicitly; a login shell is requested
-   * explicitly, for example ["-l"]. */
+  /** Arguments passed to the shell, exactly as written. User
+   * settings only; a workspace value is ignored. No flags are
+   * added implicitly; a login shell is requested explicitly,
+   * for example ["-l"]. */
   args: string[];
   /** Lines of terminal scrollback kept per session. */
   scrollback: number;
@@ -106,11 +117,14 @@ export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
 
 /** Bounds the terminal settings validation enforces. The shell
  * argument bounds match the desktop backend, which refuses
- * more rather than truncating. */
+ * more rather than truncating. Text length is measured in
+ * UTF-8 bytes, as the backend measures it. */
 export const TERMINAL_LIMITS = {
   maxArgs: 32,
-  maxTextLength: 4096,
+  maxTextBytes: 4096,
   maxScrollback: 100000,
+  /** Scrollback lines kept across all terminal sessions. */
+  maxTotalScrollback: 100000,
 } as const;
 
 export const SETTINGS_TEMPLATE = `{
@@ -121,8 +135,8 @@ export const SETTINGS_TEMPLATE = `{
         "insertSpaces": true,
     },
     "terminal": {
-        // "shell": "/bin/zsh",
-        // "args": ["-l"],
+        // User settings only: "shell": "/bin/zsh", "args": ["-l"],
+        // A workspace shell or args value is ignored.
         "scrollback": 5000,
     },
     "keyBindings": [
@@ -143,16 +157,21 @@ const SCOPES = ["global", "normal"] as const;
 
 /** The closest known spelling, when one is plausibly intended. */
 export function suggest(value: string, known: readonly string[]): string | undefined {
+  /* Known spellings are short; a very long unknown value has no
+   * plausible suggestion and must not cost a quadratic edit
+   * distance against every candidate. */
+  if (value.length > 64) return undefined;
   let best: string | undefined;
   let bestDistance = Number.POSITIVE_INFINITY;
+  const threshold = Math.max(1, Math.floor(value.length / 3));
   for (const candidate of known) {
+    if (Math.abs(candidate.length - value.length) > threshold) continue;
     const candidateDistance = distance(value.toLowerCase(), candidate.toLowerCase());
     if (candidateDistance < bestDistance) {
       bestDistance = candidateDistance;
       best = candidate;
     }
   }
-  const threshold = Math.max(1, Math.floor(value.length / 3));
   return bestDistance <= threshold ? best : undefined;
 }
 
@@ -171,15 +190,14 @@ function kindName(node: JsonNode): string {
 }
 
 function validateEditor(
-  text: string,
+  make: DiagnosticFactory,
   node: JsonNode,
   diagnostics: Diagnostic[],
 ): Partial<EditorSettings> {
   const editor: Partial<EditorSettings> = {};
   if (node.kind !== "object" || !node.properties) {
     diagnostics.push(
-      makeDiagnostic(
-        text,
+      make(
         "error",
         `"editor" must be an object, not ${kindName(node)}`,
         node.start,
@@ -199,8 +217,7 @@ function validateEditor(
           (value.value as number) > 16
         ) {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               `"tabSize" must be an integer from 1 to 16`,
               value.start,
@@ -215,8 +232,7 @@ function validateEditor(
       case "insertSpaces": {
         if (value.kind !== "boolean") {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               `"insertSpaces" must be true or false`,
               value.start,
@@ -231,8 +247,7 @@ function validateEditor(
       default: {
         const suggestion = suggest(property.key, EDITOR_FIELDS);
         diagnostics.push(
-          makeDiagnostic(
-            text,
+          make(
             "error",
             typoMessage("editor setting", property.key, suggestion),
             property.keyStart,
@@ -248,27 +263,37 @@ function validateEditor(
 
 /** Why a configured shell program or argument is unusable, or
  * null when it is usable. Existence is checked when the
- * terminal starts, where the error can name the path. */
-function shellTextProblem(what: string, value: string): string | null {
-  if (value.length > TERMINAL_LIMITS.maxTextLength) {
+ * terminal starts, where the error can name the path. Length
+ * is UTF-8 bytes, matching the backend bound exactly. The
+ * program is never trimmed: surrounding whitespace is an
+ * error, not silently removed. Arguments keep their spaces. */
+function shellTextProblem(
+  what: string,
+  value: string,
+  isProgram = false,
+): string | null {
+  if (new TextEncoder().encode(value).length > TERMINAL_LIMITS.maxTextBytes) {
     return `"${what}" is too long`;
   }
   if (value.includes("\0")) {
     return `"${what}" must not contain a null character`;
   }
+  if (isProgram && value !== value.trim()) {
+    return `"${what}" must not have leading or trailing whitespace`;
+  }
   return null;
 }
 
 function validateTerminal(
-  text: string,
+  make: DiagnosticFactory,
+  scope: SettingsScope,
   node: JsonNode,
   diagnostics: Diagnostic[],
 ): Partial<TerminalSettings> {
   const terminal: Partial<TerminalSettings> = {};
   if (node.kind !== "object" || !node.properties) {
     diagnostics.push(
-      makeDiagnostic(
-        text,
+      make(
         "error",
         `"terminal" must be an object, not ${kindName(node)}`,
         node.start,
@@ -281,10 +306,20 @@ function validateTerminal(
     const value = property.value;
     switch (property.key) {
       case "shell": {
+        if (scope === "workspace") {
+          diagnostics.push(
+            make(
+              "error",
+              '"terminal.shell" can only be set in user settings; the workspace value is ignored',
+              property.keyStart,
+              value.end,
+            ),
+          );
+          break;
+        }
         if (value.kind !== "string") {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               '"shell" must be a string path, or "" for the default shell',
               value.start,
@@ -293,10 +328,10 @@ function validateTerminal(
           );
           break;
         }
-        const problem = shellTextProblem("shell", value.value as string);
+        const problem = shellTextProblem("shell", value.value as string, true);
         if (problem) {
           diagnostics.push(
-            makeDiagnostic(text, "error", problem, value.start, value.end),
+            make("error", problem, value.start, value.end),
           );
         } else {
           terminal.shell = value.value as string;
@@ -304,10 +339,20 @@ function validateTerminal(
         break;
       }
       case "args": {
+        if (scope === "workspace") {
+          diagnostics.push(
+            make(
+              "error",
+              '"terminal.args" can only be set in user settings; the workspace value is ignored',
+              property.keyStart,
+              value.end,
+            ),
+          );
+          break;
+        }
         if (value.kind !== "array" || !value.items) {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               '"args" must be an array of strings',
               value.start,
@@ -318,8 +363,7 @@ function validateTerminal(
         }
         if (value.items.length > TERMINAL_LIMITS.maxArgs) {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               `"args" takes at most ${TERMINAL_LIMITS.maxArgs} arguments`,
               value.start,
@@ -333,8 +377,7 @@ function validateTerminal(
         for (const item of value.items) {
           if (item.kind !== "string") {
             diagnostics.push(
-              makeDiagnostic(
-                text,
+              make(
                 "error",
                 "Each shell argument must be a string",
                 item.start,
@@ -347,7 +390,7 @@ function validateTerminal(
           const problem = shellTextProblem("args", item.value as string);
           if (problem) {
             diagnostics.push(
-              makeDiagnostic(text, "error", problem, item.start, item.end),
+              make("error", problem, item.start, item.end),
             );
             usable = false;
             continue;
@@ -365,8 +408,7 @@ function validateTerminal(
           (value.value as number) > TERMINAL_LIMITS.maxScrollback
         ) {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               `"scrollback" must be an integer from 0 to ${TERMINAL_LIMITS.maxScrollback}`,
               value.start,
@@ -381,8 +423,7 @@ function validateTerminal(
       default: {
         const suggestion = suggest(property.key, TERMINAL_FIELDS);
         diagnostics.push(
-          makeDiagnostic(
-            text,
+          make(
             "error",
             typoMessage("terminal setting", property.key, suggestion),
             property.keyStart,
@@ -397,15 +438,14 @@ function validateTerminal(
 }
 
 function validateKeyBindings(
-  text: string,
+  make: DiagnosticFactory,
   node: JsonNode,
   diagnostics: Diagnostic[],
 ): SettingsKeyBinding[] {
   const bindings: SettingsKeyBinding[] = [];
   if (node.kind !== "array" || !node.items) {
     diagnostics.push(
-      makeDiagnostic(
-        text,
+      make(
         "error",
         `"keyBindings" must be an array, not ${kindName(node)}`,
         node.start,
@@ -419,8 +459,7 @@ function validateKeyBindings(
   for (const item of node.items) {
     if (item.kind !== "object" || !item.properties) {
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "error",
           `A key binding must be an object like { "command": "palette", "keys": "ctrl+k" }`,
           item.start,
@@ -433,8 +472,7 @@ function validateKeyBindings(
       if (!(BINDING_FIELDS as readonly string[]).includes(property.key)) {
         const suggestion = suggest(property.key, BINDING_FIELDS);
         diagnostics.push(
-          makeDiagnostic(
-            text,
+          make(
             "error",
             typoMessage("key binding field", property.key, suggestion),
             property.keyStart,
@@ -450,8 +488,7 @@ function validateKeyBindings(
     if (!commandNode || !keysNode) {
       const missing = !commandNode ? "command" : "keys";
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "error",
           `A key binding needs both "command" and "keys"; "${missing}" is missing`,
           item.start,
@@ -462,8 +499,7 @@ function validateKeyBindings(
     }
     if (commandNode.kind !== "string") {
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "error",
           `"command" must be a string`,
           commandNode.start,
@@ -476,8 +512,7 @@ function validateKeyBindings(
     if (!(COMMAND_IDS as readonly string[]).includes(command)) {
       const suggestion = suggest(command, COMMAND_IDS);
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "error",
           typoMessage("command", command, suggestion),
           commandNode.start,
@@ -489,8 +524,7 @@ function validateKeyBindings(
     }
     if (keysNode.kind !== "string") {
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "error",
           `"keys" must be a string like "ctrl+k" or "space e"`,
           keysNode.start,
@@ -503,8 +537,7 @@ function validateKeyBindings(
     const keysProblem = validateKeys(rawKeys);
     if (keysProblem) {
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "error",
           `Invalid keys "${rawKeys}": ${keysProblem}`,
           keysNode.start,
@@ -522,8 +555,7 @@ function validateKeyBindings(
         const raw = scopeNode.kind === "string" ? (scopeNode.value as string) : "";
         const suggestion = raw ? suggest(raw, SCOPES) : undefined;
         diagnostics.push(
-          makeDiagnostic(
-            text,
+          make(
             "error",
             suggestion
               ? `Unknown scope "${raw}". Did you mean "${suggestion}"?`
@@ -541,8 +573,7 @@ function validateKeyBindings(
     const keys = normalizeKeys(rawKeys);
     if (seenCommands.has(id)) {
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "warning",
           `Duplicate binding for "${id}"; the later entry wins`,
           item.start,
@@ -557,8 +588,7 @@ function validateKeyBindings(
     const other = seenKeys.get(conflictKey);
     if (other && other !== id && keys !== "escape") {
       diagnostics.push(
-        makeDiagnostic(
-          text,
+        make(
           "warning",
           `"${keys}" is also bound to "${other}" in ${effectiveScope} scope`,
           keysNode.start,
@@ -578,9 +608,14 @@ function validateKeyBindings(
  * Parses and validates one settings document. Valid entries are
  * returned even when siblings have errors, so one typo does not
  * disable the rest of the file. A syntax error returns no entries
- * and `validSyntax: false`.
+ * and `validSyntax: false`. The scope decides whether
+ * terminal.shell and terminal.args may take effect: user only.
  */
-export function parseSettings(text: string): ParsedSettings {
+export function parseSettings(
+  text: string,
+  scope: SettingsScope = "user",
+): ParsedSettings {
+  const make = diagnosticFactory(text);
   const { root, diagnostics } = parseJsonc(text);
   if (!root) {
     return {
@@ -593,8 +628,7 @@ export function parseSettings(text: string): ParsedSettings {
   }
   if (root.kind !== "object" || !root.properties) {
     diagnostics.push(
-      makeDiagnostic(
-        text,
+      make(
         "error",
         `Settings must be an object, not ${kindName(root)}`,
         root.start,
@@ -611,8 +645,7 @@ export function parseSettings(text: string): ParsedSettings {
       case "$schema": {
         if (property.value.kind !== "string") {
           diagnostics.push(
-            makeDiagnostic(
-              text,
+            make(
               "error",
               `"$schema" must be a string`,
               property.value.start,
@@ -623,19 +656,18 @@ export function parseSettings(text: string): ParsedSettings {
         break;
       }
       case "editor":
-        editor = validateEditor(text, property.value, diagnostics);
+        editor = validateEditor(make, property.value, diagnostics);
         break;
       case "terminal":
-        terminal = validateTerminal(text, property.value, diagnostics);
+        terminal = validateTerminal(make, scope, property.value, diagnostics);
         break;
       case "keyBindings":
-        keyBindings = validateKeyBindings(text, property.value, diagnostics);
+        keyBindings = validateKeyBindings(make, property.value, diagnostics);
         break;
       default: {
         const suggestion = suggest(property.key, ROOT_FIELDS);
         diagnostics.push(
-          makeDiagnostic(
-            text,
+          make(
             "error",
             typoMessage("setting", property.key, suggestion),
             property.keyStart,
@@ -657,7 +689,10 @@ export function parseSettings(text: string): ParsedSettings {
 /**
  * Merges layers in order over the defaults: later layers win.
  * The app passes user then workspace, so workspace overrides
- * user, and both override the built-in defaults. Key bindings
+ * user, and both override the built-in defaults, except
+ * terminal.shell and terminal.args: a workspace layer never
+ * supplies them, so a program and its arguments cannot compose
+ * across layers. Key bindings
  * override per command; commands no layer mentions keep their
  * default keys. Sources record which layer each value came from,
  * for the Settings UI provenance labels.
@@ -692,11 +727,11 @@ export function mergeSettings(layers: readonly SettingsLayer[]): EffectiveSettin
       editor.insertSpaces = layer.settings.editor.insertSpaces;
       editorSources.insertSpaces = layer.source;
     }
-    if (layer.settings.terminal.shell !== undefined) {
+    if (layer.source !== "workspace" && layer.settings.terminal.shell !== undefined) {
       terminal.shell = layer.settings.terminal.shell;
       terminalSources.shell = layer.source;
     }
-    if (layer.settings.terminal.args !== undefined) {
+    if (layer.source !== "workspace" && layer.settings.terminal.args !== undefined) {
       terminal.args = [...layer.settings.terminal.args];
       terminalSources.args = layer.source;
     }
@@ -899,25 +934,26 @@ export const SETTINGS_SCHEMA = {
       properties: {
         shell: {
           type: "string",
-          maxLength: TERMINAL_LIMITS.maxTextLength,
+          maxLength: TERMINAL_LIMITS.maxTextBytes,
           default: DEFAULT_TERMINAL_SETTINGS.shell,
           description:
-            "Shell program to run, exactly as written. Empty selects the platform default: the user shell on Unix, PowerShell on Windows.",
+            "Shell program to run, exactly as written. User settings only; a workspace value is ignored. At most 4096 UTF-8 bytes, with no leading or trailing whitespace. Empty selects the platform default: the user shell on Unix, PowerShell on Windows.",
         },
         args: {
           type: "array",
           maxItems: TERMINAL_LIMITS.maxArgs,
-          items: { type: "string", maxLength: TERMINAL_LIMITS.maxTextLength },
+          items: { type: "string", maxLength: TERMINAL_LIMITS.maxTextBytes },
           default: [],
           description:
-            'Arguments passed to the shell, exactly as written. No flags are added implicitly; request a login shell explicitly, for example ["-l"].',
+            'Arguments passed to the shell, exactly as written. User settings only; a workspace value is ignored. Each argument is at most 4096 UTF-8 bytes. No flags are added implicitly; request a login shell explicitly, for example ["-l"].',
         },
         scrollback: {
           type: "integer",
           minimum: 0,
           maximum: TERMINAL_LIMITS.maxScrollback,
           default: DEFAULT_TERMINAL_SETTINGS.scrollback,
-          description: "Lines of terminal scrollback kept per session.",
+          description:
+            "Lines of terminal scrollback kept per session, within a total of 100000 lines across all sessions.",
         },
       },
     },

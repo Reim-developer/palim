@@ -35,7 +35,8 @@ import { editor } from "@/state/editor.svelte";
  *
  * User settings live in ~/.palim/settings.json, workspace
  * settings in <workspace>/.palim/settings.json, and workspace
- * overrides user. The Settings UI and the settings documents
+ * overrides user, except terminal.shell and terminal.args,
+ * which only user settings may set. The Settings UI and the settings documents
  * themselves are two views of the same text: editing the JSON
  * applies live (valid entries apply even beside a typo, a syntax
  * error keeps the last valid layer), and changing a binding in
@@ -73,7 +74,29 @@ function scopeState(
   exists: boolean,
   recovered = false,
 ): SettingsScopeState {
-  const parsed = parseSettings(text);
+  /* Parsing runs in a document-change listener: it must never
+   * throw back into the editor, whatever the text contains. */
+  let parsed: ParsedSettings;
+  try {
+    parsed = parseSettings(text, scope);
+  } catch {
+    parsed = {
+      ...emptyParsed(),
+      validSyntax: false,
+      diagnostics: [
+        {
+          severity: "error",
+          message: "Settings could not be parsed",
+          start: 0,
+          end: 1,
+          line: 0,
+          column: 0,
+          endLine: 0,
+          endColumn: 1,
+        },
+      ],
+    };
+  }
   return {
     scope,
     path,
@@ -360,11 +383,16 @@ export class SettingsStore {
     value: TerminalSettings[K],
   ): Promise<boolean> {
     const target = this.selectedScope;
-    return this.#enqueue(() =>
-      this.#writeScope(target, (text) =>
+    return this.#enqueue(async () => {
+      if (target === "workspace" && (key === "shell" || key === "args")) {
+        throw new Error(
+          `"terminal.${key}" can only be set in user settings`,
+        );
+      }
+      await this.#writeScope(target, (text) =>
         setTerminalSettingInText(text, key, value),
-      ),
-    );
+      );
+    });
   }
 
   setEditorSetting<K extends keyof EditorSettings>(

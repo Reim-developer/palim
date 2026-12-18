@@ -14,9 +14,17 @@
  * single values for the Settings UI without dropping comments.
  */
 
-export { findProperty, makeDiagnostic, parseJsonc, positionAt } from "./jsonc";
+export {
+  MAX_SETTINGS_DEPTH,
+  diagnosticFactory,
+  findProperty,
+  makeDiagnostic,
+  parseJsonc,
+  positionAt,
+} from "./jsonc";
 export type {
   Diagnostic,
+  DiagnosticFactory,
   DiagnosticSeverity,
   JsonKind,
   JsonNode,

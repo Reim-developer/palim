@@ -6,6 +6,7 @@
    */
   import { eventToKeys, formatKeys, isSequence } from "@palim/keybindings";
   import type { BindingScope, CommandId } from "@palim/keybindings";
+  import { TERMINAL_LIMITS } from "@palim/settings";
   import type { SettingsScope } from "@palim/settings";
   import { focusEditor } from "@/lib/dom";
   import { editor } from "@/state/editor.svelte";
@@ -111,6 +112,10 @@
   function overridden(source: string): boolean {
     return settings.selectedScope === "user" && source === "workspace";
   }
+  /* The shell names a program to execute: only the User scope
+   * may set it, so in Workspace scope the control shows the
+   * effective value and its provenance, disabled. */
+  const shellLocked = $derived(settings.selectedScope === "workspace");
   /* The editor diagnostics bar already lists these when the
    * selected document is open; listing them here too would say
    * the same thing twice. */
@@ -245,20 +250,30 @@
     {/if}
     <input
       id="palim-terminal-shell"
-      disabled={!settings.loaded ||
-        overridden(settings.effective.terminalSources.shell)}
-      title={overridden(settings.effective.terminalSources.shell)
-        ? "Workspace value wins; edit the Workspace scope to change it"
+      disabled={!settings.loaded || shellLocked}
+      title={shellLocked
+        ? "Shell can only be changed in User settings"
         : "Shell program for new terminals. Empty uses the default shell."}
       class="settings-text"
       type="text"
       placeholder="Default shell"
       value={settings.effective.terminal.shell}
-      onchange={(event) =>
-        void settings.setTerminalSetting(
-          "shell",
-          event.currentTarget.value.trim(),
-        )}
+      onchange={(event) => {
+        const value = event.currentTarget.value;
+        const bytes = new TextEncoder().encode(value).length;
+        if (value !== value.trim() || bytes > TERMINAL_LIMITS.maxTextBytes) {
+          /* Show the value that is actually in effect, and say
+           * why the typed value was not kept. */
+          event.currentTarget.value = settings.effective.terminal.shell;
+          editor.notify(
+            value !== value.trim()
+              ? "Shell must not have leading or trailing whitespace"
+              : "Shell is too long",
+          );
+          return;
+        }
+        void settings.setTerminalSetting("shell", value);
+      }}
     />
   </div>
   <div class="settings-row">
@@ -280,12 +295,25 @@
       class="settings-number"
       type="number"
       min="0"
-      max="100000"
+      max={TERMINAL_LIMITS.maxScrollback}
       value={settings.effective.terminal.scrollback}
       onchange={(event) => {
         const value = Number(event.currentTarget.value);
-        if (Number.isInteger(value) && value >= 0 && value <= 100000) {
+        if (
+          Number.isInteger(value) &&
+          value >= 0 &&
+          value <= TERMINAL_LIMITS.maxScrollback
+        ) {
           void settings.setTerminalSetting("scrollback", value);
+        } else {
+          /* Never leave an invalid value on screen as if it
+           * were in effect. */
+          event.currentTarget.value = String(
+            settings.effective.terminal.scrollback,
+          );
+          editor.notify(
+            `Scrollback must be an integer from 0 to ${TERMINAL_LIMITS.maxScrollback}`,
+          );
         }
       }}
     />

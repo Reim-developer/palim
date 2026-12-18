@@ -35,7 +35,7 @@
                     "type": "string",
                     "maxLength": 4096,
                     "default": "",
-                    "description": "Shell program to run, exactly as written. Empty selects the platform default: the user shell on Unix, PowerShell on Windows."
+                    "description": "Shell program to run, exactly as written. User settings only; a workspace value is ignored. At most 4096 UTF-8 bytes, with no leading or trailing whitespace. Empty selects the platform default: the user shell on Unix, PowerShell on Windows."
                 },
                 "args": {
                     "type": "array",
@@ -45,14 +45,14 @@
                         "maxLength": 4096
                     },
                     "default": [],
-                    "description": "Arguments passed to the shell, exactly as written. No flags are added implicitly; request a login shell explicitly, for example [\"-l\"]."
+                    "description": "Arguments passed to the shell, exactly as written. User settings only; a workspace value is ignored. Each argument is at most 4096 UTF-8 bytes. No flags are added implicitly; request a login shell explicitly, for example [\"-l\"]."
                 },
                 "scrollback": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 100000,
                     "default": 5000,
-                    "description": "Lines of terminal scrollback kept per session."
+                    "description": "Lines of terminal scrollback kept per session, within a total of 100000 lines across all sessions."
                 }
             }
         },

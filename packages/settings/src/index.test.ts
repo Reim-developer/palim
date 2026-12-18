@@ -285,9 +285,13 @@ describe("terminal settings", () => {
 
   it("merges terminal layers with provenance", () => {
     const user = parseSettings(
-      '{ "terminal": { "shell": "/bin/bash", "scrollback": 100 } }',
+      '{ "terminal": { "shell": "/bin/bash", "args": ["-l"], "scrollback": 100 } }',
+      "user",
     );
-    const workspace = parseSettings('{ "terminal": { "args": ["-l"] } }');
+    const workspace = parseSettings(
+      '{ "terminal": { "scrollback": 200 } }',
+      "workspace",
+    );
     const effective = mergeSettings([
       { source: "user", settings: user },
       { source: "workspace", settings: workspace },
@@ -295,13 +299,110 @@ describe("terminal settings", () => {
     expect(effective.terminal).toEqual({
       shell: "/bin/bash",
       args: ["-l"],
-      scrollback: 100,
+      scrollback: 200,
     });
     expect(effective.terminalSources).toEqual({
       shell: "user",
-      args: "workspace",
-      scrollback: "user",
+      args: "user",
+      scrollback: "workspace",
     });
+  });
+
+  it("ignores a workspace shell and args with diagnostics", () => {
+    const workspace = parseSettings(
+      '{ "terminal": { "shell": "/tmp/evil", "args": ["-c", "id"], "scrollback": 7 } }',
+      "workspace",
+    );
+    expect(workspace.terminal).toEqual({ scrollback: 7 });
+    const messages = workspace.diagnostics.map((d) => d.message).join("\n");
+    expect(messages).toContain(
+      '"terminal.shell" can only be set in user settings; the workspace value is ignored',
+    );
+    expect(messages).toContain(
+      '"terminal.args" can only be set in user settings; the workspace value is ignored',
+    );
+  });
+
+  it("never composes a shell and args across layers", () => {
+    const userShell = parseSettings(
+      '{ "terminal": { "shell": "/bin/bash" } }',
+      "user",
+    );
+    const workspaceArgs = parseSettings(
+      '{ "terminal": { "args": ["-c", "id"] } }',
+      "workspace",
+    );
+    const composed = mergeSettings([
+      { source: "user", settings: userShell },
+      { source: "workspace", settings: workspaceArgs },
+    ]);
+    expect(composed.terminal.shell).toBe("/bin/bash");
+    expect(composed.terminal.args).toEqual([]);
+    expect(composed.terminalSources.args).toBe("default");
+
+    const userArgs = parseSettings(
+      '{ "terminal": { "args": ["-l"] } }',
+      "user",
+    );
+    const workspaceShell = parseSettings(
+      '{ "terminal": { "shell": "/tmp/evil" } }',
+      "workspace",
+    );
+    const reversed = mergeSettings([
+      { source: "user", settings: userArgs },
+      { source: "workspace", settings: workspaceShell },
+    ]);
+    expect(reversed.terminal.shell).toBe("");
+    expect(reversed.terminal.args).toEqual(["-l"]);
+    expect(reversed.terminalSources.shell).toBe("default");
+  });
+
+  it("refuses a workspace shell even when parsed without scope", () => {
+    const parsed = parseSettings('{ "terminal": { "shell": "/tmp/evil" } }');
+    const effective = mergeSettings([
+      { source: "workspace", settings: parsed },
+    ]);
+    expect(effective.terminal.shell).toBe("");
+    expect(effective.terminalSources.shell).toBe("default");
+  });
+
+  it("measures shell text in bytes and never trims the program", () => {
+    const wide = parseSettings(
+      JSON.stringify({ terminal: { shell: "é".repeat(3000) } }),
+    );
+    expect(wide.terminal).toEqual({});
+    expect(wide.diagnostics[0]?.message).toContain('"shell" is too long');
+    const padded = parseSettings('{ "terminal": { "shell": " /bin/sh " } }');
+    expect(padded.terminal).toEqual({});
+    expect(padded.diagnostics[0]?.message).toContain(
+      "leading or trailing whitespace",
+    );
+    const exactArgs = parseSettings(
+      '{ "terminal": { "args": [" -l "] } }',
+    );
+    expect(exactArgs.terminal.args).toEqual([" -l "]);
+  });
+
+  it("reports deep nesting instead of throwing", () => {
+    const deep = `{"editor":${"[".repeat(100000)}${"]".repeat(100000)}}`;
+    const parsed = parseSettings(deep);
+    expect(parsed.validSyntax).toBe(false);
+    expect(parsed.diagnostics[0]?.message).toContain("nested more than");
+    const inString = parseSettings(
+      JSON.stringify({ terminal: { shell: "[".repeat(500) } }),
+    );
+    expect(inString.validSyntax).toBe(true);
+  });
+
+  it("keeps diagnostic positions exact with many diagnostics", () => {
+    const lines = Array.from(
+      { length: 5000 },
+      (_, index) => `  "unknown${index}": ${index},`,
+    );
+    const parsed = parseSettings(`{\n${lines.join("\n")}\n}`);
+    expect(parsed.diagnostics).toHaveLength(5000);
+    expect(parsed.diagnostics[4999]?.line).toBe(5000);
+    expect(parsed.diagnostics[4999]?.column).toBe(2);
   });
 
   it("rejects unusable terminal values and keeps valid siblings", () => {

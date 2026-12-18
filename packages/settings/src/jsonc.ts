@@ -12,7 +12,7 @@
  * Parsing, comment handling, trailing commas, and string
  * escapes are the library's, never reimplemented here. */
 
-import { getNodeValue, parseTree, printParseErrorCode } from "jsonc-parser";
+import { parseTree, printParseErrorCode } from "jsonc-parser";
 import type { Node, ParseError } from "jsonc-parser";
 
 export type DiagnosticSeverity = "error" | "warning" | "info";
@@ -52,21 +52,75 @@ export interface JsoncParse {
   diagnostics: Diagnostic[];
 }
 
+/** Line starts of a document, built once so that producing many
+ * diagnostics stays linear in the document size instead of
+ * rescanning from the start for every diagnostic. */
+function lineStarts(text: string): number[] {
+  const starts = [0];
+  let index = text.indexOf("\n");
+  while (index !== -1) {
+    starts.push(index + 1);
+    index = text.indexOf("\n", index + 1);
+  }
+  return starts;
+}
+
+function positionIn(
+  text: string,
+  starts: readonly number[],
+  offset: number,
+): { line: number; column: number } {
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if ((starts[middle] as number) <= clamped) low = middle;
+    else high = middle - 1;
+  }
+  const lineStart = starts[low] as number;
+  return {
+    line: low,
+    column: Array.from(text.slice(lineStart, clamped)).length,
+  };
+}
+
 /** Line and code-point column of an offset, both zero-based. */
 export function positionAt(
   text: string,
   offset: number,
 ): { line: number; column: number } {
-  const clamped = Math.max(0, Math.min(offset, text.length));
-  let line = 0;
-  let lineStart = 0;
-  for (let index = 0; index < clamped; index += 1) {
-    if (text[index] === "\n") {
-      line += 1;
-      lineStart = index + 1;
-    }
-  }
-  return { line, column: Array.from(text.slice(lineStart, clamped)).length };
+  return positionIn(text, lineStarts(text), offset);
+}
+
+export type DiagnosticFactory = (
+  severity: DiagnosticSeverity,
+  message: string,
+  start: number,
+  end: number,
+  suggestion?: string,
+) => Diagnostic;
+
+/** A diagnostic factory for one document. The line index is
+ * built once; each diagnostic then costs a binary search. */
+export function diagnosticFactory(text: string): DiagnosticFactory {
+  const starts = lineStarts(text);
+  return (severity, message, start, end, suggestion) => {
+    const from = positionIn(text, starts, start);
+    const to = positionIn(text, starts, Math.max(start, end));
+    const diagnostic: Diagnostic = {
+      severity,
+      message,
+      start,
+      end: Math.max(start, end),
+      line: from.line,
+      column: from.column,
+      endLine: to.line,
+      endColumn: to.column,
+    };
+    if (suggestion !== undefined) diagnostic.suggestion = suggestion;
+    return diagnostic;
+  };
 }
 
 export function makeDiagnostic(
@@ -77,20 +131,7 @@ export function makeDiagnostic(
   end: number,
   suggestion?: string,
 ): Diagnostic {
-  const from = positionAt(text, start);
-  const to = positionAt(text, Math.max(start, end));
-  const diagnostic: Diagnostic = {
-    severity,
-    message,
-    start,
-    end: Math.max(start, end),
-    line: from.line,
-    column: from.column,
-    endLine: to.line,
-    endColumn: to.column,
-  };
-  if (suggestion !== undefined) diagnostic.suggestion = suggestion;
-  return diagnostic;
+  return diagnosticFactory(text)(severity, message, start, end, suggestion);
 }
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -112,83 +153,184 @@ const ERROR_MESSAGES: Record<string, string> = {
   InvalidCharacter: "Unexpected character",
 };
 
-function convert(node: Node): JsonNode {
-  const start = node.offset;
-  const end = node.offset + node.length;
-  if (node.type === "object") {
-    const properties: JsonProperty[] = [];
-    for (const property of node.children ?? []) {
-      const [keyNode, valueNode] = property.children ?? [];
-      if (!keyNode || !valueNode) continue;
-      properties.push({
-        key: String(keyNode.value),
-        keyStart: keyNode.offset,
-        keyEnd: keyNode.offset + keyNode.length,
-        value: convert(valueNode),
+/* Container values are not materialized: validation reads the
+ * property and item structure, and computing a nested value
+ * would recurse as deep as the document nests. Conversion and
+ * the duplicate walk are iterative for the same reason. */
+function convert(root: Node): JsonNode {
+  const converted = new Map<Node, JsonNode>();
+  const stack: { node: Node; expanded: boolean }[] = [
+    { node: root, expanded: false },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop() as { node: Node; expanded: boolean };
+    const { node } = frame;
+    if (!frame.expanded && (node.type === "object" || node.type === "array")) {
+      stack.push({ node, expanded: true });
+      for (const child of node.children ?? []) {
+        if (node.type === "array") {
+          stack.push({ node: child, expanded: false });
+        } else {
+          const valueNode = child.children?.[1];
+          if (valueNode) stack.push({ node: valueNode, expanded: false });
+        }
+      }
+      continue;
+    }
+    const start = node.offset;
+    const end = node.offset + node.length;
+    if (node.type === "object") {
+      const properties: JsonProperty[] = [];
+      for (const property of node.children ?? []) {
+        const [keyNode, valueNode] = property.children ?? [];
+        if (!keyNode || !valueNode) continue;
+        const value = converted.get(valueNode);
+        if (!value) continue;
+        properties.push({
+          key: String(keyNode.value),
+          keyStart: keyNode.offset,
+          keyEnd: keyNode.offset + keyNode.length,
+          value,
+        });
+      }
+      converted.set(node, {
+        kind: "object",
+        start,
+        end,
+        value: undefined,
+        properties,
+      });
+    } else if (node.type === "array") {
+      const items: JsonNode[] = [];
+      for (const child of node.children ?? []) {
+        const item = converted.get(child);
+        if (item) items.push(item);
+      }
+      converted.set(node, { kind: "array", start, end, value: undefined, items });
+    } else {
+      converted.set(node, {
+        kind: node.type === "property" ? "null" : node.type,
+        start,
+        end,
+        value: node.value,
       });
     }
-    return { kind: "object", start, end, value: getNodeValue(node), properties };
   }
-  if (node.type === "array") {
-    return {
-      kind: "array",
-      start,
-      end,
-      value: getNodeValue(node),
-      items: (node.children ?? []).map(convert),
-    };
-  }
-  return {
-    kind: node.type === "property" ? "null" : node.type,
-    start,
-    end,
-    value: node.value,
-  };
+  return converted.get(root) as JsonNode;
 }
 
 function duplicateWarnings(
-  text: string,
-  node: JsonNode,
+  make: DiagnosticFactory,
+  root: JsonNode,
   diagnostics: Diagnostic[],
 ): void {
-  if (node.kind === "object" && node.properties) {
-    const seen = new Set<string>();
-    for (const property of node.properties) {
-      if (seen.has(property.key)) {
-        diagnostics.push(
-          makeDiagnostic(
-            text,
-            "warning",
-            `Duplicate property "${property.key}"; the later value wins`,
-            property.keyStart,
-            property.keyEnd,
-          ),
-        );
+  const stack: JsonNode[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop() as JsonNode;
+    if (node.kind === "object" && node.properties) {
+      const seen = new Set<string>();
+      for (const property of node.properties) {
+        if (seen.has(property.key)) {
+          diagnostics.push(
+            make(
+              "warning",
+              `Duplicate property "${property.key}"; the later value wins`,
+              property.keyStart,
+              property.keyEnd,
+            ),
+          );
+        }
+        seen.add(property.key);
+        stack.push(property.value);
       }
-      seen.add(property.key);
-      duplicateWarnings(text, property.value, diagnostics);
+    }
+    if (node.kind === "array" && node.items) {
+      for (const item of node.items) stack.push(item);
     }
   }
-  if (node.kind === "array" && node.items) {
-    for (const item of node.items) duplicateWarnings(text, item, diagnostics);
+}
+
+/** Deepest nesting a settings document may use. Real settings
+ * nest a few levels; the bound keeps hostile or accidental
+ * deep nesting from exhausting the parser stack. */
+export const MAX_SETTINGS_DEPTH = 128;
+
+/** Offset where nesting first exceeds the bound, or -1. Strings
+ * and comments do not count toward nesting. */
+function excessiveDepthOffset(text: string): number {
+  let depth = 0;
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index] as string;
+    if (char === '"') {
+      index += 1;
+      while (index < text.length && text[index] !== '"') {
+        if (text[index] === "\\") index += 1;
+        index += 1;
+      }
+      index += 1;
+      continue;
+    }
+    if (char === "/" && text[index + 1] === "/") {
+      const end = text.indexOf("\n", index + 2);
+      index = end === -1 ? text.length : end + 1;
+      continue;
+    }
+    if (char === "/" && text[index + 1] === "*") {
+      const end = text.indexOf("*/", index + 2);
+      index = end === -1 ? text.length : end + 2;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      depth += 1;
+      if (depth > MAX_SETTINGS_DEPTH) return index;
+    } else if (char === "}" || char === "]") {
+      depth = Math.max(0, depth - 1);
+    }
+    index += 1;
   }
+  return -1;
 }
 
 /** Parses JSONC text. Empty or comment-only means no overrides.
  * A syntax error yields a null root so callers keep the last
- * valid settings instead of a fault-tolerant partial tree. */
+ * valid settings instead of a fault-tolerant partial tree.
+ * Excessively nested text is a syntax error, never a throw:
+ * this runs in a document-change listener. */
 export function parseJsonc(text: string): JsoncParse {
+  const make = diagnosticFactory(text);
+  const tooDeep = excessiveDepthOffset(text);
+  if (tooDeep !== -1) {
+    return {
+      root: null,
+      diagnostics: [
+        make(
+          "error",
+          `Settings are nested more than ${MAX_SETTINGS_DEPTH} levels deep`,
+          tooDeep,
+          tooDeep + 1,
+        ),
+      ],
+    };
+  }
   const errors: ParseError[] = [];
-  const tree = parseTree(text, errors, {
-    allowTrailingComma: true,
-    allowEmptyContent: true,
-  });
+  let tree: Node | undefined;
+  try {
+    tree = parseTree(text, errors, {
+      allowTrailingComma: true,
+      allowEmptyContent: true,
+    });
+  } catch {
+    return {
+      root: null,
+      diagnostics: [make("error", "Settings could not be parsed", 0, 1)],
+    };
+  }
   if (errors.length > 0) {
     return {
       root: null,
       diagnostics: errors.map((error) =>
-        makeDiagnostic(
-          text,
+        make(
           "error",
           ERROR_MESSAGES[printParseErrorCode(error.error)] ??
             printParseErrorCode(error.error),
@@ -201,7 +343,7 @@ export function parseJsonc(text: string): JsoncParse {
   if (!tree) return { root: null, diagnostics: [] };
   const root = convert(tree);
   const diagnostics: Diagnostic[] = [];
-  duplicateWarnings(text, root, diagnostics);
+  duplicateWarnings(make, root, diagnostics);
   return { root, diagnostics };
 }
 
