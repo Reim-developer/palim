@@ -2209,9 +2209,9 @@ mod tests {
             pid: 100,
             start_time: None,
         };
-        assert!(select_session_members(&alive, unverified).is_empty());
-        assert!(select_session_members(&orphaned, unverified).is_empty());
-        assert!(select_session_members(&reused, unverified).is_empty());
+        assert_eq!(select_session_members(&alive, unverified), Vec::new());
+        assert_eq!(select_session_members(&orphaned, unverified), Vec::new());
+        assert_eq!(select_session_members(&reused, unverified), Vec::new());
     }
 
     #[cfg(target_os = "linux")]
