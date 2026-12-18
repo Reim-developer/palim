@@ -47,16 +47,8 @@ mod stream;
 mod tests;
 mod types;
 
-#[allow(unused_imports)]
 pub use manager::TerminalManager;
-#[allow(unused_imports)]
-pub use shell::{clamp_size, default_shell, resolve_cwd, resolve_shell, shell_label, ShellSpec};
-#[allow(unused_imports)]
-pub use types::{
-    EventSink, ExitInfo, SessionInfo, SpawnRequest, TerminalEvent, INPUT_QUEUE_CHUNKS, MAX_COLS,
-    MAX_INPUT_BYTES, MAX_ROWS, MAX_SESSIONS, MAX_SHELL_ARGS, MAX_SHELL_TEXT_BYTES, MIN_COLS,
-    MIN_ROWS, OUTPUT_CHUNK_BYTES, OUTPUT_QUEUE_BYTES, OUTPUT_WINDOW_CHUNKS,
-};
+pub use types::{EventSink, SessionInfo, SpawnRequest, TerminalEvent};
 
 /// How long exit delivery waits, after the process ends, for
 /// output that was already buffered to be read and

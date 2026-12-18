@@ -1,3 +1,10 @@
+pub(super) use super::shell::{clamp_size, default_shell, resolve_cwd, resolve_shell, shell_label};
+pub(super) use super::types::{
+    ExitInfo, MAX_COLS, MAX_INPUT_BYTES, MAX_ROWS, MAX_SHELL_ARGS, MAX_SHELL_TEXT_BYTES, MIN_COLS,
+    MIN_ROWS, OUTPUT_QUEUE_BYTES,
+};
+#[cfg(unix)]
+pub(super) use super::types::{MAX_SESSIONS, OUTPUT_CHUNK_BYTES, OUTPUT_WINDOW_CHUNKS};
 use super::*;
 pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::sync::mpsc::{channel, Receiver};

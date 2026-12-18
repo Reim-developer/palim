@@ -9,6 +9,7 @@
 //! for, and a size cap keeps a pathological file out of the
 //! server instead of stalling edits. Positions cross this module
 //! in editor columns (Unicode scalar counts); LSP speaks UTF-16
+//! code units, and conversion happens here against the line text.
 
 use std::time::Duration;
 
@@ -21,12 +22,8 @@ mod server;
 mod tests;
 mod types;
 
-#[allow(unused_imports)]
 pub use manager::LspManager;
-#[allow(unused_imports)]
-pub use types::{
-    LspCompletion, LspDiagnostic, LspHover, LspLocation, LspRange, LspStatus, Snapshot,
-};
+pub use types::{LspCompletion, LspDiagnostic, LspHover, LspLocation, LspStatus, Snapshot};
 
 /// Documents past this size stay out of the language server:
 /// full-sync per keystroke would cost more than the analysis.

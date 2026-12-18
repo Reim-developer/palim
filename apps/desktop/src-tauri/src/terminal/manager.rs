@@ -2,10 +2,12 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
+#[cfg(unix)]
 use super::process::{has_live_members, signal_session, LeaderIdentity};
 #[cfg(windows)]
 use super::session::JobHandle;
@@ -13,6 +15,7 @@ use super::session::{PendingTermination, Registry, ReservationGuard, Session, Se
 use super::shell::{clamp_size, home_directory, resolve_cwd, resolve_shell};
 use super::stream::{spawn_writer, stream_session};
 use super::types::{EventSink, SessionInfo, SpawnRequest, MAX_INPUT_BYTES, MAX_SESSIONS};
+#[cfg(unix)]
 use super::TERMINATE_GRACE;
 
 /// Every live and exited-but-unclosed terminal session. Ids are

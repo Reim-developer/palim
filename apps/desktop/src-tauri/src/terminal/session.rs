@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, MasterPty};
 
+#[cfg(unix)]
 use super::process::LeaderIdentity;
 use super::types::ExitInfo;
 

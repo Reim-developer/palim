@@ -39,6 +39,7 @@ pub const MAX_SHELL_ARGS: usize = 32;
 /// Longest configured shell program or argument accepted.
 pub const MAX_SHELL_TEXT_BYTES: usize = 4_096;
 
+/// What the interface asked for when starting a session. Every
 /// field is explicit; `None` selects the documented default.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnRequest {

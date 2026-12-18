@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::types::{MAX_COLS, MAX_ROWS, MAX_SHELL_ARGS, MAX_SHELL_TEXT_BYTES, MIN_COLS, MIN_ROWS};
 
+/// Clamps a requested terminal size into the supported range.
 /// Zero and oversized requests clamp instead of failing, so a
 /// panel measured mid-layout never breaks the session.
 #[must_use]

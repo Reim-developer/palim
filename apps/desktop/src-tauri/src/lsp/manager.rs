@@ -14,6 +14,7 @@ use super::server::{spawn_server, Server};
 use super::types::{LspCompletion, LspDiagnostic, LspHover, LspLocation, LspStatus, Snapshot};
 use super::MAX_SYNC_BYTES;
 
+/// Owns at most one server per language family, spawned lazily on
 /// the first supported document.
 #[derive(Default)]
 pub struct LspManager {
