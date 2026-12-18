@@ -92,10 +92,12 @@ const SCAN_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Edits therefore cost O(pieces), independent of document size, and the
 /// original bytes remain available for undo.
 pub struct PieceTable {
-    /* Shared so validation can simulate a transaction on a
-     * clone without copying the document. */
+    /* Shared so a snapshot (validation, review) can hold the
+     * document without copying it. The add buffer is shared
+     * copy-on-write: the first insert into either table after
+     * a snapshot copies it, and only then. */
     original: Arc<Original>,
-    add: Vec<u8>,
+    add: Arc<Vec<u8>>,
     pieces: Vec<Piece>,
     length: usize,
     undo_stack: Vec<Vec<Edit>>,
@@ -157,7 +159,7 @@ impl PieceTable {
         };
         Self {
             original: Arc::new(Original::Owned(bytes)),
-            add: Vec::new(),
+            add: Arc::new(Vec::new()),
             pieces,
             length,
             undo_stack: Vec::new(),
@@ -196,7 +198,7 @@ impl PieceTable {
         let length = map.len();
         Ok(Self {
             original: Arc::new(Original::Mapped(map)),
-            add: Vec::new(),
+            add: Arc::new(Vec::new()),
             pieces: vec![Piece {
                 source: Source::Original,
                 start: 0,
@@ -226,6 +228,98 @@ impl PieceTable {
     #[must_use]
     pub fn piece_count(&self) -> usize {
         self.pieces.len()
+    }
+
+    /// An independent table holding the same text, sharing the
+    /// original and add buffers with this one. Only the piece
+    /// list is copied, so snapshotting a huge document is
+    /// cheap; the snapshot carries no undo history. Later
+    /// edits to either table do not affect the other: the
+    /// first insert into a table whose add buffer is shared
+    /// with a snapshot copies that buffer first. This is the
+    /// shape for validating or hashing a document without
+    /// holding whatever lock guards the live table.
+    #[must_use]
+    pub fn snapshot(&self) -> Self {
+        Self {
+            original: Arc::clone(&self.original),
+            add: Arc::clone(&self.add),
+            pieces: self.pieces.clone(),
+            length: self.length,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            open_transaction: None,
+            line_index: None,
+        }
+    }
+
+    /// Visits the piece slices overlapping byte `range`
+    /// (clamped to the document) as (document offset, bytes),
+    /// in order, without copying.
+    fn for_each_range_slice(&self, range: Range<usize>, mut visit: impl FnMut(usize, &[u8])) {
+        let start = range.start.min(self.length);
+        let end = range.end.min(self.length);
+        if start >= end {
+            return;
+        }
+        let mut offset = 0_usize;
+        for piece in &self.pieces {
+            let piece_end = offset + piece.length;
+            if piece_end > start && offset < end {
+                let from = start.saturating_sub(offset);
+                let to = (end - offset).min(piece.length);
+                let slice = self.source_slice(piece.source);
+                visit(offset + from, &slice[piece.start + from..piece.start + to]);
+            }
+            offset = piece_end;
+            if offset >= end {
+                break;
+            }
+        }
+    }
+
+    /// Newlines in byte `range`, clamped to the document.
+    /// Scans pieces in place without copying, so counting
+    /// lines between two ascending offsets costs one pass
+    /// over the span between them, however long its lines are.
+    #[must_use]
+    pub fn newlines_in(&self, range: Range<usize>) -> usize {
+        let mut count = 0_usize;
+        self.for_each_range_slice(range, |_, bytes| {
+            count += memchr::memchr_iter(b'\n', bytes).count();
+        });
+        count
+    }
+
+    /// Absolute offset of the last newline in byte `range`,
+    /// clamped to the document, scanning pieces in place.
+    #[must_use]
+    pub fn last_newline_in(&self, range: Range<usize>) -> Option<usize> {
+        let mut found = None;
+        self.for_each_range_slice(range, |offset, bytes| {
+            if let Some(at) = memchr::memrchr(b'\n', bytes) {
+                found = Some(offset + at);
+            }
+        });
+        found
+    }
+
+    /// Characters in byte `range`, clamped to the document,
+    /// counted as UTF-8 leading bytes in place without
+    /// copying. For valid UTF-8 text (what a document holds)
+    /// this is the character count; a range starting or
+    /// ending mid-character counts the partial character at
+    /// its leading byte when that byte is inside the range.
+    #[must_use]
+    pub fn char_count_in(&self, range: Range<usize>) -> usize {
+        let mut count = 0_usize;
+        self.for_each_range_slice(range, |_, bytes| {
+            count += bytes
+                .iter()
+                .filter(|byte| !(0x80_u8..0xc0_u8).contains(byte))
+                .count();
+        });
+        count
     }
 
     fn source_slice(&self, source: Source) -> &[u8] {
@@ -381,21 +475,12 @@ impl PieceTable {
     /// against different content cannot corrupt the document.
     #[must_use]
     pub fn validate_transaction(&self, edits: &[Edit]) -> bool {
-        /* Simulate on a clone that shares the original buffer:
-         * positions shift as edits apply sequentially, and a
-         * scratch copy of a huge document would double its RAM
-         * during journal recovery. The clone copies only the
-         * piece list and the add buffer. */
-        let mut scratch = Self {
-            original: Arc::clone(&self.original),
-            add: self.add.clone(),
-            pieces: self.pieces.clone(),
-            length: self.length,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            open_transaction: None,
-            line_index: None,
-        };
+        /* Simulate on a snapshot: positions shift as edits
+         * apply sequentially, and a scratch copy of a huge
+         * document would double its RAM during journal
+         * recovery. The snapshot shares both buffers and
+         * copies only the piece list. */
+        let mut scratch = self.snapshot();
         for edit in edits {
             match edit {
                 Edit::Insert { position, .. } => {
@@ -595,7 +680,7 @@ impl PieceTable {
             return;
         }
         let add_start = self.add.len();
-        self.add.extend_from_slice(text.as_bytes());
+        Arc::make_mut(&mut self.add).extend_from_slice(text.as_bytes());
         let piece = Piece {
             source: Source::Add,
             start: add_start,
@@ -936,7 +1021,7 @@ impl PieceTable {
         let mut line = 0_usize;
         let pieces = &self.pieces;
         let original = &self.original;
-        let add = &self.add;
+        let add: &[u8] = &self.add;
         self.for_each_match(needle, |position| {
             line += count_newlines_in(pieces, original, add, cursor, position);
             cursor = position;
@@ -968,6 +1053,42 @@ mod tests {
         assert_eq!(table.redo_depth(), 2);
         assert!(table.redo());
         assert_eq!(table.text().unwrap(), "hello, world");
+    }
+
+    #[test]
+    fn snapshot_is_independent_of_later_edits() {
+        let mut table = PieceTable::from_text("hello");
+        table.insert(5, " world").unwrap();
+        let mut snapshot = table.snapshot();
+        assert_eq!(snapshot.text().unwrap(), "hello world");
+        assert!(!snapshot.can_undo());
+        /* Editing either side after the snapshot must not
+         * leak into the other, including through the shared
+         * add buffer. */
+        table.insert(0, "say ").unwrap();
+        snapshot.insert(11, "!").unwrap();
+        snapshot.delete(0..1).unwrap();
+        assert_eq!(table.text().unwrap(), "say hello world");
+        assert_eq!(snapshot.text().unwrap(), "ello world!");
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)] // The reversed range is the case under test.
+    fn newlines_in_counts_a_clamped_range() {
+        let mut table = PieceTable::from_text("a\nb\nc");
+        table.insert(1, "x\ny").unwrap();
+        assert_eq!(table.text().unwrap(), "ax\ny\nb\nc");
+        assert_eq!(table.newlines_in(0..table.len()), 3);
+        assert_eq!(table.newlines_in(2..5), 2);
+        assert_eq!(table.newlines_in(5..2), 0);
+        assert_eq!(table.newlines_in(0..usize::MAX), 3);
+        assert_eq!(table.last_newline_in(0..table.len()), Some(6));
+        assert_eq!(table.last_newline_in(0..5), Some(4));
+        assert_eq!(table.last_newline_in(7..table.len()), None);
+        assert_eq!(table.char_count_in(0..table.len()), 8);
+        let unicode = PieceTable::from_text("aé b");
+        assert_eq!(unicode.char_count_in(0..unicode.len()), 4);
+        assert_eq!(unicode.char_count_in(1..3), 1);
     }
 
     #[test]

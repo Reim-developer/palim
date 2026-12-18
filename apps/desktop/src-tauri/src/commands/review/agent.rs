@@ -2,7 +2,10 @@
 //! discard. Nothing applies without explicit approval, and
 //! approval revalidates against the document as it stands.
 
-use palim_core::{ContentHash, VerifiedEdit, VerifiedTransaction};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use palim_core::{ContentHash, PieceTable, VerifiedEdit, VerifiedTransaction};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -79,25 +82,14 @@ pub struct AgentApplyDto {
     pub applied: AgentAppliedDto,
 }
 
+/// A proposal DTO from its already-computed validation
+/// failures. Pure preview building: no locks, no hashing.
 pub(super) fn proposal_dto(
     id: u64,
     proposal: &AgentProposal,
-    editor: &EditorState,
+    failures: Vec<String>,
     total: usize,
 ) -> AgentProposalDto {
-    let failures = {
-        let documents = lock(editor);
-        match documents {
-            Ok(mut documents) => match documents.get_mut(proposal.document_id) {
-                Ok(open) => match proposal.transaction.validate(open.document.table()) {
-                    Ok(()) => Vec::new(),
-                    Err(error) => vec![error.to_string()],
-                },
-                Err(error) => vec![error],
-            },
-            Err(error) => vec![error],
-        }
-    };
     AgentProposalDto {
         id,
         document_id: proposal.document_id,
@@ -127,6 +119,75 @@ pub(super) fn proposal_dto(
                 .collect()
         },
     }
+}
+
+/// A snapshot of one document's table, taken under the
+/// editor lock and validated after it is released: hashing
+/// a whole document for a precondition must not block
+/// editing behind the editor lock.
+fn document_snapshot(editor: &EditorState, document_id: u64) -> Result<PieceTable, String> {
+    let mut documents = lock(editor)?;
+    let open = documents.get_mut(document_id)?;
+    let snapshot = open.document.table().snapshot();
+    drop(documents);
+    Ok(snapshot)
+}
+
+fn failures_of(result: Result<(), palim_core::TransactionError>) -> Vec<String> {
+    match result {
+        Ok(()) => Vec::new(),
+        Err(error) => vec![error.to_string()],
+    }
+}
+
+/// Validation failures for one proposal, against a snapshot
+/// of its document as it stands now.
+pub(super) fn proposal_failures(proposal: &AgentProposal, editor: &EditorState) -> Vec<String> {
+    match document_snapshot(editor, proposal.document_id) {
+        Ok(table) => failures_of(proposal.transaction.validate(&table)),
+        Err(error) => vec![error],
+    }
+}
+
+/// DTOs for a list of proposals, revalidating each against
+/// its document as it stands. Proposals naming the same
+/// document share one table snapshot, and a document with
+/// preconditioned proposals is hashed once for all of them,
+/// not once per proposal. No registry or editor lock is
+/// held while validating or hashing.
+pub(super) fn proposals_dto(
+    proposals: &[(u64, Arc<AgentProposal>)],
+    editor: &EditorState,
+    total: usize,
+) -> Vec<AgentProposalDto> {
+    let mut snapshots: BTreeMap<u64, Result<PieceTable, String>> = BTreeMap::new();
+    let mut hashes: BTreeMap<u64, ContentHash> = BTreeMap::new();
+    proposals
+        .iter()
+        .map(|(id, proposal)| {
+            let snapshot = snapshots
+                .entry(proposal.document_id)
+                .or_insert_with(|| document_snapshot(editor, proposal.document_id));
+            let failures = match snapshot {
+                Err(error) => vec![error.clone()],
+                Ok(table) => {
+                    if proposal.transaction.precondition.is_some() {
+                        let hash = *hashes
+                            .entry(proposal.document_id)
+                            .or_insert_with(|| ContentHash::of_table(table));
+                        failures_of(
+                            proposal
+                                .transaction
+                                .validate_with_document_hash(table, hash),
+                        )
+                    } else {
+                        failures_of(proposal.transaction.validate(table))
+                    }
+                }
+            };
+            proposal_dto(*id, proposal, failures, total)
+        })
+        .collect()
 }
 
 pub(super) fn applied_dto(id: u64, record: &AppliedRecord) -> AgentAppliedDto {
@@ -203,22 +264,32 @@ pub(super) fn propose_agent(
         drop(documents);
         name
     };
-    let stored = AgentProposal {
+    let stored = Arc::new(AgentProposal {
         document_id: proposal.document_id,
         document_name,
         title,
         transaction,
+    });
+    let id = {
+        let mut registry = state.registry()?;
+        if registry.proposals.len() >= MAX_SESSIONS {
+            return Err("too many proposals; discard one first".to_owned());
+        }
+        registry.next_id += 1;
+        let id = registry.next_id;
+        registry.proposals.insert(id, Arc::clone(&stored));
+        drop(registry);
+        id
     };
-    let mut registry = state.registry()?;
-    if registry.proposals.len() >= MAX_SESSIONS {
-        return Err("too many proposals; discard one first".to_owned());
-    }
-    registry.next_id += 1;
-    let id = registry.next_id;
-    let dto = proposal_dto(id, &stored, editor, PREVIEW_TOTAL_BYTES);
-    registry.proposals.insert(id, stored);
-    drop(registry);
-    Ok(dto)
+    /* Validated after the registry lock is released, against
+     * a document snapshot: revalidation hashes the document
+     * and must not block other review actions behind it. */
+    Ok(proposal_dto(
+        id,
+        &stored,
+        proposal_failures(&stored, editor),
+        PREVIEW_TOTAL_BYTES,
+    ))
 }
 
 /// Approves and applies a proposal, revalidating against
@@ -274,18 +345,21 @@ fn apply_claimed(
         drop(documents);
         (applied, document_stats)
     };
-    let mut registry = state.registry()?;
-    registry.next_id += 1;
-    let id = registry.next_id;
-    let record = AppliedRecord {
+    let record = Arc::new(AppliedRecord {
         document_id: proposal.document_id,
         document_name: proposal.document_name.clone(),
         title: proposal.title.clone(),
         applied,
+    });
+    let id = {
+        let mut registry = state.registry()?;
+        registry.next_id += 1;
+        let id = registry.next_id;
+        registry.applied.insert(id, Arc::clone(&record));
+        drop(registry);
+        id
     };
     let dto = applied_dto(id, &record);
-    registry.applied.insert(id, record);
-    drop(registry);
     Ok(AgentApplyDto {
         stats: document_stats,
         applied: dto,
@@ -354,18 +428,21 @@ fn rollback_claimed(
         drop(documents);
         (rolled_back, document_stats)
     };
-    let mut registry = state.registry()?;
-    registry.next_id += 1;
-    let id = registry.next_id;
-    let record = AppliedRecord {
+    let record = Arc::new(AppliedRecord {
         document_id: record.document_id,
         document_name: record.document_name.clone(),
         title: record.title.clone(),
         applied: rolled_back,
+    });
+    let id = {
+        let mut registry = state.registry()?;
+        registry.next_id += 1;
+        let id = registry.next_id;
+        registry.applied.insert(id, Arc::clone(&record));
+        drop(registry);
+        id
     };
     let dto = applied_dto(id, &record);
-    registry.applied.insert(id, record);
-    drop(registry);
     Ok(AgentApplyDto {
         stats: document_stats,
         applied: dto,

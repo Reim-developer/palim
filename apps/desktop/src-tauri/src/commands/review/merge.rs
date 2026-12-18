@@ -1,6 +1,7 @@
 //! Merge review sessions: start, resolve, apply, discard.
 
 use std::io::Read as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use palim_core::{merge3, MergeOptions, MergeSegment, MergeUnit, Resolution, VerifiedTransaction};
@@ -8,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use super::{
-    blocking, document_text, preview, MergeSession, ReviewState, MAX_REVIEW_BYTES, MAX_SESSIONS,
-    PREVIEW_TOTAL_BYTES,
+    blocking, document_text, preview, MergeSession, ReviewState, MAX_PREVIEW_SEGMENTS,
+    MAX_REVIEW_BYTES, MAX_SESSIONS, PREVIEW_TOTAL_BYTES,
 };
 use crate::commands::file_name;
 use crate::state::{ensure_text, lock, stats, EditorState, Stats};
@@ -50,6 +51,14 @@ pub struct MergeSessionDto {
     pub theirs_name: String,
     pub conflicts: usize,
     pub segments: Vec<MergeSegmentDto>,
+    /// Segments in the exact outcome, including any stable
+    /// segments omitted from `segments` by the preview cap.
+    pub segments_total: usize,
+    /// Whether stable segments were omitted from `segments`
+    /// by the preview segment cap. Conflicts are never
+    /// omitted: a merge with more conflicts than the cap is
+    /// refused when it starts.
+    pub segments_truncated: bool,
 }
 
 /// One explicit conflict resolution from the panel.
@@ -125,23 +134,49 @@ fn segment_dto(index: &mut usize, segment: &MergeSegment, budget: &mut usize) ->
 }
 
 pub(super) fn session_dto(id: u64, session: &MergeSession, total: usize) -> MergeSessionDto {
+    let segments_total = session.outcome.segments().len();
+    let conflicts = session.outcome.conflict_count();
+    /* The segment count is capped as well as the preview
+     * bytes: alternating changes can produce a segment per
+     * line, and a DTO per segment is IPC and panel DOM the
+     * byte budget never bounded. Every conflict is carried
+     * (start_merge refuses a merge with more conflicts than
+     * the cap, since a hidden conflict cannot be resolved);
+     * stable segments fill the remaining slots in order and
+     * the rest are reported through `segments_truncated`.
+     * Applying uses the exact server-side outcome either way. */
+    let mut stable_budget =
+        MAX_PREVIEW_SEGMENTS.saturating_sub(conflicts.min(MAX_PREVIEW_SEGMENTS));
+    let mut index = 0_usize;
+    let mut budget = total;
+    let mut segments = Vec::with_capacity(segments_total.min(MAX_PREVIEW_SEGMENTS));
+    for segment in session.outcome.segments() {
+        match segment {
+            MergeSegment::Stable { .. } => {
+                if stable_budget == 0 {
+                    continue;
+                }
+                stable_budget -= 1;
+            }
+            MergeSegment::Conflict(_) => {
+                if index >= MAX_PREVIEW_SEGMENTS {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        segments.push(segment_dto(&mut index, segment, &mut budget));
+    }
     MergeSessionDto {
         id,
         document_id: session.document_id,
         document_name: session.document_name.clone(),
         base_name: session.base_name.clone(),
         theirs_name: session.theirs_name.clone(),
-        conflicts: session.outcome.conflict_count(),
-        segments: {
-            let mut index = 0;
-            let mut budget = total;
-            session
-                .outcome
-                .segments()
-                .iter()
-                .map(|segment| segment_dto(&mut index, segment, &mut budget))
-                .collect()
-        },
+        conflicts,
+        segments_truncated: segments.len() < segments_total,
+        segments,
+        segments_total,
     }
 }
 
@@ -197,30 +232,49 @@ pub(super) fn start_merge(
             max_input_bytes: MAX_REVIEW_BYTES,
             /* The review surface holds a person waiting:
              * two seconds for the whole merge, not the
-             * library default. */
+             * library default, and a work bound that rejects
+             * a diff estimated too complex before it starts
+             * instead of burning those two seconds and then
+             * degrading. Expiry and excess are explicit
+             * errors from the core, never a silently widened
+             * whole-document conflict. */
             diff_deadline: Duration::from_secs(2),
+            max_diff_work: 128 * 1024 * 1024,
             ..MergeOptions::default()
         },
     )
     .map_err(|error| error.to_string())?;
-    let mut registry = state.registry()?;
-    if registry.merges.len() >= MAX_SESSIONS {
-        return Err("too many merge sessions; discard one first".to_owned());
+    /* Every conflict must reach the panel to be resolved, so
+     * a merge with more conflicts than the preview segment
+     * cap is refused here, explicitly, rather than stored
+     * with conflicts the user can never see or resolve. */
+    let conflicts = outcome.conflict_count();
+    if conflicts > MAX_PREVIEW_SEGMENTS {
+        return Err(format!(
+            "merge has {conflicts} conflicts; review is bounded to \
+             {MAX_PREVIEW_SEGMENTS} conflicts, resolve a smaller change first"
+        ));
     }
-    registry.next_id += 1;
-    let id = registry.next_id;
-    let session = MergeSession {
+    let session = Arc::new(MergeSession {
         document_id,
         document_name,
         base_name: file_name(std::path::Path::new(base_path)),
         theirs_name: file_name(std::path::Path::new(theirs_path)),
         ours_text,
         outcome,
+    });
+    let id = {
+        let mut registry = state.registry()?;
+        if registry.merges.len() >= MAX_SESSIONS {
+            return Err("too many merge sessions; discard one first".to_owned());
+        }
+        registry.next_id += 1;
+        let id = registry.next_id;
+        registry.merges.insert(id, Arc::clone(&session));
+        drop(registry);
+        id
     };
-    let dto = session_dto(id, &session, PREVIEW_TOTAL_BYTES);
-    registry.merges.insert(id, session);
-    drop(registry);
-    Ok(dto)
+    Ok(session_dto(id, &session, PREVIEW_TOTAL_BYTES))
 }
 
 /// Applies a merge session with one resolution per conflict.

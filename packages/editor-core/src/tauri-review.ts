@@ -47,6 +47,8 @@ interface MergeSessionDto {
   theirs_name: string;
   conflicts: number;
   segments: MergeSegmentDto[];
+  segments_total: number;
+  segments_truncated: boolean;
 }
 
 interface AgentProposalDto {
@@ -100,6 +102,8 @@ function normalizeMerge(dto: MergeSessionDto): MergeSession {
     theirsName: dto.theirs_name,
     conflicts: dto.conflicts,
     segments: dto.segments.map(normalizeSegment),
+    segmentsTotal: dto.segments_total,
+    segmentsTruncated: dto.segments_truncated,
   };
 }
 

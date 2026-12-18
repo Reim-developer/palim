@@ -19,11 +19,15 @@
 //! or unit limits are rejected before any splitting or diffing
 //! (unit counting allocates nothing, so an oversized input is
 //! refused without first building the unit vector the limit
-//! exists to prevent), and each diff runs
-//! under a deadline. If a deadline expires the diff degrades to a
-//! coarser replacement, which can only widen a conflict, never lose
-//! text.
+//! exists to prevent), each diff runs under a shared deadline,
+//! and a diff whose estimated work exceeds the configured bound
+//! is rejected before it starts. A deadline expiry is an explicit
+//! [`MergeError::DiffDeadlineExceeded`], never a silently coarsened
+//! whole-document conflict: the caller decides whether to retry
+//! with a larger bound, and no outcome is produced from a diff
+//! that did not finish.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -59,10 +63,24 @@ pub struct MergeOptions {
     /// Maximum units accepted in each input.
     pub max_units: usize,
     /// Deadline for the whole merge, shared by both diffs.
-    /// Expiry widens conflicts;
-    /// it never loses text, but the result may differ between runs
-    /// on a machine too slow to finish the diff in time.
+    /// Expiry fails the merge with
+    /// [`MergeError::DiffDeadlineExceeded`]; a partial diff is
+    /// never presented as a coarser conflict, so the same inputs
+    /// and bounds either merge exactly or fail explicitly.
     pub diff_deadline: Duration,
+    /// Maximum estimated diff work for the whole merge, shared
+    /// by both diffs. The estimate for one diff is
+    /// `(base_units + side_units) * edit_distance_lower_bound`
+    /// over the units left after trimming the common prefix and
+    /// suffix, where the lower bound counts units the two sides
+    /// do not share. A diff past the remaining bound fails with
+    /// [`MergeError::DiffTooComplex`] before it starts instead of
+    /// burning the whole deadline first. Middles sharing no unit
+    /// at all need no diff (the exact change is a whole-middle
+    /// replacement) and consume no work. The estimate is a lower
+    /// bound, so reordered units can still reach the deadline;
+    /// that expiry is likewise explicit.
+    pub max_diff_work: usize,
 }
 
 impl Default for MergeOptions {
@@ -72,6 +90,7 @@ impl Default for MergeOptions {
             max_input_bytes: 16 * 1024 * 1024,
             max_units: 200_000,
             diff_deadline: Duration::from_secs(5),
+            max_diff_work: 512 * 1024 * 1024,
         }
     }
 }
@@ -100,6 +119,22 @@ pub enum MergeError {
     /// A conflict-marker label contained a line break, which would
     /// corrupt the marker format.
     InvalidLabel,
+    /// A diff did not finish within
+    /// [`MergeOptions::diff_deadline`]. No outcome is produced;
+    /// retrying with a larger deadline is the caller's explicit
+    /// choice.
+    DiffDeadlineExceeded,
+    /// A diff's estimated work exceeded the remaining
+    /// [`MergeOptions::max_diff_work`] bound, so it was not
+    /// started. `input` names which side: "ours" or "theirs".
+    DiffTooComplex {
+        /// Which side's diff exceeded the bound.
+        input: &'static str,
+        /// Estimated work for that diff.
+        estimated_work: usize,
+        /// Work bound remaining when it was rejected.
+        max_diff_work: usize,
+    },
 }
 
 impl fmt::Display for MergeError {
@@ -123,6 +158,18 @@ impl fmt::Display for MergeError {
             Self::InvalidLabel => {
                 write!(f, "conflict marker label contains a line break")
             }
+            Self::DiffDeadlineExceeded => {
+                write!(f, "merge diff did not finish within its deadline")
+            }
+            Self::DiffTooComplex {
+                input,
+                estimated_work,
+                max_diff_work,
+            } => write!(
+                f,
+                "merge diff against {input} is too complex: \
+                 estimated work {estimated_work} exceeds bound {max_diff_work}"
+            ),
         }
     }
 }
@@ -342,6 +389,7 @@ fn push_terminated(out: &mut String, text: &str) {
 /// One side's change against the base: base units `base` replaced by
 /// the side's units `replacement`. An empty `base` range is a pure
 /// insertion at that point; an empty `replacement` is a deletion.
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Change {
     base: Range<usize>,
     replacement: Range<usize>,
@@ -362,7 +410,11 @@ struct Change {
 /// # Errors
 ///
 /// Returns [`MergeError::TooLarge`] when any input exceeds the byte
-/// or unit bound in `options`. No partial outcome is produced.
+/// or unit bound in `options`,
+/// [`MergeError::DiffTooComplex`] when a diff's estimated work
+/// exceeds the work bound, and
+/// [`MergeError::DiffDeadlineExceeded`] when a diff does not
+/// finish within the deadline. No partial outcome is produced.
 pub fn merge3(
     base: &str,
     ours: &str,
@@ -377,8 +429,13 @@ pub fn merge3(
      * checked in base, ours, theirs order and the first
      * offender is reported with its exact byte and unit
      * counts. */
-    for (input, text) in [("base", base), ("ours", ours), ("theirs", theirs)] {
+    let mut counts = [0_usize; 3];
+    for (index, (input, text)) in [("base", base), ("ours", ours), ("theirs", theirs)]
+        .into_iter()
+        .enumerate()
+    {
         let units = count_units(text, options.unit);
+        counts[index] = units;
         if text.len() > options.max_input_bytes || units > options.max_units {
             return Err(MergeError::TooLarge {
                 input,
@@ -387,17 +444,24 @@ pub fn merge3(
             });
         }
     }
-    let base_units = split_units(base, options.unit);
-    let ours_units = split_units(ours, options.unit);
-    let theirs_units = split_units(theirs, options.unit);
+    let base_units = split_units(base, options.unit, counts[0]);
+    let ours_units = split_units(ours, options.unit, counts[1]);
+    let theirs_units = split_units(theirs, options.unit, counts[2]);
 
-    /* One deadline for the whole merge, shared by both
-     * diffs: a per-diff deadline doubles the time a hostile
-     * input can hold the review surface. The second diff
-     * gets whatever time the first left. */
+    /* One deadline and one work bound for the whole merge,
+     * shared by both diffs: per-diff bounds double the time a
+     * hostile input can hold the review surface. The second
+     * diff gets whatever the first left. */
     let deadline = Instant::now().checked_add(options.diff_deadline);
-    let mut changes = diff_changes(&base_units, &ours_units, true, deadline);
-    changes.extend(diff_changes(&base_units, &theirs_units, false, deadline));
+    let mut work = options.max_diff_work;
+    let mut changes = diff_changes(&base_units, &ours_units, true, deadline, &mut work)?;
+    changes.extend(diff_changes(
+        &base_units,
+        &theirs_units,
+        false,
+        deadline,
+        &mut work,
+    )?);
     /* Document order; at one point an insertion precedes a change
      * starting there, so "insert before line N" stays before the
      * other side's replacement of line N. */
@@ -409,7 +473,26 @@ pub fn merge3(
             .then(b.ours.cmp(&a.ours))
     });
 
-    let byte_offsets = unit_byte_offsets(&base_units);
+    Ok(build_outcome(
+        &base_units,
+        &ours_units,
+        &theirs_units,
+        &changes,
+    ))
+}
+
+/// Groups sorted changes into stable segments and conflicts:
+/// changes that must be decided together form one group, and
+/// a group both sides made identically, or only one side
+/// made, is stable; anything else is a conflict carrying all
+/// three texts.
+fn build_outcome(
+    base_units: &[&str],
+    ours_units: &[&str],
+    theirs_units: &[&str],
+    changes: &[Change],
+) -> MergeOutcome {
+    let byte_offsets = unit_byte_offsets(base_units);
     let mut segments: Vec<MergeSegment> = Vec::new();
     let mut cursor = 0_usize;
     let mut index = 0_usize;
@@ -422,7 +505,7 @@ pub fn merge3(
                 &changes[group_last + 1],
                 group_start,
                 group_end,
-                &changes[index..=group_last],
+                &changes[group_last],
             )
         {
             group_last += 1;
@@ -437,19 +520,12 @@ pub fn merge3(
         }
         let group = &changes[index..=group_last];
         let base_text = join(&base_units[group_start..group_end]);
-        let ours_text = side_text(
-            group,
-            true,
-            &base_units,
-            &ours_units,
-            group_start,
-            group_end,
-        );
+        let ours_text = side_text(group, true, base_units, ours_units, group_start, group_end);
         let theirs_text = side_text(
             group,
             false,
-            &base_units,
-            &theirs_units,
+            base_units,
+            theirs_units,
             group_start,
             group_end,
         );
@@ -478,27 +554,36 @@ pub fn merge3(
             cursor..base_units.len(),
         );
     }
-    Ok(MergeOutcome { segments })
+    MergeOutcome { segments }
 }
 
-/// Whether `change` must be decided together with the group spanning
-/// `group_start..group_end`: their base ranges share a unit, both
-/// insert at the same point, or one inserts strictly inside the
-/// other's replaced range. Boundary insertions stay separate so
-/// they can combine with the neighbouring change.
-fn overlaps(change: &Change, group_start: usize, group_end: usize, group: &[Change]) -> bool {
+/// Whether `change` must be decided together with the group
+/// spanning `group_start..group_end`, whose last member in
+/// sorted order is `group_last`: their base ranges share a
+/// unit, both insert at the same point, or one inserts
+/// strictly inside the other's replaced range. Boundary
+/// insertions stay separate so they can combine with the
+/// neighbouring change.
+///
+/// This is O(1), not a scan of the group: changes are sorted
+/// by start, then end, so an insertion strictly inside any
+/// member range is strictly inside the group span and the
+/// span test catches it; a member insertion strictly inside
+/// `change` would need a start greater than `change`'s, which
+/// sorting rules out for an earlier member; and a member
+/// insertion at `change`'s point that the span test misses
+/// (the group is insertions at that point, or ends there)
+/// is necessarily the group's last member, because any later
+/// member would sort after `change` itself. Scanning the
+/// group per candidate made grouping quadratic in the number
+/// of changes when one group spanned the document.
+fn overlaps(change: &Change, group_start: usize, group_end: usize, group_last: &Change) -> bool {
     if change.base.start < group_end && group_start < change.base.end {
         return true;
     }
-    group.iter().any(|member| {
-        let same_insertion = member.base.is_empty()
-            && change.base.is_empty()
-            && member.base.start == change.base.start;
-        let inside = |point: usize, range: &Range<usize>| range.start < point && point < range.end;
-        same_insertion
-            || (change.base.is_empty() && inside(change.base.start, &member.base))
-            || (member.base.is_empty() && inside(member.base.start, &change.base))
-    })
+    change.base.is_empty()
+        && group_last.base.is_empty()
+        && group_last.base.start == change.base.start
 }
 
 /// What one side has over the group span: its own changes applied,
@@ -585,38 +670,45 @@ fn count_units(text: &str, unit: MergeUnit) -> usize {
 }
 
 /// Splits `text` into structural units that concatenate back to
-/// `text` exactly, terminators included.
-fn split_units(text: &str, unit: MergeUnit) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0_usize;
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            lines.push(&text[start..=index]);
-            start = index + 1;
-        }
-    }
-    if start < text.len() {
-        lines.push(&text[start..]);
-    }
+/// `text` exactly, terminators included. `capacity` is the unit
+/// count from [`count_units`], already checked against the
+/// caller's bound, so the vector is sized once.
+///
+/// Block splitting scans lines without materializing them: a
+/// block input can hold millions of lines inside a handful of
+/// blocks (one paragraph with no blank line), and building a
+/// slice per line first allocated exactly what the unit bound
+/// was supposed to prevent, because the bound counts blocks,
+/// not lines.
+fn split_units(text: &str, unit: MergeUnit, capacity: usize) -> Vec<&str> {
+    let mut units = Vec::with_capacity(capacity);
     match unit {
-        MergeUnit::Line => lines,
+        MergeUnit::Line => {
+            let mut start = 0_usize;
+            for newline in memchr::memchr_iter(b'\n', text.as_bytes()) {
+                units.push(&text[start..=newline]);
+                start = newline + 1;
+            }
+            if start < text.len() {
+                units.push(&text[start..]);
+            }
+        }
         MergeUnit::Block => {
-            let mut blocks = Vec::new();
             let mut block_start = 0_usize;
-            let mut offset = 0_usize;
-            for line in &lines {
-                offset += line.len();
-                if is_blank(line) {
-                    blocks.push(&text[block_start..offset]);
-                    block_start = offset;
+            let mut line_start = 0_usize;
+            for newline in memchr::memchr_iter(b'\n', text.as_bytes()) {
+                if is_blank(&text[line_start..=newline]) {
+                    units.push(&text[block_start..=newline]);
+                    block_start = newline + 1;
                 }
+                line_start = newline + 1;
             }
             if block_start < text.len() {
-                blocks.push(&text[block_start..]);
+                units.push(&text[block_start..]);
             }
-            blocks
         }
     }
+    units
 }
 
 fn is_blank(line: &str) -> bool {
@@ -693,6 +785,16 @@ impl DiffHook for ChangeCapture {
 
 /// Diffs base against one side and returns its changes.
 ///
+/// The common prefix and suffix are trimmed first, so a small
+/// edit in a huge document diffs only its neighbourhood. A
+/// middle sharing no unit with the base middle needs no diff
+/// at all: the exact change is one whole-middle replacement,
+/// however large the rewrite. Otherwise the estimated work
+/// is checked against the remaining bound before Myers runs,
+/// and a deadline expiry is an explicit error, never the
+/// coarser replacement the diff library substitutes when its
+/// deadline passes.
+///
 /// The raw Myers hook is used deliberately, not the compacting
 /// capture: compaction slides change boundaries across repeated
 /// units, which can emit operations whose old and new ranges are
@@ -704,9 +806,57 @@ fn diff_changes(
     side_units: &[&str],
     ours: bool,
     deadline: Option<Instant>,
-) -> Vec<Change> {
-    if base_units == side_units {
-        return Vec::new();
+    work: &mut usize,
+) -> Result<Vec<Change>, MergeError> {
+    let mut prefix = 0_usize;
+    while prefix < base_units.len()
+        && prefix < side_units.len()
+        && base_units[prefix] == side_units[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0_usize;
+    while suffix < base_units.len() - prefix
+        && suffix < side_units.len() - prefix
+        && base_units[base_units.len() - 1 - suffix] == side_units[side_units.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let base_middle = &base_units[prefix..base_units.len() - suffix];
+    let side_middle = &side_units[prefix..side_units.len() - suffix];
+    let whole_middle = || {
+        vec![Change {
+            base: prefix..base_units.len() - suffix,
+            replacement: prefix..side_units.len() - suffix,
+            ours,
+        }]
+    };
+    if base_middle.is_empty() && side_middle.is_empty() {
+        return Ok(Vec::new());
+    }
+    if base_middle.is_empty() || side_middle.is_empty() {
+        return Ok(whole_middle());
+    }
+    let common = common_units(base_middle, side_middle);
+    if common == 0 {
+        return Ok(whole_middle());
+    }
+    /* Edit distance is at least the units neither side shares;
+     * Myers work grows with units times distance, so that
+     * product is the estimate charged against the bound. */
+    let total = base_middle.len() + side_middle.len();
+    let distance = total - 2 * common;
+    let estimated_work = total.saturating_mul(distance);
+    if estimated_work > *work {
+        return Err(MergeError::DiffTooComplex {
+            input: if ours { "ours" } else { "theirs" },
+            estimated_work,
+            max_diff_work: *work,
+        });
+    }
+    *work -= estimated_work;
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(MergeError::DiffDeadlineExceeded);
     }
     let mut capture = ChangeCapture {
         changes: Vec::new(),
@@ -715,33 +865,67 @@ fn diff_changes(
     let _ = diff_deadline(
         Algorithm::Myers,
         &mut capture,
-        base_units,
-        0..base_units.len(),
-        side_units,
-        0..side_units.len(),
+        base_middle,
+        0..base_middle.len(),
+        side_middle,
+        0..side_middle.len(),
         deadline,
     );
     capture.flush();
-    if !alignment_is_consistent(base_units, side_units, &capture.changes) {
-        /* Defensive: a diff that does not reconstruct the side
-         * exactly (a deadline artefact, a future similar change)
-         * degrades to one whole-document change. That can widen a
-         * conflict; it can never lose text. */
-        return vec![Change {
-            base: 0..base_units.len(),
-            replacement: 0..side_units.len(),
-            ours,
-        }];
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        /* The diff library substitutes a whole-range
+         * replacement when its deadline passes mid-diff.
+         * Presenting that as a merge outcome would silently
+         * widen conflicts (to the whole document, when it
+         * happens at the top level) and make the result
+         * depend on machine speed, so expiry is reported
+         * instead and no outcome is produced. */
+        return Err(MergeError::DiffDeadlineExceeded);
     }
-    capture
+    if !alignment_is_consistent(base_middle, side_middle, &capture.changes) {
+        /* Defensive: a diff that does not reconstruct the side
+         * exactly (a future similar change) degrades to one
+         * whole-middle change. That can widen a conflict; it
+         * can never lose text. */
+        return Ok(whole_middle());
+    }
+    Ok(capture
         .changes
         .into_iter()
         .map(|(base, replacement)| Change {
-            base,
-            replacement,
+            base: base.start + prefix..base.end + prefix,
+            replacement: replacement.start + prefix..replacement.end + prefix,
             ours,
         })
-        .collect()
+        .collect())
+}
+
+/// Units the two middles share, counting multiplicity: the
+/// size of their multiset intersection, an upper bound on any
+/// common subsequence and therefore the source of the edit
+/// distance lower bound in [`diff_changes`].
+fn common_units(base_middle: &[&str], side_middle: &[&str]) -> usize {
+    /* Count the smaller middle, probe with the larger, so the
+     * map holds at most the smaller side's distinct units. */
+    let (counted, probed) = if base_middle.len() <= side_middle.len() {
+        (base_middle, side_middle)
+    } else {
+        (side_middle, base_middle)
+    };
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(counted.len());
+    for unit in counted {
+        *counts.entry(unit).or_insert(0) += 1;
+    }
+    let mut common = 0_usize;
+    for unit in probed {
+        if let Some(count) = counts.get_mut(unit) {
+            if *count > 0 {
+                *count -= 1;
+                common += 1;
+            }
+        }
+    }
+    common
 }
 
 /// Whether `changes` form a consistent alignment: ranges are in
@@ -779,7 +963,7 @@ fn alignment_is_consistent(
 
 #[cfg(test)]
 mod tests {
-    use super::{count_units, split_units, MergeUnit};
+    use super::{count_units, overlaps, split_units, Change, MergeUnit};
 
     #[test]
     fn count_units_matches_split_units_without_allocating() {
@@ -803,11 +987,97 @@ mod tests {
             for unit in [MergeUnit::Line, MergeUnit::Block] {
                 assert_eq!(
                     count_units(text, unit),
-                    split_units(text, unit).len(),
+                    split_units(text, unit, count_units(text, unit)).len(),
                     "count mismatch for {text:?} at {unit:?}"
                 );
-                assert_eq!(split_units(text, unit).concat(), text);
+                assert_eq!(split_units(text, unit, 0).concat(), text);
             }
+        }
+    }
+    /// The O(1) grouping predicate must group exactly as the
+    /// original per-member scan did, on every generated change
+    /// list: grouping decides what conflicts, so a divergence
+    /// is a merge-semantics change, not a performance detail.
+    #[test]
+    fn grouping_matches_the_naive_member_scan() {
+        fn naive(change: &Change, group_start: usize, group_end: usize, group: &[Change]) -> bool {
+            if change.base.start < group_end && group_start < change.base.end {
+                return true;
+            }
+            group.iter().any(|member| {
+                let same_insertion = member.base.is_empty()
+                    && change.base.is_empty()
+                    && member.base.start == change.base.start;
+                let inside = |point: usize, range: &std::ops::Range<usize>| {
+                    range.start < point && point < range.end
+                };
+                same_insertion
+                    || (change.base.is_empty() && inside(change.base.start, &member.base))
+                    || (member.base.is_empty() && inside(member.base.start, &change.base))
+            })
+        }
+        fn groups(changes: &[Change], fast: bool) -> Vec<(usize, usize)> {
+            let mut grouped = Vec::new();
+            let mut index = 0_usize;
+            while index < changes.len() {
+                let group_start = changes[index].base.start;
+                let mut group_end = changes[index].base.end;
+                let mut group_last = index;
+                while group_last + 1 < changes.len() {
+                    let candidate = &changes[group_last + 1];
+                    let joined = if fast {
+                        overlaps(candidate, group_start, group_end, &changes[group_last])
+                    } else {
+                        naive(
+                            candidate,
+                            group_start,
+                            group_end,
+                            &changes[index..=group_last],
+                        )
+                    };
+                    if !joined {
+                        break;
+                    }
+                    group_last += 1;
+                    group_end = group_end.max(changes[group_last].base.end);
+                }
+                grouped.push((index, group_last));
+                index = group_last + 1;
+            }
+            grouped
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000 {
+            let count = (next() % 24) as usize;
+            let mut changes: Vec<Change> = (0..count)
+                .map(|_| {
+                    let start = (next() % 12) as usize;
+                    let length = (next() % 4) as usize;
+                    Change {
+                        base: start..start + length,
+                        replacement: 0..0,
+                        ours: next() % 2 == 0,
+                    }
+                })
+                .collect();
+            changes.sort_by(|a, b| {
+                a.base
+                    .start
+                    .cmp(&b.base.start)
+                    .then(a.base.end.cmp(&b.base.end))
+                    .then(b.ours.cmp(&a.ours))
+            });
+            assert_eq!(
+                groups(&changes, true),
+                groups(&changes, false),
+                "grouping diverged for {changes:?}"
+            );
         }
     }
 }

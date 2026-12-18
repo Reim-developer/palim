@@ -52,6 +52,18 @@ pub(super) const LIST_PREVIEW_TOTAL_BYTES: usize = 64 * 1024;
 pub(super) const MAX_SESSIONS: usize = 32;
 /// Most edits in one agent proposal.
 pub(super) const MAX_PROPOSAL_EDITS: usize = 1_000;
+/// Most merge segments one DTO carries. The preview byte
+/// budget alone does not bound the segment count: a merge
+/// with a hundred thousand alternating segments would send
+/// a hundred thousand DTOs of empty previews across IPC and
+/// into the panel. Every conflict is always carried (a
+/// conflict the panel cannot see cannot be resolved), so a
+/// merge with more conflicts than this is refused when it
+/// starts, explicitly, and stable segments beyond the cap
+/// are omitted from the preview and reported through
+/// `segments_truncated`; applying still uses the exact
+/// server-side outcome.
+pub(super) const MAX_PREVIEW_SEGMENTS: usize = 1_000;
 
 /// Review sessions, keyed by stable id.
 #[derive(Clone, Default)]
@@ -61,9 +73,15 @@ pub struct ReviewState {
 
 #[derive(Default)]
 pub(super) struct Registry {
-    pub(super) merges: BTreeMap<u64, MergeSession>,
-    pub(super) proposals: BTreeMap<u64, AgentProposal>,
-    pub(super) applied: BTreeMap<u64, AppliedRecord>,
+    /* Sessions are shared, not owned outright, so listing
+     * them snapshots the registry by cloning pointers and
+     * releases the lock before any preview is built or any
+     * proposal is revalidated. Holding the registry lock
+     * across validation (which hashes whole documents) would
+     * block every other review action behind it. */
+    pub(super) merges: BTreeMap<u64, Arc<MergeSession>>,
+    pub(super) proposals: BTreeMap<u64, Arc<AgentProposal>>,
+    pub(super) applied: BTreeMap<u64, Arc<AppliedRecord>>,
     pub(super) next_id: u64,
 }
 
@@ -100,40 +118,40 @@ impl ReviewState {
     /// Claims a merge session for applying: removed
     /// atomically, so a concurrent apply of the same id
     /// finds nothing. A refused apply restores it.
-    pub(super) fn take_merge(&self, id: u64) -> Result<MergeSession, String> {
+    pub(super) fn take_merge(&self, id: u64) -> Result<Arc<MergeSession>, String> {
         self.registry()?
             .merges
             .remove(&id)
             .ok_or_else(|| format!("merge session {id} does not exist"))
     }
 
-    pub(super) fn restore_merge(&self, id: u64, session: MergeSession) {
+    pub(super) fn restore_merge(&self, id: u64, session: Arc<MergeSession>) {
         if let Ok(mut registry) = self.registry() {
             registry.merges.entry(id).or_insert(session);
         }
     }
 
-    pub(super) fn take_proposal(&self, id: u64) -> Result<AgentProposal, String> {
+    pub(super) fn take_proposal(&self, id: u64) -> Result<Arc<AgentProposal>, String> {
         self.registry()?
             .proposals
             .remove(&id)
             .ok_or_else(|| format!("proposal {id} does not exist"))
     }
 
-    pub(super) fn restore_proposal(&self, id: u64, proposal: AgentProposal) {
+    pub(super) fn restore_proposal(&self, id: u64, proposal: Arc<AgentProposal>) {
         if let Ok(mut registry) = self.registry() {
             registry.proposals.entry(id).or_insert(proposal);
         }
     }
 
-    pub(super) fn take_applied(&self, id: u64) -> Result<AppliedRecord, String> {
+    pub(super) fn take_applied(&self, id: u64) -> Result<Arc<AppliedRecord>, String> {
         self.registry()?
             .applied
             .remove(&id)
             .ok_or_else(|| format!("applied record {id} does not exist"))
     }
 
-    pub(super) fn restore_applied(&self, id: u64, record: AppliedRecord) {
+    pub(super) fn restore_applied(&self, id: u64, record: Arc<AppliedRecord>) {
         if let Ok(mut registry) = self.registry() {
             registry.applied.entry(id).or_insert(record);
         }
@@ -199,38 +217,59 @@ pub async fn review_list(
 ) -> Result<ReviewListDto, String> {
     let state = state.inner().clone();
     let editor = editor.inner().clone();
-    blocking(move || {
-        let registry = state.registry()?;
-        Ok(ReviewListDto {
-            merges: registry
-                .merges
-                .iter()
-                .map(|(id, session)| merge::session_dto(*id, session, LIST_PREVIEW_TOTAL_BYTES))
-                .collect(),
-            proposals: registry
-                .proposals
-                .iter()
-                .map(|(id, proposal)| {
-                    agent::proposal_dto(*id, proposal, &editor, LIST_PREVIEW_TOTAL_BYTES)
-                })
-                .collect(),
-            applied: registry
-                .applied
-                .iter()
-                .map(|(id, record)| agent::applied_dto(*id, record))
-                .collect(),
-        })
-    })
-    .await
+    blocking(move || list_review(&state, &editor)).await
 }
 
+pub(super) fn list_review(
+    state: &ReviewState,
+    editor: &EditorState,
+) -> Result<ReviewListDto, String> {
+    /* Snapshot the registry under its lock, then release it:
+     * building previews and revalidating proposals (which
+     * hashes documents) must not hold the registry lock, or
+     * one list call blocks every apply, discard, and proposal
+     * behind whole-document hashing. The snapshot is pointer
+     * clones; sessions claimed concurrently still list from
+     * the snapshot, which is the list as of the snapshot. */
+    let (merges, proposals, applied) = {
+        let registry = state.registry()?;
+        let merges: Vec<(u64, Arc<MergeSession>)> = registry
+            .merges
+            .iter()
+            .map(|(id, session)| (*id, Arc::clone(session)))
+            .collect();
+        let proposals: Vec<(u64, Arc<AgentProposal>)> = registry
+            .proposals
+            .iter()
+            .map(|(id, proposal)| (*id, Arc::clone(proposal)))
+            .collect();
+        let applied: Vec<(u64, Arc<AppliedRecord>)> = registry
+            .applied
+            .iter()
+            .map(|(id, record)| (*id, Arc::clone(record)))
+            .collect();
+        drop(registry);
+        (merges, proposals, applied)
+    };
+    Ok(ReviewListDto {
+        merges: merges
+            .iter()
+            .map(|(id, session)| merge::session_dto(*id, session, LIST_PREVIEW_TOTAL_BYTES))
+            .collect(),
+        proposals: agent::proposals_dto(&proposals, editor, LIST_PREVIEW_TOTAL_BYTES),
+        applied: applied
+            .iter()
+            .map(|(id, record)| agent::applied_dto(*id, record))
+            .collect(),
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::agent::{
         apply_agent, propose_agent, rollback_agent, AgentEditDto, AgentProposalInput,
     };
     use super::merge::{apply_merge, start_merge, MergeUnitDto, ResolutionDto};
-    use super::{preview, ReviewState, PREVIEW_BYTES};
+    use super::{list_review, preview, ReviewState, MAX_PREVIEW_SEGMENTS, PREVIEW_BYTES};
     use crate::state::{lock, EditorState};
     use palim_core::Document;
 
@@ -257,6 +296,16 @@ mod tests {
         let path = guard.path().join("scratch.txt");
         std::fs::write(&path, text).unwrap();
         (guard, path.display().to_string())
+    }
+
+    fn patterned(side: &str, count: usize) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for index in 0..count {
+            let _ = writeln!(text, "{side}{index}");
+            let _ = writeln!(text, "stable{index}");
+        }
+        text
     }
 
     #[test]
@@ -419,5 +468,98 @@ mod tests {
         let (second, second_truncated) = preview(&text, &mut budget);
         assert_eq!(second, "");
         assert!(second_truncated);
+    }
+
+    #[test]
+    fn merge_with_too_many_conflicts_is_refused_at_start() {
+        let count = MAX_PREVIEW_SEGMENTS + 1;
+        let (editor, id) = editor_with(&patterned("b", count));
+        let (_guard_base, base) = scratch_file("many-base", &patterned("a", count));
+        let (_guard_theirs, theirs) = scratch_file("many-theirs", &patterned("c", count));
+        let state = ReviewState::default();
+        let refused = start_merge(&state, &editor, id, &base, &theirs, MergeUnitDto::Line);
+        let Err(message) = refused else {
+            panic!("a merge past the conflict cap must be refused");
+        };
+        assert!(message.contains(&format!("{count} conflicts")), "{message}");
+        assert!(state.registry().unwrap().merges.is_empty());
+    }
+
+    #[test]
+    fn segment_preview_is_capped_but_every_conflict_is_carried() {
+        let count = 600;
+        let (editor, id) = editor_with(&patterned("b", count));
+        let (_guard_base, base) = scratch_file("cap-base", &patterned("a", count));
+        let (_guard_theirs, theirs) = scratch_file("cap-theirs", &patterned("c", count));
+        let state = ReviewState::default();
+        let session = start_merge(&state, &editor, id, &base, &theirs, MergeUnitDto::Line).unwrap();
+        assert_eq!(session.conflicts, count);
+        assert_eq!(session.segments.len(), MAX_PREVIEW_SEGMENTS);
+        assert_eq!(session.segments_total, 2 * count);
+        assert!(session.segments_truncated);
+        let carried = session
+            .segments
+            .iter()
+            .filter(|segment| matches!(segment, super::merge::MergeSegmentDto::Conflict { .. }))
+            .count();
+        assert_eq!(carried, count);
+        /* The cap is preview-only: applying still resolves
+         * every conflict from the server-side outcome. */
+        let resolutions: Vec<ResolutionDto> = std::iter::repeat_with(|| ResolutionDto::Theirs)
+            .take(count)
+            .collect();
+        let applied = apply_merge(&state, &editor, session.id, &resolutions).unwrap();
+        assert!(applied.changed);
+        assert_eq!(document_text(&editor, id), patterned("c", count));
+    }
+
+    #[test]
+    fn review_list_revalidates_proposals_against_current_text() {
+        let (editor, id) = editor_with("hello world");
+        let state = ReviewState::default();
+        let hash = palim_core::ContentHash::of_text("hello world").to_string();
+        for (title, precondition) in [
+            ("Current", Some(hash)),
+            (
+                "Stale",
+                Some(palim_core::ContentHash::of_text("other").to_string()),
+            ),
+        ] {
+            propose_agent(
+                &state,
+                &editor,
+                AgentProposalInput {
+                    document_id: id,
+                    title: title.to_owned(),
+                    precondition,
+                    edits: vec![AgentEditDto {
+                        start: 6,
+                        end: 11,
+                        expected: "world".to_owned(),
+                        replacement: "palim".to_owned(),
+                    }],
+                },
+            )
+            .unwrap();
+        }
+        let list = list_review(&state, &editor).unwrap();
+        assert_eq!(list.proposals.len(), 2);
+        assert!(list.proposals[0].valid, "{:?}", list.proposals[0].failures);
+        assert!(!list.proposals[1].valid);
+        /* Editing the document flips the current proposal to
+         * invalid on the next list: revalidation is live, and
+         * proposals on one document share its snapshot. */
+        {
+            let mut documents = lock(&editor).unwrap();
+            documents
+                .get_mut(id)
+                .unwrap()
+                .document
+                .insert(0, "say ")
+                .unwrap();
+        }
+        let list = list_review(&state, &editor).unwrap();
+        assert!(!list.proposals[0].valid);
+        assert!(!list.proposals[1].valid);
     }
 }

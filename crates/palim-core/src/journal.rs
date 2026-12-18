@@ -84,60 +84,185 @@ fn encode_transaction(edits: &[Edit]) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
+/// What the journal header at the start of a file says.
+enum Header {
+    /// No bytes at all: a fresh journal.
+    Empty,
+    /// Bytes that are not a journal header, or a truncated
+    /// one. Nothing after them is reachable by recovery.
+    BadMagic,
+    /// A valid header: its byte length and the base it names
+    /// (`None` for a legacy v1 journal).
+    Valid {
+        bytes: u64,
+        base: Option<BaseFingerprint>,
+    },
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        let end = self.offset.checked_add(count)?;
-        let slice = self.bytes.get(self.offset..end)?;
-        self.offset = end;
-        Some(slice)
+/// Reads until `buffer` is full or the file ends, returning
+/// how many bytes were read. A short count is data (a torn
+/// tail), not an error.
+fn read_up_to(file: &mut File, buffer: &mut [u8]) -> Result<usize> {
+    let mut filled = 0_usize;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1).map(|bytes| bytes[0])
-    }
-
-    fn u32(&mut self) -> Option<u32> {
-        self.take(4)
-            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn u64(&mut self) -> Option<u64> {
-        self.take(8).map(|bytes| {
-            u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])
-        })
-    }
+    Ok(filled)
 }
 
-fn decode_transaction(payload: &[u8]) -> Option<Vec<Edit>> {
-    let mut reader = Reader {
-        bytes: payload,
-        offset: 0,
+/// Reads and validates only the journal header, however large
+/// the file behind it is. Opening a journal for appending
+/// needs the header length, not a replay of every record.
+fn read_header(file: &mut File) -> Result<Header> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut magic = [0_u8; 8];
+    let read = read_up_to(file, &mut magic)?;
+    if read == 0 {
+        return Ok(Header::Empty);
+    }
+    if read < magic.len() {
+        return Ok(Header::BadMagic);
+    }
+    if &magic == MAGIC {
+        return Ok(Header::Valid {
+            bytes: MAGIC.len() as u64,
+            base: None,
+        });
+    }
+    if &magic != MAGIC_V2 {
+        return Ok(Header::BadMagic);
+    }
+    let mut fixed = [0_u8; 8 + 8 + 1];
+    if read_up_to(file, &mut fixed)? < fixed.len() {
+        return Ok(Header::BadMagic);
+    }
+    let len = u64::from_le_bytes(fixed[0..8].try_into().unwrap_or([0; 8]));
+    let hash = u64::from_le_bytes(fixed[8..16].try_into().unwrap_or([0; 8]));
+    let encoding_len = usize::from(fixed[16]);
+    let mut encoding = vec![0_u8; encoding_len];
+    if read_up_to(file, &mut encoding)? < encoding_len {
+        return Ok(Header::BadMagic);
+    }
+    let Ok(encoding) = String::from_utf8(encoding) else {
+        return Ok(Header::BadMagic);
     };
-    let count = reader.u32()?;
+    Ok(Header::Valid {
+        bytes: (MAGIC_V2.len() + fixed.len() + encoding_len) as u64,
+        base: Some(BaseFingerprint {
+            len,
+            hash,
+            encoding,
+        }),
+    })
+}
+
+/// CRC-32 of the next `length` bytes, streamed in bounded
+/// chunks. `None` when the file ends first: a torn record is
+/// detected without allocating its claimed length.
+fn payload_crc(file: &mut File, length: u32) -> Result<Option<u32>> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut remaining = u64::from(length);
+    let mut chunk = vec![0_u8; 64 * 1024];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(chunk.len() as u64)).unwrap_or(chunk.len());
+        let read = read_up_to(file, &mut chunk[..want])?;
+        if read < want {
+            return Ok(None);
+        }
+        hasher.update(&chunk[..read]);
+        remaining -= read as u64;
+    }
+    Ok(Some(hasher.finalize()))
+}
+
+/// Streaming decoder for one record payload of exactly
+/// `remaining` bytes. Every field is bounds-checked against
+/// the payload length before it is allocated, so a corrupt
+/// length inside a checksummed payload cannot allocate past
+/// the record the checksum already bounded.
+struct PayloadReader<'a> {
+    file: &'a mut File,
+    remaining: u64,
+}
+
+impl PayloadReader<'_> {
+    fn take(&mut self, count: usize) -> Result<Option<Vec<u8>>> {
+        if count as u64 > self.remaining {
+            return Ok(None);
+        }
+        let mut bytes = vec![0_u8; count];
+        if read_up_to(self.file, &mut bytes)? < count {
+            return Ok(None);
+        }
+        self.remaining -= count as u64;
+        Ok(Some(bytes))
+    }
+
+    fn u8(&mut self) -> Result<Option<u8>> {
+        Ok(self.take(1)?.map(|bytes| bytes[0]))
+    }
+
+    fn u32(&mut self) -> Result<Option<u32>> {
+        Ok(self
+            .take(4)?
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4]))))
+    }
+
+    fn u64(&mut self) -> Result<Option<u64>> {
+        Ok(self
+            .take(8)?
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]))))
+    }
+}
+
+/// Decodes one transaction payload from the file at its
+/// current position. `None` is a structurally invalid
+/// payload; the caller treats it as a torn tail.
+fn decode_transaction(file: &mut File, payload_len: u32) -> Result<Option<Vec<Edit>>> {
+    let mut reader = PayloadReader {
+        file,
+        remaining: u64::from(payload_len),
+    };
+    let Some(count) = reader.u32()? else {
+        return Ok(None);
+    };
+    /* Each edit carries at least a kind, a position, and a
+     * length: a count the remaining payload cannot hold is
+     * invalid before any edit is read. */
+    if u64::from(count) > reader.remaining / 13 {
+        return Ok(None);
+    }
     let mut edits = Vec::new();
     for _ in 0..count {
-        let kind = reader.u8()?;
-        let position = usize::try_from(reader.u64()?).ok()?;
-        let text_len = usize::try_from(reader.u32()?).ok()?;
-        let text = String::from_utf8(reader.take(text_len)?.to_vec()).ok()?;
+        let (Some(kind), Some(position), Some(text_len)) =
+            (reader.u8()?, reader.u64()?, reader.u32()?)
+        else {
+            return Ok(None);
+        };
+        let Ok(position) = usize::try_from(position) else {
+            return Ok(None);
+        };
+        let Ok(text_len) = usize::try_from(text_len) else {
+            return Ok(None);
+        };
+        let Some(text) = reader.take(text_len)? else {
+            return Ok(None);
+        };
+        let Ok(text) = String::from_utf8(text) else {
+            return Ok(None);
+        };
         edits.push(match kind {
             1 => Edit::Insert { position, text },
             2 => Edit::Delete { position, text },
-            _ => return None,
+            _ => return Ok(None),
         });
     }
-    if reader.offset == payload.len() {
-        Some(edits)
-    } else {
-        None
-    }
+    Ok((reader.remaining == 0).then_some(edits))
 }
 
 /// Outcome of reading a journal file.
@@ -191,7 +316,13 @@ impl Journal {
             file.sync_data()?;
             header.len() as u64
         } else {
-            Self::replay(path)?.header_bytes
+            /* Only the header is read: replaying every record
+             * to learn its length made opening a journal cost
+             * a whole second recovery pass over the file. */
+            match read_header(&mut file)? {
+                Header::Valid { bytes, .. } => bytes,
+                Header::Empty | Header::BadMagic => 0,
+            }
         };
         Ok(Self {
             file,
@@ -255,11 +386,15 @@ impl Journal {
         }
         let payload = encode_transaction(edits)?;
         let length = u32::try_from(payload.len()).map_err(|_| Error::RecordTooLarge)?;
-        let mut record = Vec::with_capacity(payload.len() + 8);
-        record.extend_from_slice(&length.to_le_bytes());
-        record.extend_from_slice(&crc32(&payload).to_le_bytes());
-        record.extend_from_slice(&payload);
-        self.file.write_all(&record)?;
+        /* Header and payload are written as two writes rather
+         * than one copied record: a crash between them is the
+         * torn tail recovery already ignores, and a large
+         * transaction is not duplicated to append it. */
+        let mut header = [0_u8; 8];
+        header[..4].copy_from_slice(&length.to_le_bytes());
+        header[4..].copy_from_slice(&crc32(&payload).to_le_bytes());
+        self.file.write_all(&header)?;
+        self.file.write_all(&payload)?;
         self.file.sync_data()?;
         Ok(())
     }
@@ -299,6 +434,16 @@ impl Journal {
     /// incomplete or checksum-failing record; everything before it is
     /// valid, and the tail is reported through [`Replay::torn_tail`].
     ///
+    /// Records are streamed and validated one at a time: the
+    /// header is checked before any record is read, each
+    /// record's length is bounded before its payload is
+    /// touched, and its checksum is verified in bounded
+    /// chunks before it is decoded. A corrupt or hostile file
+    /// is therefore refused at the first bad record without
+    /// first reading the whole file into memory, however large
+    /// it is; transient memory is one chunk plus the decoded
+    /// transactions this call returns.
+    ///
     /// # Errors
     ///
     /// Returns an I/O error if an existing journal cannot be read.
@@ -310,86 +455,60 @@ impl Journal {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if bytes.is_empty() {
-            return Ok(Replay::default());
-        }
-        let bad_magic = Replay {
-            torn_tail: true,
-            ..Replay::default()
-        };
-        if bytes.len() < MAGIC.len() {
-            return Ok(bad_magic);
-        }
-        let (mut offset, base) = if &bytes[..MAGIC.len()] == MAGIC {
-            (MAGIC.len(), None)
-        } else if &bytes[..MAGIC_V2.len()] == MAGIC_V2 {
-            let mut reader = Reader {
-                bytes: &bytes,
-                offset: MAGIC_V2.len(),
-            };
-            let parsed = (|| {
-                let len = reader.u64()?;
-                let hash = reader.u64()?;
-                let encoding_len = usize::from(reader.u8()?);
-                let encoding = String::from_utf8(reader.take(encoding_len)?.to_vec()).ok()?;
-                Some((
-                    reader.offset,
-                    BaseFingerprint {
-                        len,
-                        hash,
-                        encoding,
-                    },
-                ))
-            })();
-            match parsed {
-                Some((offset, base)) => (offset, Some(base)),
-                None => return Ok(bad_magic),
+        let (header_bytes, base) = match read_header(&mut file)? {
+            Header::Empty => return Ok(Replay::default()),
+            Header::BadMagic => {
+                return Ok(Replay {
+                    torn_tail: true,
+                    ..Replay::default()
+                });
             }
-        } else {
-            return Ok(bad_magic);
+            Header::Valid { bytes, base } => (bytes, base),
         };
-        let header_bytes = offset as u64;
+        let mut offset = header_bytes;
         let mut transactions = Vec::new();
         let mut transaction_ends = Vec::new();
         let mut torn_tail = false;
         loop {
-            if offset == bytes.len() {
+            let mut header = [0_u8; 8];
+            let read = read_up_to(&mut file, &mut header)?;
+            if read == 0 {
                 break;
             }
-            let Some(header) = bytes.get(offset..offset + 8) else {
+            if read < header.len() {
                 torn_tail = true;
                 break;
-            };
-            let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-            let checksum = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            }
+            let length = u32::from_le_bytes(header[..4].try_into().unwrap_or([0; 4]));
+            let checksum = u32::from_le_bytes(header[4..].try_into().unwrap_or([0; 4]));
             if length > MAX_RECORD {
                 torn_tail = true;
                 break;
             }
-            let payload_start = offset + 8;
-            let payload_end = payload_start + length as usize;
-            let Some(payload) = bytes.get(payload_start..payload_end) else {
-                torn_tail = true;
-                break;
-            };
-            if crc32(payload) != checksum {
-                torn_tail = true;
-                break;
+            let payload_start = offset + header.len() as u64;
+            /* The checksum pass streams the payload without
+             * allocating it; only a payload that verifies is
+             * sought back to and decoded. */
+            match payload_crc(&mut file, length)? {
+                Some(actual) if actual == checksum => {}
+                _ => {
+                    torn_tail = true;
+                    break;
+                }
             }
-            let Some(edits) = decode_transaction(payload) else {
+            file.seek(SeekFrom::Start(payload_start))?;
+            let Some(edits) = decode_transaction(&mut file, length)? else {
                 torn_tail = true;
                 break;
             };
             transactions.push(edits);
-            offset = payload_end;
-            transaction_ends.push(offset as u64);
+            offset = payload_start + u64::from(length);
+            transaction_ends.push(offset);
         }
         Ok(Replay {
             transactions,
             transaction_ends,
-            valid_bytes: offset as u64,
+            valid_bytes: offset,
             header_bytes,
             torn_tail,
             base,

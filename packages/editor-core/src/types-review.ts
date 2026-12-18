@@ -35,6 +35,8 @@ export interface MergeSession {
   theirsName: string;
   conflicts: number;
   segments: MergeSegment[];
+  segmentsTotal: number;
+  segmentsTruncated: boolean;
 }
 
 export type MergeResolution =

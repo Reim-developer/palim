@@ -139,6 +139,12 @@
         {merge.theirsName}
       </span>
     </div>
+    {#if merge.segmentsTruncated}
+      <p class="panel-note">
+        Showing {merge.segments.length} of {merge.segmentsTotal} segments;
+        every conflict is shown.
+      </p>
+    {/if}
     {#each merge.segments as segment, segmentIndex (segmentIndex)}
       {#if segment.kind === "stable"}
         {#if segment.text !== ""}

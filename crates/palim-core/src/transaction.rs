@@ -25,7 +25,7 @@
 //! Resource use is bounded by [`TransactionLimits`]; oversized
 //! proposals fail validation before any document is examined.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 
@@ -251,7 +251,35 @@ impl VerifiedTransaction {
     /// failure found, or a bounds error when the proposal exceeds
     /// its limits.
     pub fn validate(&self, table: &PieceTable) -> Result<(), TransactionError> {
-        let failures = self.failures(table);
+        let failures = self.failures(table, None);
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(TransactionError::Validation(failures))
+        }
+    }
+
+    /// [`VerifiedTransaction::validate`], with the document
+    /// hash supplied by the caller instead of computed from
+    /// `table`. Validating many proposals against one document
+    /// then hashes the document once, not once per proposal.
+    /// The caller asserts `document_hash` is
+    /// [`ContentHash::of_table`] of `table` as it stands: the
+    /// precondition is checked against the supplied hash, so a
+    /// hash of some other text can falsely pass or fail it.
+    /// That assertion is the explicit price of the saved
+    /// hashing; when it cannot be made, use
+    /// [`VerifiedTransaction::validate`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`VerifiedTransaction::validate`].
+    pub fn validate_with_document_hash(
+        &self,
+        table: &PieceTable,
+        document_hash: ContentHash,
+    ) -> Result<(), TransactionError> {
+        let failures = self.failures(table, Some(document_hash));
         if failures.is_empty() {
             Ok(())
         } else {
@@ -369,7 +397,7 @@ impl VerifiedTransaction {
     /// Every validation failure, in a deterministic order: bounds
     /// first, then the precondition, then per-edit failures by
     /// edit index, then overlaps.
-    fn failures(&self, table: &PieceTable) -> Vec<EditFailure> {
+    fn failures(&self, table: &PieceTable, document_hash: Option<ContentHash>) -> Vec<EditFailure> {
         let mut failures = Vec::new();
         let replacement_bytes: usize = self.edits.iter().map(|edit| edit.replacement.len()).sum();
         let expected_bytes: usize = self.edits.iter().map(|edit| edit.expected.len()).sum();
@@ -391,7 +419,7 @@ impl VerifiedTransaction {
             return failures;
         }
         if let Some(expected) = self.precondition {
-            let actual = ContentHash::of_table(table);
+            let actual = document_hash.unwrap_or_else(|| ContentHash::of_table(table));
             if actual != expected {
                 failures.push(EditFailure {
                     edit: None,
@@ -909,9 +937,14 @@ impl MultiDocumentTransaction {
                 return Err(TransactionError::DuplicateDocument(plan.id.clone()));
             }
         }
-        let mut supplied = BTreeSet::new();
-        for (id, _) in targets.iter() {
-            if !supplied.insert(*id) {
+        /* One index over the targets, built once: resolving
+         * each plan by scanning the target list made the whole
+         * transaction quadratic in the number of documents,
+         * and the compensating rollback repeated the scan per
+         * applied document. */
+        let mut target_index: HashMap<&str, usize> = HashMap::with_capacity(targets.len());
+        for (index, (id, _)) in targets.iter().enumerate() {
+            if target_index.insert(*id, index).is_some() {
                 return Err(TransactionError::DuplicateDocument((*id).to_owned()));
             }
         }
@@ -951,7 +984,7 @@ impl MultiDocumentTransaction {
         let mut resolved: Vec<usize> = Vec::with_capacity(self.plans.len());
         let mut failures = Vec::new();
         for plan in &self.plans {
-            let Some(index) = targets.iter().position(|(id, _)| *id == plan.id) else {
+            let Some(&index) = target_index.get(plan.id.as_str()) else {
                 return Err(TransactionError::MissingDocument(plan.id.clone()));
             };
             if let Err(TransactionError::Validation(plan_failures)) =
@@ -978,10 +1011,10 @@ impl MultiDocumentTransaction {
                 Err(error) => {
                     let apply_error = error.to_string();
                     let failures = rollback_applied(&applied, |done| {
-                        let Some(target) = targets.iter_mut().find(|(id, _)| *id == done.id) else {
+                        let Some(&index) = target_index.get(done.id.as_str()) else {
                             return Err("target document no longer supplied".to_owned());
                         };
-                        target
+                        targets[index]
                             .1
                             .rollback_verified(&done.applied)
                             .map(|_| ())

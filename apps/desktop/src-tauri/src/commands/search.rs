@@ -31,15 +31,40 @@ pub fn find(state: State<'_, EditorState>, id: u64, query: &str) -> Result<FindR
         let offsets = document.table().find_all(query);
         let total = offsets.len();
         let mut matches = Vec::new();
+        /* Offsets ascend, so line and column advance
+         * incrementally over the disjoint spans between
+         * matches. Locating each match from its line start
+         * instead rescanned the line per match, which is
+         * quadratic when a thousand matches share one huge
+         * line. */
+        let mut previous: Option<(usize, usize, usize)> = None;
         for offset in offsets.into_iter().take(FIND_LIMIT) {
-            let low = document.table().line_at_offset(offset);
-            let line_start = document.table().line_start(low).unwrap_or(0);
-            let column = document
-                .table()
-                .text_range(line_start..offset)
-                .map_or(0, |text| text.chars().count());
+            let (line, column) = match previous {
+                None => {
+                    let line = document.table().line_at_offset(offset);
+                    let line_start = document.table().line_start(line).unwrap_or(0);
+                    let column = document.table().char_count_in(line_start..offset);
+                    (line, column)
+                }
+                Some((previous_offset, previous_line, previous_column)) => {
+                    let newlines = document.table().newlines_in(previous_offset..offset);
+                    if newlines == 0 {
+                        let column = previous_column
+                            + document.table().char_count_in(previous_offset..offset);
+                        (previous_line, column)
+                    } else {
+                        let line_start = document
+                            .table()
+                            .last_newline_in(previous_offset..offset)
+                            .map_or(previous_offset, |at| at + 1);
+                        let column = document.table().char_count_in(line_start..offset);
+                        (previous_line + newlines, column)
+                    }
+                }
+            };
+            previous = Some((offset, line, column));
             matches.push(FindMatch {
-                line: low,
+                line,
                 column,
                 offset,
             });
@@ -351,28 +376,159 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Builds the preview for one match: the line trimmed of
-/// leading whitespace, windowed around the match when the line
-/// is long, with the match's character offset inside it.
-fn preview_for(line: &str, column: usize) -> (String, usize) {
-    let trimmed = line.trim_start();
-    let trimmed_chars = line.chars().count() - trimmed.chars().count();
-    let column = column.saturating_sub(trimmed_chars);
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= PREVIEW_LIMIT {
-        return (trimmed.to_owned(), column);
+/// Characters in `bytes` under lossy UTF-8 decoding, the
+/// count `String::from_utf8_lossy(bytes).chars().count()`
+/// would give, without allocating the decoded string for a
+/// span that may be most of a huge line.
+fn lossy_char_count(bytes: &[u8]) -> usize {
+    bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty()))
+        .sum()
+}
+
+/// First character of `bytes` under lossy decoding. A lossy
+/// character is decided within its first four bytes, so a
+/// bounded prefix decides it; decoding the whole suffix to
+/// read one character made whole-word search quadratic.
+fn first_lossy_char(bytes: &[u8]) -> Option<char> {
+    String::from_utf8_lossy(&bytes[..bytes.len().min(8)])
+        .chars()
+        .next()
+}
+
+/// Last character of `bytes` under lossy decoding, from a
+/// bounded suffix: decoding resynchronizes at any leading or
+/// ASCII byte, and a character is at most four bytes, so the
+/// last character is decided inside the final eight bytes.
+fn last_lossy_char(bytes: &[u8]) -> Option<char> {
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(8)..])
+        .chars()
+        .next_back()
+}
+
+/// Byte offset and character count of the first
+/// non-whitespace character in `haystack[line_start..line_end]`,
+/// scanning only the leading whitespace itself.
+fn trimmed_line_start(haystack: &[u8], line_start: usize, line_end: usize) -> (usize, usize) {
+    let mut position = line_start;
+    let mut chars = 0_usize;
+    while position < line_end {
+        let first = haystack[position];
+        let width = match first {
+            0x00..=0x7f => 1,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            /* A continuation or invalid byte decodes lossily
+             * to the replacement character, not whitespace. */
+            _ => break,
+        };
+        if position + width > line_end {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&haystack[position..position + width]) else {
+            break;
+        };
+        let Some(ch) = text.chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        position += width;
+        chars += 1;
     }
-    let start = column.saturating_sub(80).min(chars.len() - PREVIEW_LIMIT);
-    let end = start + PREVIEW_LIMIT;
-    let mut preview = String::new();
-    if start > 0 {
-        preview.push('…');
+    (position, chars)
+}
+
+/// Cached facts about the line currently being previewed, so
+/// matches sharing a long line do not each rescan it: the
+/// line end, its trimmed start, and its trimmed character
+/// count are computed once per line, and each preview then
+/// extracts only its bounded window around the match.
+struct LinePreview {
+    start: usize,
+    end: usize,
+    trimmed_start: usize,
+    trimmed_chars: usize,
+    total_chars: Option<usize>,
+}
+
+impl LinePreview {
+    fn new(haystack: &[u8], line_start: usize, position: usize) -> Self {
+        let mut end =
+            memchr::memchr(b'\n', &haystack[position..]).map_or(haystack.len(), |at| position + at);
+        if end > line_start && haystack[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let (trimmed_start, trimmed_chars) = trimmed_line_start(haystack, line_start, end);
+        Self {
+            start: line_start,
+            end,
+            trimmed_start,
+            trimmed_chars,
+            total_chars: None,
+        }
     }
-    preview.extend(&chars[start..end]);
-    if end < chars.len() {
-        preview.push('…');
+
+    /// The preview for a match at byte `position` whose
+    /// character column in the untrimmed line is `column`:
+    /// the line trimmed of leading whitespace, windowed
+    /// around the match when the line is long, with the
+    /// match's character offset inside the preview.
+    fn preview(&mut self, haystack: &[u8], position: usize, column: usize) -> (String, usize) {
+        let column = column.saturating_sub(self.trimmed_chars);
+        let total = *self
+            .total_chars
+            .get_or_insert_with(|| lossy_char_count(&haystack[self.trimmed_start..self.end]));
+        if total <= PREVIEW_LIMIT {
+            return (
+                String::from_utf8_lossy(&haystack[self.trimmed_start..self.end]).into_owned(),
+                column,
+            );
+        }
+        let start = column.saturating_sub(80).min(total - PREVIEW_LIMIT);
+        let end = start + PREVIEW_LIMIT;
+        let needed_before = column - start;
+        let needed_after = end - column;
+        /* Extract only the window: at most PREVIEW_LIMIT
+         * characters on either side of the match, each at
+         * most four source bytes. The prefix slice starts a
+         * margin before the window so lossy decoding has
+         * resynchronized by the window's first character;
+         * the suffix starts at the match (or at the trimmed
+         * start, when the match lies in the trimmed leading
+         * whitespace), which is a decoding boundary. */
+        let prefix_start = position
+            .saturating_sub(needed_before * 4 + 16)
+            .max(self.trimmed_start)
+            .min(position);
+        let prefix: String = String::from_utf8_lossy(&haystack[prefix_start..position])
+            .chars()
+            .rev()
+            .take(needed_before)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let suffix_start = position.max(self.trimmed_start);
+        let suffix_end = (suffix_start + needed_after * 4 + 16).min(self.end);
+        let suffix: String = String::from_utf8_lossy(&haystack[suffix_start..suffix_end])
+            .chars()
+            .take(needed_after)
+            .collect();
+        let mut preview = String::new();
+        if start > 0 {
+            preview.push('…');
+        }
+        preview.push_str(&prefix);
+        preview.push_str(&suffix);
+        if end < total {
+            preview.push('…');
+        }
+        (preview, needed_before + usize::from(start > 0))
     }
-    (preview, column - start + usize::from(start > 0))
 }
 
 impl FolderSearch {
@@ -401,37 +557,49 @@ impl FolderSearch {
             },
         );
         let mut count = 0_usize;
+        /* Line, line start, and column advance incrementally
+         * over the disjoint spans between accepted matches,
+         * and the preview line facts are cached per line.
+         * Locating each match from its line boundaries and
+         * collecting the whole line per match was quadratic
+         * when many matches shared one long line (a minified
+         * file, a log line), and the whole-word check decoded
+         * the whole prefix and suffix per match. */
         let mut cursor = 0_usize;
         let mut line = 0_usize;
+        let mut line_start = 0_usize;
+        let mut column = 0_usize;
+        let mut preview_line: Option<LinePreview> = None;
         for position in finder.find_iter(&folded) {
             if self.whole_word {
-                let before = String::from_utf8_lossy(&haystack[..position])
-                    .chars()
-                    .next_back();
-                let after = String::from_utf8_lossy(&haystack[position + self.needle.len()..])
-                    .chars()
-                    .next();
+                let before = last_lossy_char(&haystack[..position]);
+                let after = first_lossy_char(&haystack[position + self.needle.len()..]);
                 if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
                     continue;
                 }
             }
-            line += memchr::memchr_iter(b'\n', &haystack[cursor..position]).count();
-            cursor = position;
             count += 1;
             self.total += 1;
             if self.matches.len() >= FOLDER_MATCH_LIMIT {
                 continue;
             }
-            let line_start = memchr::memrchr(b'\n', &haystack[..position]).map_or(0, |at| at + 1);
-            let line_end = memchr::memchr(b'\n', &haystack[position..])
-                .map_or(haystack.len(), |at| position + at);
-            let line_bytes = &haystack[line_start..line_end];
-            let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-            let line_text = String::from_utf8_lossy(line_bytes);
-            let column = String::from_utf8_lossy(&haystack[line_start..position])
-                .chars()
-                .count();
-            let (preview, preview_column) = preview_for(&line_text, column);
+            let span = &haystack[cursor..position];
+            let newlines = memchr::memchr_iter(b'\n', span).count();
+            if newlines > 0 {
+                line += newlines;
+                line_start = cursor + memchr::memrchr(b'\n', span).map_or(0, |at| at + 1);
+                column = lossy_char_count(&haystack[line_start..position]);
+                preview_line = None;
+            } else {
+                column += lossy_char_count(span);
+            }
+            cursor = position;
+            let cached = preview_line
+                .get_or_insert_with(|| LinePreview::new(haystack, line_start, position));
+            if cached.start != line_start {
+                *cached = LinePreview::new(haystack, line_start, position);
+            }
+            let (preview, preview_column) = cached.preview(haystack, position, column);
             self.matches.push(FolderMatch {
                 path: path.display().to_string(),
                 relative_path: relative_path.clone(),
@@ -743,5 +911,177 @@ mod folder_search_tests {
         let result = search_folder_at(&root, "", false, false, &[]).unwrap();
         assert_eq!(result.total, 0);
         assert!(search_folder_at(&root.join("notes.md"), "x", false, false, &[]).is_err());
+    }
+
+    /// The naive preview the incremental one replaces:
+    /// whole-line lossy decode, trim, collect every char,
+    /// window. Kept here as the oracle.
+    fn naive_preview(line: &[u8], column: usize) -> (String, usize) {
+        let line = String::from_utf8_lossy(line);
+        let trimmed = line.trim_start();
+        let trimmed_chars = line.chars().count() - trimmed.chars().count();
+        let column = column.saturating_sub(trimmed_chars);
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() <= PREVIEW_LIMIT {
+            return (trimmed.to_owned(), column);
+        }
+        let start = column.saturating_sub(80).min(chars.len() - PREVIEW_LIMIT);
+        let end = start + PREVIEW_LIMIT;
+        let mut preview = String::new();
+        if start > 0 {
+            preview.push('…');
+        }
+        preview.extend(&chars[start..end]);
+        if end < chars.len() {
+            preview.push('…');
+        }
+        (preview, column - start + usize::from(start > 0))
+    }
+
+    #[test]
+    fn preview_matches_the_naive_whole_line_preview() {
+        let mut cases: Vec<(Vec<u8>, &[u8])> = Vec::new();
+        cases.push((
+            format!("{}needle{}", "a".repeat(5_000), "b".repeat(5_000)).into_bytes(),
+            b"needle",
+        ));
+        cases.push((
+            format!("needle{}", "b".repeat(5_000)).into_bytes(),
+            b"needle",
+        ));
+        cases.push((
+            format!("{}needle", "a".repeat(5_000)).into_bytes(),
+            b"needle",
+        ));
+        cases.push((
+            format!("{}needle{}", "é".repeat(1_000), "é".repeat(1_000)).into_bytes(),
+            b"needle",
+        ));
+        cases.push((
+            format!("{}needle{}", " ".repeat(1_000), "x".repeat(1_000)).into_bytes(),
+            b"needle",
+        ));
+        cases.push((
+            format!("{}needle{}", "\u{2003}".repeat(300), "x".repeat(1_000)).into_bytes(),
+            b"needle",
+        ));
+        cases.push((b"short needle line".to_vec(), b"needle"));
+        let mut invalid = vec![0xff_u8; 2_000];
+        invalid.extend_from_slice(b" needle ");
+        invalid.extend_from_slice(&[0xe2, 0x82]);
+        invalid.extend_from_slice(&"y".repeat(2_000).into_bytes());
+        cases.push((invalid, b"needle"));
+        let mut invalid_run = Vec::new();
+        for _ in 0..1_000 {
+            invalid_run.extend_from_slice(&[0xf0, 0x9f, 0x92]);
+        }
+        invalid_run.extend_from_slice(b"needle");
+        invalid_run.extend_from_slice(&[0x80; 500]);
+        cases.push((invalid_run, b"needle"));
+        cases.push((
+            format!("{}needle{}", " ".repeat(1_000), "x".repeat(1_000)).into_bytes(),
+            b"   ",
+        ));
+        for (line, needle) in cases {
+            let mut haystack = line.clone();
+            haystack.extend_from_slice(b"\r\nnext\n");
+            let finder = memchr::memmem::Finder::new(needle);
+            let mut cache = LinePreview::new(&haystack, 0, 0);
+            let stripped = line.strip_suffix(b"\r").unwrap_or(&line);
+            for position in finder.find_iter(&line) {
+                let column = lossy_char_count(&haystack[..position]);
+                assert_eq!(
+                    cache.preview(&haystack, position, column),
+                    naive_preview(stripped, column),
+                    "preview diverged at byte {position} of {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_helpers_match_whole_decoding() {
+        let alphabet: &[u8] = &[
+            b'a', b' ', 0x80, 0xbf, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x92, 0xff, b'\n',
+        ];
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..500 {
+            let len = (next() % 64) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| alphabet[usize::try_from(next() % alphabet.len() as u64).unwrap_or(0)])
+                .collect();
+            let whole = String::from_utf8_lossy(&bytes);
+            assert_eq!(lossy_char_count(&bytes), whole.chars().count(), "{bytes:?}");
+            assert_eq!(first_lossy_char(&bytes), whole.chars().next(), "{bytes:?}");
+            assert_eq!(
+                last_lossy_char(&bytes),
+                whole.chars().next_back(),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_line_many_matches_columns_and_previews() {
+        let (_guard, root) = fixture("longline");
+        let line = format!("{}needle", "a".repeat(997)).repeat(50);
+        std::fs::write(root.join("long.txt"), format!("{line}\nsecond needle\n")).unwrap();
+        let result = search_folder_at(&root, "needle", true, false, &[]).unwrap();
+        let long: Vec<&FolderMatch> = result
+            .matches
+            .iter()
+            .filter(|found| found.relative_path == "long.txt")
+            .collect();
+        assert_eq!(long.len(), 51);
+        assert_eq!(
+            (long[0].line, long[0].column, long[0].preview_column),
+            (0, 997, 81)
+        );
+        assert!(long[0].preview.starts_with('…'));
+        assert_eq!(
+            &long[0].preview.chars().skip(81).take(6).collect::<String>(),
+            "needle"
+        );
+        let last_long = long[49];
+        assert_eq!(last_long.column, 49 * 1003 + 997);
+        assert_eq!(last_long.preview_column, 235);
+        assert_eq!(last_long.preview.chars().count(), 241);
+        assert!(!last_long.preview.ends_with('…'));
+        assert_eq!((long[50].line, long[50].column), (1, 7));
+        assert_eq!(long[50].preview, "second needle");
+    }
+
+    #[test]
+    fn whole_word_on_a_long_invalid_line() {
+        let mut haystack = vec![0xff_u8; 10_000];
+        haystack.extend_from_slice(b" needle ");
+        haystack.extend_from_slice(&[0xff; 100]);
+        haystack.extend_from_slice(b"needle");
+        haystack.extend_from_slice(b" xneedle");
+        let mut search = FolderSearch {
+            root: PathBuf::from("/"),
+            needle: b"needle".to_vec(),
+            query_chars: 6,
+            case_sensitive: true,
+            whole_word: true,
+            matches: Vec::new(),
+            total: 0,
+            files: 0,
+            skipped_files: 0,
+        };
+        /* The third occurrence is preceded by a word character
+         * and rejected; the invalid bytes decode lossily to a
+         * non-word replacement character. */
+        assert_eq!(search.search_bytes(Path::new("/f.txt"), &haystack), 2);
+        assert_eq!(search.matches[0].column, 10_001);
+        /* Window shifted to fill the preview near the line end. */
+        assert_eq!(search.matches[0].preview_column, 120);
+        assert_eq!(search.matches[1].column, 10_001 + 6 + 1 + 100);
     }
 }

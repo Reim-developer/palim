@@ -26,3 +26,12 @@ mod merge_limits_before_split;
 
 #[path = "regressions/009_AdjacentDeletionRollback.rs"]
 mod adjacent_deletion_rollback;
+
+#[path = "regressions/010_MergeDiffBounds.rs"]
+mod merge_diff_bounds;
+
+#[path = "regressions/011_JournalStreamingReplay.rs"]
+mod journal_streaming_replay;
+
+#[path = "regressions/012_MultiDocumentResolution.rs"]
+mod multi_document_resolution;
