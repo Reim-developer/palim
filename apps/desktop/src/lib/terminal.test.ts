@@ -5,16 +5,22 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  EarlyOutputBuffer,
+  MAX_EARLY_OUTPUT_BYTES,
   TERMINAL_DEFAULT_HEIGHT,
   TERMINAL_MIN_HEIGHT,
+  aggregateScrollback,
   chunkInput,
   clampPanelHeight,
   decodeOutputChunk,
   exitMessage,
+  isAllowedTerminalLink,
   markExited,
   nextTitle,
   removeTab,
+  terminalKeyDecision,
 } from "@/lib/terminal";
+import type { KeyBinding } from "@palim/keybindings";
 import type { TerminalTab } from "@/lib/terminal";
 
 function tab(key: number, sessionId: number | null, title = "sh"): TerminalTab {
@@ -25,6 +31,7 @@ function tab(key: number, sessionId: number | null, title = "sh"): TerminalTab {
     title,
     status: "running",
     exitCode: null,
+    exitSignal: null,
     error: "",
   };
 }
@@ -59,8 +66,12 @@ describe("markExited", () => {
   });
 
   it("reports signal exits without inventing a code", () => {
-    const exited = markExited([tab(1, 10)], 10, null);
-    expect(exitMessage(exited[0] as TerminalTab)).toBe("Process exited");
+    const exited = markExited([tab(1, 10)], 10, null, "Terminated");
+    expect(exitMessage(exited[0] as TerminalTab)).toBe(
+      "Process exited by signal (Terminated)",
+    );
+    const unnamed = markExited([tab(1, 10)], 10, null);
+    expect(exitMessage(unnamed[0] as TerminalTab)).toBe("Process exited");
     expect(exitMessage(tab(2, 11))).toBe("");
     const coded = markExited([tab(1, 10)], 10, 130);
     expect(exitMessage(coded[0] as TerminalTab)).toBe(
@@ -108,5 +119,99 @@ describe("decodeOutputChunk", () => {
     const bytes = decodeOutputChunk(btoa("\xff\xfe\x1b[31m"));
     expect([...bytes]).toEqual([255, 254, 27, 91, 51, 49, 109]);
     expect(decodeOutputChunk("").length).toBe(0);
+  });
+});
+
+describe("aggregateScrollback", () => {
+  it("honors the setting within the aggregate bound", () => {
+    expect(aggregateScrollback(5000, 1)).toBe(5000);
+    expect(aggregateScrollback(5000, 16)).toBe(5000);
+    expect(aggregateScrollback(100000, 1)).toBe(100000);
+    expect(aggregateScrollback(100000, 16)).toBe(6250);
+    expect(aggregateScrollback(0, 4)).toBe(0);
+    expect(aggregateScrollback(Number.NaN, 4)).toBe(0);
+  });
+});
+
+describe("isAllowedTerminalLink", () => {
+  it("allows http, https, and mailto only", () => {
+    expect(isAllowedTerminalLink("https://example.com/x")).toBe(true);
+    expect(isAllowedTerminalLink("http://example.com")).toBe(true);
+    expect(isAllowedTerminalLink("mailto:a@example.com")).toBe(true);
+    expect(isAllowedTerminalLink("file:///etc/passwd")).toBe(false);
+    expect(isAllowedTerminalLink("javascript:alert(1)")).toBe(false);
+    expect(isAllowedTerminalLink("vscode://file/etc/passwd")).toBe(false);
+    expect(isAllowedTerminalLink("data:text/html,hi")).toBe(false);
+    expect(isAllowedTerminalLink("not a url")).toBe(false);
+    expect(isAllowedTerminalLink("")).toBe(false);
+  });
+});
+
+describe("EarlyOutputBuffer", () => {
+  it("bounds per-session bytes and expires entries", () => {
+    const buffer = new EarlyOutputBuffer();
+    const chunk = new Uint8Array(MAX_EARLY_OUTPUT_BYTES);
+    expect(buffer.add(1, { seq: 1, data: chunk }, 1000)).toBe(true);
+    expect(buffer.add(1, { seq: 2, data: new Uint8Array(1) }, 1000)).toBe(
+      false,
+    );
+    expect(buffer.take(1, 1000)).toHaveLength(1);
+    expect(buffer.totalBytes).toBe(0);
+    buffer.add(2, { seq: 1, data: new Uint8Array(4) }, 1000);
+    buffer.addExit(2, 3, null, 1000);
+    expect(buffer.take(2, 1000 + 10001)).toEqual([]);
+    expect(buffer.takeExit(2, 1000 + 10001)).toBeNull();
+  });
+
+  it("keeps exits with their signal", () => {
+    const buffer = new EarlyOutputBuffer();
+    buffer.addExit(7, null, "Hangup", 0);
+    expect(buffer.takeExit(7, 1)).toEqual({ code: null, signal: "Hangup" });
+    expect(buffer.takeExit(7, 1)).toBeNull();
+  });
+});
+
+describe("terminalKeyDecision", () => {
+  const bindings: KeyBinding[] = [
+    {
+      command: "toggleTerminal",
+      label: "Toggle terminal",
+      keys: "space t",
+      scope: "normal",
+    },
+    {
+      command: "newTerminal",
+      label: "New terminal",
+      keys: "ctrl+alt+`",
+      scope: "global",
+    },
+    { command: "save", label: "Save", keys: "ctrl+s", scope: "global" },
+  ];
+
+  it("dispatches a rebound chord and passes shell keys", () => {
+    expect(terminalKeyDecision(bindings, "ctrl+alt+`", "")).toEqual({
+      action: "dispatch",
+      command: "newTerminal",
+    });
+    expect(terminalKeyDecision(bindings, "ctrl+s", "")).toEqual({
+      action: "pass",
+    });
+    expect(terminalKeyDecision(bindings, "a", "")).toEqual({
+      action: "pass",
+    });
+  });
+
+  it("supports a sequence rebound in normal scope", () => {
+    expect(terminalKeyDecision(bindings, "space", "")).toEqual({
+      action: "pending",
+      pending: "space",
+    });
+    expect(terminalKeyDecision(bindings, "t", "space")).toEqual({
+      action: "dispatch",
+      command: "toggleTerminal",
+    });
+    expect(terminalKeyDecision(bindings, "x", "space")).toEqual({
+      action: "swallow",
+    });
   });
 });

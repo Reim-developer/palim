@@ -16,6 +16,7 @@ import {
   focusSearchQuery,
   isEditableTarget,
 } from "@/lib/dom";
+import { terminalKeyDecision } from "@/lib/terminal";
 import { editor } from "@/state/editor.svelte";
 import { keyBindings } from "@/state/keybindings.svelte";
 import { settings } from "@/state/settings.svelte";
@@ -261,6 +262,7 @@ function dispatch(command: CommandId): void {
 /** Attach the window keydown dispatcher; returns a detach function. */
 export function attachKeyboard(): () => void {
   let pending = "";
+  let pendingTerminal = "";
   const setPending = (keys: string): void => {
     pending = keys;
     editor.pendingKeys = keys;
@@ -324,22 +326,65 @@ export function attachKeyboard(): () => void {
       return; // The palette input handles its own keys.
     }
 
-    /* Inside the terminal, keys belong to the shell. Only the
-     * toggle and new-terminal commands are intercepted; editor
-     * shortcuts never leak in, and Escape reaches programs
-     * running in the terminal. */
+    /* Inside the terminal emulator, keys belong to the shell.
+     * Only the toggle and new-terminal commands are
+     * intercepted, however they are rebound (chord, sequence,
+     * either scope), and interception stops the event so the
+     * shell never sees it. Editor shortcuts never leak in, and
+     * Escape reaches programs running in the terminal. */
+    if (
+      event.target instanceof HTMLElement &&
+      event.target.closest(".terminal-host")
+    ) {
+      if (chord) {
+        const decision = terminalKeyDecision(
+          keyBindings.bindings,
+          chord,
+          pendingTerminal,
+        );
+        if (decision.action === "dispatch") {
+          event.preventDefault();
+          event.stopPropagation();
+          pendingTerminal = "";
+          dispatch(decision.command);
+        } else if (decision.action === "pending") {
+          event.preventDefault();
+          event.stopPropagation();
+          pendingTerminal = decision.pending;
+        } else if (decision.action === "swallow") {
+          event.preventDefault();
+          event.stopPropagation();
+          pendingTerminal = "";
+        }
+      }
+      return;
+    }
+    pendingTerminal = "";
+
+    /* Panel chrome (tabs, buttons, separator) is not the
+     * shell: global commands still work there, and the
+     * control's own keys (arrows on tabs and the separator,
+     * Enter and Space on buttons) are never swallowed. */
     if (
       event.target instanceof HTMLElement &&
       event.target.closest(".terminal-panel")
     ) {
       if (chord) {
-        const binding = findBinding(keyBindings.bindings, chord, "global");
-        if (
-          binding &&
-          (binding.command === "toggleTerminal" ||
-            binding.command === "newTerminal")
-        ) {
+        const decision = terminalKeyDecision(
+          keyBindings.bindings,
+          chord,
+          "",
+        );
+        if (decision.action === "dispatch") {
           event.preventDefault();
+          event.stopPropagation();
+          dispatch(decision.command);
+          return;
+        }
+        const binding = findBinding(keyBindings.bindings, chord, "global");
+        if (binding && EDITABLE_GLOBAL.has(binding.command)) {
+          event.preventDefault();
+          event.stopPropagation();
           dispatch(binding.command);
         }
       }
@@ -358,6 +403,37 @@ export function attachKeyboard(): () => void {
       return;
     }
 
+    /* Complete a pending sequence ("space e", "g g"). An unknown
+     * completion is swallowed, never typed. */
+    if (pending) {
+      event.preventDefault();
+      const candidate = `${pending} ${chord}`;
+      setPending("");
+      const binding = chord
+        ? findBinding(keyBindings.bindings, candidate, scope())
+        : undefined;
+      if (
+        binding &&
+        (editor.stats || WELCOME_COMMANDS.has(binding.command))
+      ) {
+        dispatch(binding.command);
+      }
+      return;
+    }
+
+    /* Start a sequence when this chord prefixes one in the
+     * current scope: normal sequences in Normal mode, global
+     * sequences in either mode. This makes the leader binding
+     * itself a pure prefix while any sequence uses it. */
+    if (
+      chord &&
+      hasSequencePrefix(keyBindings.bindings, chord, scope())
+    ) {
+      event.preventDefault();
+      setPending(chord);
+      return;
+    }
+
     if (!editor.stats) {
       /* Welcome sheet: global commands that need no document. */
       if (chord) {
@@ -370,31 +446,6 @@ export function attachKeyboard(): () => void {
       return;
     }
 
-    /* Complete a pending sequence ("space e", "g g"). An unknown
-     * completion is swallowed, never typed. */
-    if (pending) {
-      event.preventDefault();
-      const candidate = `${pending} ${chord}`;
-      setPending("");
-      const binding = chord
-        ? findBinding(keyBindings.bindings, candidate, scope())
-        : undefined;
-      if (binding) dispatch(binding.command);
-      return;
-    }
-
-    /* Start a sequence when this chord prefixes one. This makes
-     * the leader binding itself a pure prefix while any sequence
-     * uses it. */
-    if (
-      editor.mode === "normal" &&
-      chord &&
-      hasSequencePrefix(keyBindings.bindings, chord, "normal")
-    ) {
-      event.preventDefault();
-      setPending(chord);
-      return;
-    }
 
     /* The completion popup owns navigation keys while open. */
     if (editor.completion) {

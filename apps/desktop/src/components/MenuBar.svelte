@@ -225,7 +225,7 @@
             hint: hint("newTerminal"),
             disabled: !terminal.available,
             refocusEditor: false,
-            run: () => terminal.newTerminal(),
+            run: () => { terminal.newTerminal(); },
           },
           "separator",
           {

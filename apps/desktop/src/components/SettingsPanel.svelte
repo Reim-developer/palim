@@ -53,7 +53,6 @@
       }
       const chord = eventToKeys(event);
       if (!chord) return; // Lone modifier: keep waiting.
-      const binding = keyBindings.bindingFor(current.command);
       /* Sequence prefixes are whatever the current bindings
        * use, not a hard-coded leader. */
       const prefixes = new Set(
@@ -61,10 +60,12 @@
           .filter((entry) => isSequence(entry.keys))
           .map((entry) => entry.keys.split(" ")[0]),
       );
+      /* A chord that prefixes an existing sequence starts a
+       * sequence capture, so any command can be rebound to a
+       * sequence; the leader itself stays a single chord. */
       if (
         !current.first &&
-        binding &&
-        isSequence(binding.keys) &&
+        current.command !== "leader" &&
         prefixes.has(chord)
       ) {
         capture = { command: current.command, first: chord };

@@ -4,34 +4,128 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
+  import { onMount } from "svelte";
   import Icon from "@/components/Icon.svelte";
   import TerminalView from "@/components/TerminalView.svelte";
+  import { TERMINAL_MIN_HEIGHT } from "@/lib/terminal";
   import { focusEditor } from "@/lib/dom";
   import { keyBindings } from "@/state/keybindings.svelte";
   import { terminal } from "@/state/terminal.svelte";
 
   /* Bottom terminal panel: session tabs, new and close actions,
    * and one emulator view per session. Height is dragged from
-   * the top edge; the panel is a card like every other surface. */
+   * the top edge or adjusted with the keyboard on the
+   * separator; the panel is a card like every other surface. */
 
-  function startResize(event: MouseEvent): void {
+  let viewportHeight = $state(
+    typeof window === "undefined" ? 900 : window.innerHeight,
+  );
+  const maxHeight = $derived(
+    Math.max(TERMINAL_MIN_HEIGHT, Math.floor(viewportHeight * 0.8)),
+  );
+
+  onMount(() => {
+    const onResize = (): void => {
+      viewportHeight = window.innerHeight;
+      terminal.reclampHeight();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  });
+
+  function startResize(event: PointerEvent): void {
     event.preventDefault();
+    const target = event.currentTarget as HTMLElement;
+    target.setPointerCapture(event.pointerId);
     const startY = event.clientY;
     const startHeight = terminal.height;
-    const move = (moveEvent: MouseEvent): void => {
+    const move = (moveEvent: PointerEvent): void => {
       terminal.setHeight(startHeight + (startY - moveEvent.clientY));
     };
     const up = (): void => {
-      window.removeEventListener("mousemove", move);
-      window.removeEventListener("mouseup", up);
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", up);
+      target.removeEventListener("pointercancel", up);
     };
-    window.addEventListener("mousemove", move);
-    window.addEventListener("mouseup", up);
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", up);
+    target.addEventListener("pointercancel", up);
+  }
+
+  function resizeKeys(event: KeyboardEvent): void {
+    const step = event.shiftKey ? 50 : 10;
+    switch (event.key) {
+      case "ArrowUp":
+        event.preventDefault();
+        terminal.setHeight(terminal.height + step);
+        break;
+      case "ArrowDown":
+        event.preventDefault();
+        terminal.setHeight(terminal.height - step);
+        break;
+      case "PageUp":
+        event.preventDefault();
+        terminal.setHeight(terminal.height + 50);
+        break;
+      case "PageDown":
+        event.preventDefault();
+        terminal.setHeight(terminal.height - 50);
+        break;
+      case "Home":
+        event.preventDefault();
+        terminal.setHeight(TERMINAL_MIN_HEIGHT);
+        break;
+      case "End":
+        event.preventDefault();
+        terminal.setHeight(maxHeight);
+        break;
+      default:
+        break;
+    }
   }
 
   function closePanel(): void {
     terminal.open = false;
     focusEditor();
+  }
+
+  function statusText(status: string): string {
+    return status === "running" ? "" : `, ${status}`;
+  }
+
+  /* Tab list keyboard support: arrows move between sessions,
+   * Home and End jump, Delete closes. Activation is
+   * automatic, as in the editor tab strip. */
+  function tabKeys(event: KeyboardEvent, key: number): void {
+    const index = terminal.tabs.findIndex((tab) => tab.key === key);
+    if (index === -1) return;
+    let nextIndex: number | null = null;
+    switch (event.key) {
+      case "ArrowRight":
+        nextIndex = (index + 1) % terminal.tabs.length;
+        break;
+      case "ArrowLeft":
+        nextIndex =
+          (index - 1 + terminal.tabs.length) % terminal.tabs.length;
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = terminal.tabs.length - 1;
+        break;
+      case "Delete":
+        event.preventDefault();
+        void terminal.closeTab(key);
+        return;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const next = terminal.tabs[nextIndex];
+    if (!next) return;
+    terminal.select(next.key, false);
+    document.getElementById(`palim-terminal-tab-${next.key}`)?.focus();
   }
 </script>
 
@@ -43,11 +137,21 @@
     aria-label="Terminal"
     hidden={!terminal.open}
   >
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <!-- Focusable separator: the ARIA window splitter pattern. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="terminal-resizer"
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Resize terminal panel"
+      aria-valuemin={TERMINAL_MIN_HEIGHT}
+      aria-valuemax={maxHeight}
+      aria-valuenow={terminal.height}
+      tabindex="0"
       title="Drag to resize"
-      onmousedown={startResize}
+      onpointerdown={startResize}
+      onkeydown={resizeKeys}
     ></div>
     <div class="terminal-head">
       <span class="terminal-title">Terminal</span>
@@ -60,10 +164,15 @@
             <button
               type="button"
               role="tab"
+              id="palim-terminal-tab-{tab.key}"
               aria-selected={terminal.activeKey === tab.key}
+              aria-controls="palim-terminal-panel-{tab.key}"
+              aria-label="{tab.title}{statusText(tab.status)}"
+              tabindex={terminal.activeKey === tab.key ? 0 : -1}
               class="terminal-tab-label"
               title={tab.title}
               onclick={() => terminal.select(tab.key)}
+              onkeydown={(event) => tabKeys(event, tab.key)}
             >
               {#if tab.status === "exited" || tab.status === "error"}
                 <span class="terminal-tab-dot" aria-hidden="true"></span>
