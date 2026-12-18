@@ -1,4 +1,4 @@
-//! Errors returned by the database viewer.
+//! Errors returned by the database sessions.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -13,6 +13,14 @@ pub enum DbError {
     NotSqlite(PathBuf),
     /// The statement is not a single read-only statement.
     NotReadOnly(String),
+    /// The statement is not allowed in write mode: transaction
+    /// control, attach, vacuum, and pragma statements are
+    /// refused because each has an explicit API or no place
+    /// in a bounded session.
+    StatementRejected(String),
+    /// A server database operation failed. The message is the
+    /// server's, with credentials never included.
+    Server(String),
     /// A caller-supplied bound was exceeded or invalid.
     InvalidRequest(String),
     /// The query exceeded its time budget and was interrupted.
@@ -30,7 +38,10 @@ impl fmt::Display for DbError {
             Self::NotSqlite(path) => {
                 write!(f, "{} is not a SQLite database", path.display())
             }
-            Self::NotReadOnly(reason) => write!(f, "statement rejected: {reason}"),
+            Self::NotReadOnly(reason) | Self::StatementRejected(reason) => {
+                write!(f, "statement rejected: {reason}")
+            }
+            Self::Server(reason) => write!(f, "{reason}"),
             Self::InvalidRequest(reason) => write!(f, "invalid request: {reason}"),
             Self::TimedOut => write!(f, "query exceeded its time budget"),
             Self::Sqlite(error) => write!(f, "{error}"),

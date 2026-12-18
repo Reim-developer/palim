@@ -1,10 +1,19 @@
-//! Statement guards: one read-only statement, nothing else.
+//! Statement guards for both session modes.
 //!
-//! Three independent layers reject writes, so no single check
-//! is load-bearing: the file is opened read-only with
-//! `query_only` set, the authorizer denies every action that
-//! is not a read, and the prepared statement must report
-//! itself read-only. This module owns the middle layer plus
+//! Read-only mode rejects writes with three independent
+//! layers, so no single check is load-bearing: the file is
+//! opened read-only with `query_only` set, the authorizer
+//! denies every action that is not a read, and the prepared
+//! statement must report itself read-only.
+//!
+//! Write mode is a separate, explicit session type. Its
+//! authorizer still denies reaching outside the one file
+//! (attach, detach, virtual-table modules, code-loading
+//! functions, and pragmas past the read-only list), and its
+//! statement check refuses transaction control in SQL text:
+//! transactions begin, commit, and roll back only through
+//! explicit API calls, never as a side effect of a statement
+//! the user pasted. This module owns both authorizers plus
 //! the single-statement lexer.
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -196,6 +205,152 @@ fn rest_is_trivia(bytes: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Authorizer callback for write mode: data and schema
+/// changes inside this one database are allowed; reaching
+/// outside it is not. Attach and detach would name other
+/// files, virtual-table creation would load a module by
+/// name, and pragmas past the read-only list can rewrite
+/// file-level settings (`journal_mode`, `writable_schema`,
+/// `user_version`). Transaction and savepoint actions are
+/// allowed here because the session's own explicit
+/// begin/commit/rollback calls need them; user statements
+/// naming them are refused earlier by
+/// [`check_write_statement`], so the allowance cannot be
+/// reached from statement text.
+pub fn authorize_write(context: AuthContext<'_>) -> Authorization {
+    let allowed = match context.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Recursive
+        | AuthAction::Insert { .. }
+        | AuthAction::Update { .. }
+        | AuthAction::Delete { .. }
+        | AuthAction::CreateTable { .. }
+        | AuthAction::CreateIndex { .. }
+        | AuthAction::CreateView { .. }
+        | AuthAction::CreateTrigger { .. }
+        | AuthAction::CreateTempTable { .. }
+        | AuthAction::CreateTempIndex { .. }
+        | AuthAction::CreateTempView { .. }
+        | AuthAction::CreateTempTrigger { .. }
+        | AuthAction::DropTable { .. }
+        | AuthAction::DropIndex { .. }
+        | AuthAction::DropView { .. }
+        | AuthAction::DropTrigger { .. }
+        | AuthAction::DropTempTable { .. }
+        | AuthAction::DropTempIndex { .. }
+        | AuthAction::DropTempView { .. }
+        | AuthAction::DropTempTrigger { .. }
+        | AuthAction::AlterTable { .. }
+        | AuthAction::Reindex { .. }
+        | AuthAction::Analyze { .. }
+        | AuthAction::Transaction { .. }
+        | AuthAction::Savepoint { .. } => true,
+        AuthAction::Function { function_name } => !DENIED_FUNCTIONS
+            .iter()
+            .any(|denied| denied.eq_ignore_ascii_case(function_name)),
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => {
+            (READ_PRAGMAS
+                .iter()
+                .any(|read| read.eq_ignore_ascii_case(pragma_name))
+                && pragma_value.is_none())
+                || ARG_PRAGMAS
+                    .iter()
+                    .any(|read| read.eq_ignore_ascii_case(pragma_name))
+        }
+        _ => false,
+    };
+    if allowed {
+        Authorization::Allow
+    } else {
+        Authorization::Deny
+    }
+}
+
+/// First keywords refused in a write statement. Each names
+/// an action with an explicit API (transaction control) or
+/// an effect outside one bounded statement (attach, vacuum,
+/// pragma setters, explain of a write is still a write plan
+/// the caller did not ask to run).
+const REFUSED_WRITE_KEYWORDS: &[&str] = &[
+    "attach",
+    "begin",
+    "commit",
+    "detach",
+    "end",
+    "pragma",
+    "release",
+    "rollback",
+    "savepoint",
+    "vacuum",
+];
+
+/// Checks one write statement.
+///
+/// It must be a single statement whose first keyword is
+/// not transaction control or another refused action. The
+/// keyword scan skips whitespace and
+/// comments, so a comment cannot smuggle `BEGIN` past it,
+/// and a `WITH` prefix is judged by the statement it
+/// introduces only through the authorizer and the prepared
+/// statement's own read-only report, which the caller also
+/// checks.
+///
+/// # Errors
+///
+/// Returns [`DbError::StatementRejected`] for empty,
+/// multi-statement, or refused-keyword input and
+/// [`DbError::InvalidRequest`] for oversized input.
+pub fn check_write_statement(sql: &str) -> Result<()> {
+    check_single_statement(sql).map_err(|error| match error {
+        DbError::NotReadOnly(reason) => DbError::StatementRejected(reason),
+        other => other,
+    })?;
+    if let Some(keyword) = first_keyword(sql) {
+        if REFUSED_WRITE_KEYWORDS.contains(&keyword.as_str()) {
+            return Err(DbError::StatementRejected(format!(
+                "{keyword} is not run as a statement; use the explicit session action"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The first bare word of a statement, lowercased, skipping
+/// whitespace and both comment forms. `None` when the
+/// statement starts with punctuation or a quote.
+fn first_keyword(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    loop {
+        match bytes.get(index) {
+            Some(byte) if byte.is_ascii_whitespace() => index += 1,
+            Some(b'-') if bytes.get(index + 1) == Some(&b'-') => {
+                index = skip_until(bytes, index + 2, b'\n');
+            }
+            Some(b'/') if bytes.get(index + 1) == Some(&b'*') => {
+                index = skip_block_comment(bytes, index + 2);
+            }
+            _ => break,
+        }
+    }
+    let start = index;
+    while bytes
+        .get(index)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+    {
+        index += 1;
+    }
+    if index == start {
+        None
+    } else {
+        Some(sql[start..index].to_ascii_lowercase())
+    }
 }
 
 #[cfg(test)]

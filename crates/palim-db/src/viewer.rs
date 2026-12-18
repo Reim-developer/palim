@@ -64,8 +64,10 @@ pub struct Page {
 /// `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only` is set, an
 /// authorizer denies every non-read action, and each prepared
 /// statement must report itself read-only before it runs.
-/// There is deliberately no read-write mode in this crate;
-/// opening for writing would be a separate, explicit API.
+/// Writing is a separate, explicit type:
+/// [`crate::Writable`]. The shared session machinery lives
+/// here so both modes page, bound, and time out identically;
+/// only the open flags, pragmas, and authorizer differ.
 pub struct Viewer {
     connection: Connection,
     path: PathBuf,
@@ -97,6 +99,13 @@ impl Viewer {
     /// As [`Viewer::open`], plus [`DbError::InvalidRequest`]
     /// for a zero or oversized budget.
     pub fn open_with_budget(path: &Path, budget: Duration) -> Result<Self> {
+        Self::open_mode(path, budget, false)
+    }
+
+    /// Opens the shared session in one mode. `writable` is
+    /// reachable only from [`crate::Writable::open`]; the
+    /// public viewer constructors always pass `false`.
+    pub(crate) fn open_mode(path: &Path, budget: Duration, writable: bool) -> Result<Self> {
         if budget.is_zero() || budget > Duration::from_secs(60) {
             return Err(DbError::InvalidRequest(
                 "query budget must be between 1ms and 60s".to_owned(),
@@ -109,10 +118,17 @@ impl Viewer {
         }
         check_header(path)?;
 
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        /* Neither mode creates a missing file: the header
+         * check above already required an existing SQLite
+         * database, and silently creating one where the user
+         * pointed at a typo would be a side effect. */
+        let flags = if writable {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let connection =
+            Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         // Bounded memory: a small page cache, no mmap of a
         // potentially huge file, and temp data spilled to
         // SQLite temp files. `temp_store = MEMORY` looks
@@ -122,15 +138,33 @@ impl Viewer {
         // FILE keeps RAM near the page cache. Temp files are
         // SQLite's own, deleted on close; the database file
         // itself is never written.
-        connection.execute_batch(
-            "PRAGMA query_only = ON; \
-             PRAGMA cache_size = -8000; \
-             PRAGMA mmap_size = 0; \
-             PRAGMA temp_store = FILE; \
-             PRAGMA busy_timeout = 2000;",
-        )?;
+        if writable {
+            /* Foreign keys are enforced in write mode: a
+             * session that can write must not silently break
+             * the schema's own integrity rules. Journal mode
+             * is left exactly as the file has it. */
+            connection.execute_batch(
+                "PRAGMA foreign_keys = ON; \
+                 PRAGMA cache_size = -8000; \
+                 PRAGMA mmap_size = 0; \
+                 PRAGMA temp_store = FILE; \
+                 PRAGMA busy_timeout = 2000;",
+            )?;
+        } else {
+            connection.execute_batch(
+                "PRAGMA query_only = ON; \
+                 PRAGMA cache_size = -8000; \
+                 PRAGMA mmap_size = 0; \
+                 PRAGMA temp_store = FILE; \
+                 PRAGMA busy_timeout = 2000;",
+            )?;
+        }
         apply_limits(&connection);
-        connection.authorizer(Some(guard::authorize))?;
+        if writable {
+            connection.authorizer(Some(guard::authorize_write))?;
+        } else {
+            connection.authorizer(Some(guard::authorize))?;
+        }
 
         let base = Instant::now();
         let deadline_ms = Arc::new(AtomicU64::new(u64::MAX));
@@ -362,14 +396,22 @@ impl Viewer {
         })
     }
 
-    fn arm_deadline(&self) {
+    pub(crate) const fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub(crate) fn arm_deadline(&self) {
         let elapsed = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
         let budget = u64::try_from(self.budget.as_millis()).unwrap_or(u64::MAX);
         self.deadline_ms
             .store(elapsed.saturating_add(budget), Ordering::Relaxed);
     }
 
-    fn map_step_error(error: rusqlite::Error) -> DbError {
+    pub(crate) fn disarm_deadline(&self) {
+        self.deadline_ms.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    pub(crate) fn map_step_error(error: rusqlite::Error) -> DbError {
         let interrupted = matches!(
             &error,
             rusqlite::Error::SqliteFailure(failure, _)
