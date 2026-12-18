@@ -19,9 +19,11 @@
  * User settings live in ~/.palim/settings.json, workspace
  * settings in <workspace>/.palim/settings.json, and workspace
  * wins, with one exception: terminal.shell and terminal.args
- * name a program to execute, so only user settings may set
- * them. A workspace value is ignored with a diagnostic, and
- * shell and arguments never compose across layers.
+ * name a program to execute, and the toggleTerminal and
+ * newTerminal bindings start or reveal a session, so only
+ * user settings may set them. A workspace value is ignored
+ * with a diagnostic, and shell and arguments never compose
+ * across layers.
  * Validation is built in rather than fetched from a schema
  * URL, so a typo is underlined the moment it is typed, offline,
  * with a "did you mean" suggestion. The same schema is shipped
@@ -35,6 +37,7 @@
 import {
   COMMAND_IDS,
   DEFAULT_BINDINGS,
+  TERMINAL_COMMANDS,
   getBinding,
   normalizeKeys,
   validateKeys,
@@ -146,6 +149,7 @@ export const SETTINGS_TEMPLATE = `{
     },
     "keyBindings": [
         // { "command": "palette", "keys": "ctrl+k" },
+        // toggleTerminal and newTerminal bind in user settings only.
     ],
 }
 `;
@@ -444,6 +448,7 @@ function validateTerminal(
 
 function validateKeyBindings(
   make: DiagnosticFactory,
+  settingsScope: SettingsScope,
   node: JsonNode,
   diagnostics: Diagnostic[],
 ): SettingsKeyBinding[] {
@@ -523,6 +528,20 @@ function validateKeyBindings(
           commandNode.start,
           commandNode.end,
           suggestion,
+        ),
+      );
+      continue;
+    }
+    if (
+      settingsScope === "workspace" &&
+      TERMINAL_COMMANDS.has(command as CommandId)
+    ) {
+      diagnostics.push(
+        make(
+          "error",
+          `"${command}" can only be bound in user settings; the workspace binding is ignored`,
+          commandNode.start,
+          keysNode.end,
         ),
       );
       continue;
@@ -667,7 +686,7 @@ export function parseSettings(
         terminal = validateTerminal(make, scope, property.value, diagnostics);
         break;
       case "keyBindings":
-        keyBindings = validateKeyBindings(make, property.value, diagnostics);
+        keyBindings = validateKeyBindings(make, scope, property.value, diagnostics);
         break;
       default: {
         const suggestion = suggest(property.key, ROOT_FIELDS);
@@ -701,9 +720,10 @@ export function parseSettings(
  * Merges layers in order over the defaults: later layers win.
  * The app passes user then workspace, so workspace overrides
  * user, and both override the built-in defaults, except
- * terminal.shell and terminal.args: a workspace layer never
- * supplies them, so a program and its arguments cannot compose
- * across layers. Key bindings
+ * terminal.shell, terminal.args, and the terminal command
+ * bindings: a workspace layer never supplies them, so a
+ * program and its arguments cannot compose across layers and
+ * a workspace cannot rebind session creation. Key bindings
  * override per command; commands no layer mentions keep their
  * default keys. Sources record which layer each value came from,
  * for the Settings UI provenance labels.
@@ -751,6 +771,9 @@ export function mergeSettings(layers: readonly SettingsLayer[]): EffectiveSettin
       terminalSources.scrollback = layer.source;
     }
     for (const entry of layer.settings.keyBindings) {
+      if (layer.source === "workspace" && TERMINAL_COMMANDS.has(entry.command)) {
+        continue;
+      }
       const current = byCommand.get(entry.command);
       if (!current) continue;
       byCommand.set(entry.command, {
@@ -971,7 +994,7 @@ export const SETTINGS_SCHEMA = {
     keyBindings: {
       type: "array",
       description:
-        "Key binding overrides. Later entries win; unlisted commands keep their default keys.",
+        "Key binding overrides. Later entries win; unlisted commands keep their default keys. toggleTerminal and newTerminal can only be bound in user settings; a workspace binding is ignored.",
       items: {
         type: "object",
         additionalProperties: false,

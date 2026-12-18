@@ -5,6 +5,7 @@
  */
 import {
   COMMAND_IDS,
+  TERMINAL_COMMANDS,
   normalizeKeys,
   validateKeys,
 } from "@palim/keybindings";
@@ -35,8 +36,9 @@ import { editor } from "@/state/editor.svelte";
  *
  * User settings live in ~/.palim/settings.json, workspace
  * settings in <workspace>/.palim/settings.json, and workspace
- * overrides user, except terminal.shell and terminal.args,
- * which only user settings may set. The Settings UI and the settings documents
+ * overrides user, except terminal.shell, terminal.args, and
+ * the terminal command bindings, which only user settings
+ * may set. The Settings UI and the settings documents
  * themselves are two views of the same text: editing the JSON
  * applies live (valid entries apply even beside a typo, a syntax
  * error keeps the last valid layer), and changing a binding in
@@ -351,6 +353,12 @@ export class SettingsStore {
     scope: BindingScope,
   ): Promise<boolean> {
     const target = this.selectedScope;
+    if (target === "workspace" && TERMINAL_COMMANDS.has(command)) {
+      /* The panel disables these rows in Workspace scope; this
+       * guard keeps the rule if a caller bypasses the panel. */
+      editor.notify("Terminal keys can only be changed in User settings");
+      return Promise.resolve(false);
+    }
     return this.#enqueue(async () => {
       await this.#writeScope(target, (text) => {
         let next = text;

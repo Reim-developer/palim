@@ -494,6 +494,61 @@ describe("terminal settings", () => {
     ]);
   });
 
+  it("ignores workspace terminal bindings, plain or modified", () => {
+    /* A workspace must not put session creation on a plain
+     * key, or on any key: terminal bindings are user-only,
+     * like the shell they reveal. Other workspace bindings
+     * still apply. */
+    const workspace = parseSettings(
+      `{
+        "keyBindings": [
+          { "command": "toggleTerminal", "keys": "e" },
+          { "command": "newTerminal", "keys": "ctrl+alt+t" },
+          { "command": "save", "keys": "ctrl+w" },
+        ],
+      }`,
+      "workspace",
+    );
+    expect(workspace.keyBindings).toEqual([
+      { command: "save", keys: "ctrl+w" },
+    ]);
+    const messages = workspace.diagnostics.map((d) => d.message);
+    expect(messages).toContain(
+      '"toggleTerminal" can only be bound in user settings; the workspace binding is ignored',
+    );
+    expect(messages).toContain(
+      '"newTerminal" can only be bound in user settings; the workspace binding is ignored',
+    );
+    const user = parseSettings(
+      '{ "keyBindings": [{ "command": "toggleTerminal", "keys": "e" }] }',
+      "user",
+    );
+    expect(user.diagnostics).toEqual([]);
+    const effective = mergeSettings([
+      { source: "user", settings: user },
+      { source: "workspace", settings: workspace },
+    ]);
+    const toggle = effective.keyBindings.find(
+      (b) => b.command === "toggleTerminal",
+    );
+    expect(toggle?.keys).toBe("e");
+    expect(effective.bindingSources.toggleTerminal).toBe("user");
+    expect(effective.bindingSources.newTerminal).toBe("default");
+  });
+
+  it("refuses a workspace terminal binding even when parsed without scope", () => {
+    const parsed = parseSettings(
+      '{ "keyBindings": [{ "command": "newTerminal", "keys": "n" }] }',
+    );
+    const effective = mergeSettings([
+      { source: "workspace", settings: parsed },
+    ]);
+    expect(
+      effective.keyBindings.find((b) => b.command === "newTerminal")?.keys,
+    ).toBe("ctrl+alt+`");
+    expect(effective.bindingSources.newTerminal).toBe("default");
+  });
+
   it("sets terminal values in text, preserving comments", () => {
     const next = setTerminalSettingInText(SETTINGS_TEMPLATE, "shell", "/bin/fish");
     expect(next).toContain("// Palim settings");

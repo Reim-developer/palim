@@ -4,7 +4,12 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { eventToKeys, formatKeys, isSequence } from "@palim/keybindings";
+  import {
+    TERMINAL_COMMANDS,
+    eventToKeys,
+    formatKeys,
+    isSequence,
+  } from "@palim/keybindings";
   import type { BindingScope, CommandId } from "@palim/keybindings";
   import { TERMINAL_LIMITS } from "@palim/settings";
   import type { SettingsScope } from "@palim/settings";
@@ -117,6 +122,13 @@
    * may set it, so in Workspace scope the control shows the
    * effective value and its provenance, disabled. */
   const shellLocked = $derived(settings.selectedScope === "workspace");
+  /* Terminal command bindings are user-only for the same
+   * reason as the shell: they start or reveal a session. In
+   * Workspace scope the row shows the effective keys and
+   * their provenance, disabled. */
+  function terminalLocked(command: CommandId): boolean {
+    return shellLocked && TERMINAL_COMMANDS.has(command);
+  }
   /* The editor diagnostics bar already lists these when the
    * selected document is open; listing them here too would say
    * the same thing twice. */
@@ -333,10 +345,13 @@
             class="settings-keys"
             class:capturing
             disabled={!settings.loaded ||
+              terminalLocked(binding.command) ||
               overridden(keyBindings.sourceFor(binding.command))}
-            title={overridden(keyBindings.sourceFor(binding.command))
-              ? "Workspace binding wins; edit the Workspace scope to change it"
-              : "Click, then press the new keys. Esc cancels."}
+            title={terminalLocked(binding.command)
+              ? "Terminal keys can only be changed in User settings"
+              : overridden(keyBindings.sourceFor(binding.command))
+                ? "Workspace binding wins; edit the Workspace scope to change it"
+                : "Click, then press the new keys. Esc cancels."}
             onclick={() =>
               capturing ? endCapture() : startCapture(binding.command)}
           >

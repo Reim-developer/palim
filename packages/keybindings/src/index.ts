@@ -83,6 +83,18 @@ export type CommandId =
 
 export type BindingScope = "global" | "normal";
 
+/** Commands that start or reveal a shell session. They are
+ * execution-adjacent, so settings treat them like
+ * terminal.shell: only user settings may bind them, and a
+ * workspace binding is ignored with a diagnostic. A workspace
+ * must never be able to put session creation on a plain key
+ * the user presses for another reason. There is no
+ * close-terminal command; closing is a panel action. */
+export const TERMINAL_COMMANDS: ReadonlySet<CommandId> = new Set([
+  "toggleTerminal",
+  "newTerminal",
+]);
+
 export interface KeyBinding {
   command: CommandId;
   label: string;

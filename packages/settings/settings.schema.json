@@ -58,7 +58,7 @@
         },
         "keyBindings": {
             "type": "array",
-            "description": "Key binding overrides. Later entries win; unlisted commands keep their default keys.",
+            "description": "Key binding overrides. Later entries win; unlisted commands keep their default keys. toggleTerminal and newTerminal can only be bound in user settings; a workspace binding is ignored.",
             "items": {
                 "type": "object",
                 "additionalProperties": false,
