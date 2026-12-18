@@ -188,6 +188,7 @@ mod tests {
 
     use crate::commands::files::list_directory_at;
     use crate::state::*;
+    #[cfg(target_os = "linux")]
     use crate::webview::stat_parent_pid;
 
     fn temp_file(_name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {

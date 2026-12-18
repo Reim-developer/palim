@@ -41,13 +41,20 @@ url = "2.5.9"
 # A Windows build therefore fetches and pushes over SSH and
 # local paths; HTTPS remotes fail with libgit2's protocol
 # error instead of downgrading.
-[target.'cfg(not(windows))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
+
+# macOS has no system OpenSSL to link: vendoring it keeps the
+# shipped .app from depending on a Homebrew dylib the bundler
+# does not copy.
+[target.'cfg(target_os = "macos")'.dependencies]
+git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "https", "ssh", "vendored-openssl"] }
 
 # Same webkit2gtk Tauri itself links on Linux; used only to trim
 # WebView settings the editor never exercises (see trim_webview).
-[target.'cfg(target_os = "linux")'.dependencies]
-webkit2gtk = { version = "3", features = ["v2_40"] }
+[target.'cfg(target_os = "linux")'.dependencies.webkit2gtk]
+version = "3"
+features = ["v2_40"]
 
 # Process-group signals for terminal cleanup, and evicting the
 # WebKit network process after page load (see
