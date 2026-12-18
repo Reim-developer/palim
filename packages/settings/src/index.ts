@@ -15,6 +15,7 @@
  */
 
 export {
+  MAX_DIAGNOSTICS,
   MAX_SETTINGS_DEPTH,
   diagnosticFactory,
   findProperty,

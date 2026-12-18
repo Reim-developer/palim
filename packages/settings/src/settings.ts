@@ -42,7 +42,12 @@ import {
 import type { BindingScope, CommandId, KeyBinding } from "@palim/keybindings";
 import { applyEdits, modify } from "jsonc-parser";
 import { distance } from "fastest-levenshtein";
-import { diagnosticFactory, findProperty, parseJsonc } from "./jsonc";
+import {
+  capDiagnostics,
+  diagnosticFactory,
+  findProperty,
+  parseJsonc,
+} from "./jsonc";
 import type {
   Diagnostic,
   DiagnosticFactory,
@@ -679,7 +684,13 @@ export function parseSettings(
     }
   }
   diagnostics.sort((a, b) => a.start - b.start);
-  return { editor, terminal, keyBindings, diagnostics, validSyntax: true };
+  return {
+    editor,
+    terminal,
+    keyBindings,
+    diagnostics: capDiagnostics(diagnostics),
+    validSyntax: true,
+  };
 }
 
 /* ---------------------------------------------------------------- */

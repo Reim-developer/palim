@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { COMMAND_IDS } from "@palim/keybindings";
 import {
+  MAX_DIAGNOSTICS,
   SETTINGS_SCHEMA,
   SETTINGS_TEMPLATE,
   clearKeyBindingsInText,
@@ -146,6 +147,45 @@ describe("parseSettings", () => {
     expect(parsed.keyBindings).toEqual([
       { command: "save", keys: "ctrl+w", scope: "normal" },
     ]);
+  });
+  it("caps many diagnostics on one line and keeps columns exact", () => {
+    /* Regression: column computation rescanned the line prefix
+     * for every diagnostic, which is quadratic when one long
+     * line carries many diagnostics. The corpus is large
+     * enough that a quadratic implementation is the only way
+     * this case becomes slow; the assertions themselves are
+     * deterministic counts and positions, with no time gate. */
+    const count = 20000;
+    const fields = Array.from(
+      { length: count },
+      (_, index) => `"unknown${index}": ${index}`,
+    );
+    const parsed = parseSettings(`{${fields.join(",")}}`);
+    expect(parsed.diagnostics).toHaveLength(MAX_DIAGNOSTICS);
+    const lastShown = parsed.diagnostics[MAX_DIAGNOSTICS - 2];
+    /* One ASCII line: the code-point column is the offset. */
+    expect(lastShown?.line).toBe(0);
+    expect(lastShown?.column).toBe(lastShown?.start);
+    expect(lastShown?.endColumn).toBe(lastShown?.end);
+    const summary = parsed.diagnostics[MAX_DIAGNOSTICS - 1];
+    expect(summary?.severity).toBe("error");
+    expect(summary?.message).toBe(
+      `Too many diagnostics; ${count - (MAX_DIAGNOSTICS - 1)} more are not shown`,
+    );
+  });
+
+  it("counts columns in code points after astral characters", () => {
+    const parsed = parseSettings(
+      '{ "editor": { "tabSize": 2 }, "note\u{1f600}": 1 }',
+    );
+    const diagnostic = parsed.diagnostics.find((entry) =>
+      entry.message.includes("Unknown setting"),
+    );
+    /* The key starts at offset 30 and holds one astral
+     * character, so its end column is 30 + 7 code points for
+     * the quoted key, not 30 + 8 UTF-16 units. */
+    expect(diagnostic?.column).toBe(30);
+    expect(diagnostic?.endColumn).toBe(37);
   });
 });
 
@@ -400,9 +440,16 @@ describe("terminal settings", () => {
       (_, index) => `  "unknown${index}": ${index},`,
     );
     const parsed = parseSettings(`{\n${lines.join("\n")}\n}`);
-    expect(parsed.diagnostics).toHaveLength(5000);
-    expect(parsed.diagnostics[4999]?.line).toBe(5000);
-    expect(parsed.diagnostics[4999]?.column).toBe(2);
+    /* Capped, with the omitted tail summarized at its first
+     * position; shown positions stay exact. */
+    expect(parsed.diagnostics).toHaveLength(MAX_DIAGNOSTICS);
+    expect(parsed.diagnostics[MAX_DIAGNOSTICS - 2]?.line).toBe(
+      MAX_DIAGNOSTICS - 1,
+    );
+    expect(parsed.diagnostics[MAX_DIAGNOSTICS - 2]?.column).toBe(2);
+    expect(parsed.diagnostics[MAX_DIAGNOSTICS - 1]?.message).toContain(
+      "more are not shown",
+    );
   });
 
   it("rejects unusable terminal values and keeps valid siblings", () => {

@@ -65,9 +65,31 @@ function lineStarts(text: string): number[] {
   return starts;
 }
 
+/** Code points in `text[0..offset]` for every offset, built in
+ * one pass. A column is then a subtraction, never a rescan of
+ * the line: with many diagnostics on one long line, rescanning
+ * the line prefix for each one is quadratic in the line length.
+ * A low surrogate following a high surrogate adds no code
+ * point, matching iteration over the text; an offset between
+ * the pair counts the high surrogate alone. */
+function codePointPrefix(text: string): Uint32Array {
+  const prefix = new Uint32Array(text.length + 1);
+  let count = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    const isLowSurrogate = code >= 0xdc00 && code <= 0xdfff;
+    const previous = index > 0 ? text.charCodeAt(index - 1) : 0;
+    const followsHighSurrogate = previous >= 0xd800 && previous <= 0xdbff;
+    if (!(isLowSurrogate && followsHighSurrogate)) count += 1;
+    prefix[index + 1] = count;
+  }
+  return prefix;
+}
+
 function positionIn(
   text: string,
   starts: readonly number[],
+  prefix: Uint32Array,
   offset: number,
 ): { line: number; column: number } {
   const clamped = Math.max(0, Math.min(offset, text.length));
@@ -81,7 +103,7 @@ function positionIn(
   const lineStart = starts[low] as number;
   return {
     line: low,
-    column: Array.from(text.slice(lineStart, clamped)).length,
+    column: (prefix[clamped] as number) - (prefix[lineStart] as number),
   };
 }
 
@@ -90,7 +112,7 @@ export function positionAt(
   text: string,
   offset: number,
 ): { line: number; column: number } {
-  return positionIn(text, lineStarts(text), offset);
+  return positionIn(text, lineStarts(text), codePointPrefix(text), offset);
 }
 
 export type DiagnosticFactory = (
@@ -101,13 +123,46 @@ export type DiagnosticFactory = (
   suggestion?: string,
 ) => Diagnostic;
 
-/** A diagnostic factory for one document. The line index is
- * built once; each diagnostic then costs a binary search. */
+/** Most diagnostics one document reports. Beyond this the
+ * remainder is summarized in one diagnostic, so a hostile or
+ * accidental document cannot make the interface render an
+ * unbounded list. Validation itself stays linear either way. */
+export const MAX_DIAGNOSTICS = 500;
+
+/** Caps a diagnostic list at {@link MAX_DIAGNOSTICS}, replacing
+ * the omitted tail with one summary at the first omitted
+ * position. The summary is an error when any omitted
+ * diagnostic is. */
+export function capDiagnostics(diagnostics: Diagnostic[]): Diagnostic[] {
+  if (diagnostics.length <= MAX_DIAGNOSTICS) return diagnostics;
+  const omitted = diagnostics.slice(MAX_DIAGNOSTICS - 1);
+  const first = omitted[0] as Diagnostic;
+  const summary: Diagnostic = {
+    severity: omitted.some((diagnostic) => diagnostic.severity === "error")
+      ? "error"
+      : "warning",
+    message: `Too many diagnostics; ${omitted.length} more are not shown`,
+    start: first.start,
+    end: first.end,
+    line: first.line,
+    column: first.column,
+    endLine: first.endLine,
+    endColumn: first.endColumn,
+  };
+  return [...diagnostics.slice(0, MAX_DIAGNOSTICS - 1), summary];
+}
+
+/** A diagnostic factory for one document. The line and
+ * code-point indexes are built once, in one pass each; each
+ * diagnostic then costs a binary search and a subtraction, so
+ * producing diagnostics is linear in the document size plus
+ * the number of diagnostics, on one line or many. */
 export function diagnosticFactory(text: string): DiagnosticFactory {
   const starts = lineStarts(text);
+  const prefix = codePointPrefix(text);
   return (severity, message, start, end, suggestion) => {
-    const from = positionIn(text, starts, start);
-    const to = positionIn(text, starts, Math.max(start, end));
+    const from = positionIn(text, starts, prefix, start);
+    const to = positionIn(text, starts, prefix, Math.max(start, end));
     const diagnostic: Diagnostic = {
       severity,
       message,
@@ -329,13 +384,15 @@ export function parseJsonc(text: string): JsoncParse {
   if (errors.length > 0) {
     return {
       root: null,
-      diagnostics: errors.map((error) =>
-        make(
-          "error",
-          ERROR_MESSAGES[printParseErrorCode(error.error)] ??
-            printParseErrorCode(error.error),
-          error.offset,
-          error.offset + Math.max(1, error.length),
+      diagnostics: capDiagnostics(
+        errors.map((error) =>
+          make(
+            "error",
+            ERROR_MESSAGES[printParseErrorCode(error.error)] ??
+              printParseErrorCode(error.error),
+            error.offset,
+            error.offset + Math.max(1, error.length),
+          ),
         ),
       ),
     };
@@ -344,7 +401,7 @@ export function parseJsonc(text: string): JsoncParse {
   const root = convert(tree);
   const diagnostics: Diagnostic[] = [];
   duplicateWarnings(make, root, diagnostics);
-  return { root, diagnostics };
+  return { root, diagnostics: capDiagnostics(diagnostics) };
 }
 
 /** The last property with a key, matching duplicate-key semantics. */
