@@ -6,7 +6,7 @@ members = ["crates/palim-core", "crates/palim-plugin", "crates/palim-db", "apps/
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [profile.release]
 lto = "thin"
