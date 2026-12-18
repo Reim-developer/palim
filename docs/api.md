@@ -138,9 +138,13 @@ The settings shape is one object with an `editor` object
 `{ "command", "keys", "scope"? }` entries. Configuration is
 declarative JSONC only; no settings file is executed.
 `terminal.shell` and `terminal.args` name a program to
-execute, so only user settings may set them: a workspace
-value is ignored with a diagnostic, and a shell and its
-arguments never compose across layers.
+execute, and the `toggleTerminal` and `newTerminal` key
+bindings start or reveal a session, so only user settings
+may set them: a workspace value is ignored with a
+diagnostic, and a shell and its arguments never compose
+across layers. Diagnostics are capped at 500 per document,
+with the omitted remainder summarized in one diagnostic;
+producing them is linear in the document size.
 
 ## Integrated terminal
 
@@ -165,11 +169,11 @@ responsive.
 | Working directory | The workspace root when one is open, else the home directory. An explicit directory that does not exist is an error, never a silent fallback |
 | Environment | The inherited environment plus `TERM=xterm-256color` and `COLORTERM=truecolor` |
 | Sessions | At most 16, exited ones included until closed; the interface refuses a seventeenth tab plainly and the backend reserves slots so concurrent spawns cannot race past the cap. Ids are stable and never reused. Writing to an exited or unknown session is an error; resizing an exited session is a no-op; closing twice is an error |
-| Close | Closing a tab, and exiting the application, terminates the whole process tree: the session on Unix (`SIGHUP`, then `SIGKILL` after a grace period, grandchildren in their own job groups included) and the job object on Windows |
+| Close | Closing a tab, and exiting the application, terminates the process tree as far as the platform lets it be identified. On Linux every process still in the shell's session is signalled (`SIGHUP`, then `SIGKILL` after a grace period, grandchildren in their own job groups included), verified against the leader's recorded start time before each signal and each rescan, so a leader pid reused after the shell exited is never signalled. On other Unix platforms only the shell's process group is signalled, and only while the shell still runs. On Windows the job object is terminated, and a session that cannot be assigned to a job object fails to start with a plain error instead of running without tree cleanup. A program that starts its own session with `setsid` escapes cleanup on Unix. The exit grace period is skipped when every session has already exited |
 | Size | Columns clamp to 2-1000 and rows to 1-500; zero and oversized requests clamp instead of failing. Input and resizes during spawn are queued in order and the size is resynchronized before queued input is released |
 | Input | At most 64 KiB per write; larger pastes are chunked by the interface and a larger write is refused, never truncated. A full writer queue is a plain error the interface retries while the session is alive; queued input is bounded and a paste beyond the bound is refused with a message |
-| Output | The exit event follows output that was buffered when the process ended; output a grandchild writes afterwards is still delivered, after the exit. The exit code is absent when the process died by signal, and the signal is named |
+| Output | The exit event follows output that was buffered when the process ended, but waits at most two seconds for acknowledgements from a slow consumer; output a grandchild writes afterwards, and output still unacknowledged at that bound, is still delivered, after the exit. Acknowledgements clamp to the highest sequence actually sent. Output that arrives before its tab is known waits in a bounded buffer; overflow there is dropped unacknowledged, stalling delivery in a bounded way, and is reported once when the tab appears. The exit code is absent when the process died by signal, and the signal is named |
 | Scrollback | `terminal.scrollback` lines per session, 0-100000, default 5000, within a total of 100000 lines across all sessions |
-| Keys | Ctrl+` toggles the panel and Ctrl+Alt+` starts a session; both are rebindable commands (`toggleTerminal`, `newTerminal`) and work as a chord or a sequence in either binding scope, without reaching the shell. Inside the terminal, other keys belong to the shell; panel chrome keeps its own keys and global commands. Ctrl+Shift+C copies the selection and does nothing without one, Ctrl+Shift+V pastes, Ctrl+C interrupts |
+| Keys | Ctrl+` toggles the panel and Ctrl+Alt+` starts a session; both are rebindable commands in user settings only (`toggleTerminal`, `newTerminal`) and work as a chord or a sequence of up to three chords in either binding scope, from the emulator and from panel chrome, without reaching the shell. A pending sequence prefix expires after one second, so a stale prefix never eats a later key; a binding shadowed by a longer sequence is diagnosed in settings and in the Settings panel. Inside the terminal, other keys belong to the shell; panel chrome keeps its own keys and global commands. Ctrl+Shift+C copies the selection and does nothing without one, Ctrl+Shift+V pastes, Ctrl+C interrupts |
 | Links | Only `http`, `https`, and `mailto` links open, including OSC 8 hyperlinks; other schemes are blocked with a message, and a link that cannot be opened says so |
 | Panel | The separator is focusable and resizes with the arrow, PageUp, PageDown, Home, and End keys; tabs support arrow, Home, End, and Delete keys; the panel reclamps to the viewport and focus returns to the editor or the neighboring session when a tab or the panel closes |

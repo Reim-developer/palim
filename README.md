@@ -55,15 +55,21 @@ unsaved state.
   when one is open. The shell is explicit and user-scoped:
   `terminal.shell` and `terminal.args` in user settings run
   exactly as written, with no implicit flags, and a workspace
-  value is ignored with a diagnostic; empty selects the
-  user's shell on Unix and PowerShell on Windows. Input and
-  output are flow-controlled with bounded queues and
-  acknowledgements, closing a tab terminates the whole
-  process tree, and scrollback is bounded by
-  `terminal.scrollback` (default 5000 lines, 100000 across
-  all sessions). Ctrl+Shift+C copies the selection and
-  Ctrl+Shift+V pastes; Ctrl+C stays with the shell. Only
-  http, https, and mailto links open.
+  value is ignored with a diagnostic; the `toggleTerminal`
+  and `newTerminal` key bindings are user-scoped the same
+  way, so a workspace cannot put session creation on a key.
+  Empty selects the user's shell on Unix and PowerShell on
+  Windows. Input and output are flow-controlled with bounded
+  queues and acknowledgements. Closing a tab terminates the
+  shell's session on Linux and its job object on Windows
+  (a session that cannot join a job object does not start);
+  on other Unix platforms it terminates the shell's process
+  group while the shell runs, and a program that starts its
+  own session with `setsid` escapes cleanup on Unix.
+  Scrollback is bounded by `terminal.scrollback` (default
+  5000 lines, 100000 across all sessions). Ctrl+Shift+C
+  copies the selection and Ctrl+Shift+V pastes; Ctrl+C stays
+  with the shell. Only http, https, and mailto links open.
 - Encoding detection and conversion: UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR, plus
   LF/CRLF conversion.
