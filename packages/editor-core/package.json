@@ -7,6 +7,9 @@
         "ignore": "^7.0.18",
         "windows-1258": "^3.0.4"
     },
+    "devDependencies": {
+        "@types/node": "^26.6.12"
+    },
     "exports": {
         ".": "./src/index.ts"
     },
