@@ -10,11 +10,35 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
+/// A file URI under a fixed absolute root, spelled the way
+/// a server on this platform spells it: `file:///tmp/...`
+/// has no drive letter, so it is not a file path on
+/// Windows and normalization rightly refuses it there.
+pub(super) fn file_uri(name: &str) -> String {
+    if cfg!(windows) {
+        format!("file:///C:/tmp/{name}")
+    } else {
+        format!("file:///tmp/{name}")
+    }
+}
+
+/// The filesystem path `file_uri(name)` names.
+pub(super) fn abs_path(name: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\tmp").join(name)
+    } else {
+        std::path::PathBuf::from("/tmp").join(name)
+    }
+}
+
 #[test]
 fn uri_round_trip_with_spaces_and_unicode() {
+    #[cfg(not(windows))]
     let path = Path::new("/home/user/my project/tiếng việt.py");
+    #[cfg(windows)]
+    let path = Path::new(r"C:\Users\user\my project\tiếng việt.py");
     let uri = path_to_uri(path);
-    assert!(uri.starts_with("file:///home/user/my%20project/"));
+    assert!(uri.contains("my%20project/"), "{uri}");
     assert_eq!(uri_to_path(&uri).unwrap(), path);
     /* Drive letters parse as drives only on Windows. */
     #[cfg(windows)]
@@ -94,7 +118,7 @@ fn hover_and_locations_normalize() {
     assert!(normalize_hover(&Value::Null).is_none());
 
     let location = json!([{
-        "targetUri": "file:///nonexistent/main.py",
+        "targetUri": file_uri("main.py"),
         "targetSelectionRange": {
             "start": { "line": 4, "character": 6 },
             "end": { "line": 4, "character": 7 }
@@ -145,7 +169,7 @@ fn framed_message_bounds_reject_hostile_headers() {
 #[test]
 fn locations_are_capped() {
     let item = json!({
-        "uri": "file:///tmp/main.py",
+        "uri": file_uri("main.py"),
         "range": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 2 } }
     });
     let result = Value::Array(vec![item; 10_000]);

@@ -3,10 +3,10 @@ use super::apply::prepare_edits;
 use super::edit::{canonical_path_key, normalize_workspace_edit, validate_workspace_edit};
 use super::normalize::normalize_locations;
 use super::signature::normalize_signature_help;
+use super::tests::{abs_path, file_uri};
 use super::types::{LspFileEdits, LspTextEdit, LspWorkspaceEdit};
 use palim_core::Document;
 use serde_json::{json, Value};
-use std::path::Path;
 
 fn text_edit(line: u64, start: u64, end: u64, new_text: &str) -> Value {
     json!({
@@ -24,14 +24,14 @@ fn workspace_edit_prefers_document_changes() {
      * changes is ignored, never merged or double-applied. */
     let result = json!({
         "changes": {
-            "file:///tmp/a.py": [text_edit(0, 0, 3, "from-changes")],
-            "file:///tmp/only-in-changes.py": [text_edit(0, 0, 3, "new")]
+            file_uri("a.py"): [text_edit(0, 0, 3, "from-changes")],
+            file_uri("only-in-changes.py"): [text_edit(0, 0, 3, "new")]
         },
         "documentChanges": [{
-            "textDocument": { "uri": "file:///tmp/a.py", "version": 2 },
+            "textDocument": { "uri": file_uri("a.py"), "version": 2 },
             "edits": [text_edit(1, 0, 3, "new")]
         }, {
-            "textDocument": { "uri": "file:///tmp/b.py", "version": null },
+            "textDocument": { "uri": file_uri("b.py"), "version": null },
             "edits": [text_edit(0, 4, 7, "new\r\nname")]
         }]
     });
@@ -50,13 +50,13 @@ fn workspace_edit_prefers_document_changes() {
     /* An empty documentChanges list still wins: the edit is
      * empty, not the changes map behind it. */
     let empty = json!({
-        "changes": { "file:///tmp/a.py": [text_edit(0, 0, 3, "new")] },
+        "changes": { file_uri("a.py"): [text_edit(0, 0, 3, "new")] },
         "documentChanges": []
     });
     assert!(normalize_workspace_edit(&empty).unwrap().files.is_empty());
     /* changes alone still works and carries no version. */
     let changes_only = json!({
-        "changes": { "file:///tmp/a.py": [text_edit(0, 0, 3, "new")] }
+        "changes": { file_uri("a.py"): [text_edit(0, 0, 3, "new")] }
     });
     let edit = normalize_workspace_edit(&changes_only).unwrap();
     assert_eq!(edit.files.len(), 1);
@@ -67,10 +67,10 @@ fn workspace_edit_prefers_document_changes() {
 fn workspace_edit_refuses_duplicate_canonical_paths() {
     /* Same file twice in documentChanges, spelled two ways. */
     let duplicate = json!({ "documentChanges": [{
-        "textDocument": { "uri": "file:///tmp/a.py", "version": 1 },
+        "textDocument": { "uri": file_uri("a.py"), "version": 1 },
         "edits": [text_edit(0, 0, 1, "x")]
     }, {
-        "textDocument": { "uri": "file:///tmp/./a.py", "version": 1 },
+        "textDocument": { "uri": file_uri("./a.py"), "version": 1 },
         "edits": [text_edit(1, 0, 1, "y")]
     }]});
     assert!(normalize_workspace_edit(&duplicate)
@@ -78,8 +78,8 @@ fn workspace_edit_refuses_duplicate_canonical_paths() {
         .contains("twice"));
     /* Same file twice in the changes map via distinct URIs. */
     let duplicate = json!({ "changes": {
-        "file:///tmp/a.py": [text_edit(0, 0, 1, "x")],
-        "file:///tmp/sub/../a.py": [text_edit(1, 0, 1, "y")]
+        file_uri("a.py"): [text_edit(0, 0, 1, "x")],
+        file_uri("sub/../a.py"): [text_edit(1, 0, 1, "y")]
     }});
     assert!(normalize_workspace_edit(&duplicate)
         .unwrap_err()
@@ -87,7 +87,7 @@ fn workspace_edit_refuses_duplicate_canonical_paths() {
     /* A malformed version refuses rather than dropping the
      * stale-edit guard silently. */
     let bad_version = json!({ "documentChanges": [{
-        "textDocument": { "uri": "file:///tmp/a.py", "version": "two" },
+        "textDocument": { "uri": file_uri("a.py"), "version": "two" },
         "edits": [text_edit(0, 0, 1, "x")]
     }]});
     assert!(normalize_workspace_edit(&bad_version).is_err());
@@ -98,8 +98,8 @@ fn workspace_edit_refuses_hostile_payloads() {
     /* Resource operations are refused, not half-applied. */
     let resource = json!({ "documentChanges": [{
         "kind": "rename",
-        "oldUri": "file:///tmp/a.py",
-        "newUri": "file:///tmp/b.py"
+        "oldUri": file_uri("a.py"),
+        "newUri": file_uri("b.py")
     }]});
     assert!(normalize_workspace_edit(&resource)
         .unwrap_err()
@@ -111,14 +111,14 @@ fn workspace_edit_refuses_hostile_payloads() {
     assert!(normalize_workspace_edit(&untitled).is_err());
     /* Backwards and malformed ranges refuse the whole edit. */
     let backwards = json!({ "changes": {
-        "file:///tmp/a.py": [text_edit(0, 5, 2, "x")]
+        file_uri("a.py"): [text_edit(0, 5, 2, "x")]
     }});
     assert!(normalize_workspace_edit(&backwards).is_err());
     assert!(normalize_workspace_edit(&json!({ "changes": [] })).is_err());
     assert!(normalize_workspace_edit(&json!({ "documentChanges": [{}] })).is_err());
     /* Edit count cap: one past the limit refuses. */
     let many: Vec<Value> = (0..1001).map(|line| text_edit(line, 0, 1, "x")).collect();
-    let oversized = json!({ "changes": { "file:///tmp/a.py": many } });
+    let oversized = json!({ "changes": { file_uri("a.py"): many } });
     assert!(normalize_workspace_edit(&oversized)
         .unwrap_err()
         .contains("too large"));
@@ -126,14 +126,14 @@ fn workspace_edit_refuses_hostile_payloads() {
     let mut changes = serde_json::Map::new();
     for index in 0..101 {
         changes.insert(
-            format!("file:///tmp/f{index}.py"),
+            file_uri(&format!("f{index}.py")),
             json!([text_edit(0, 0, 1, "x")]),
         );
     }
     assert!(normalize_workspace_edit(&json!({ "changes": changes })).is_err());
     /* Replacement text cap. */
     let huge = json!({ "changes": {
-        "file:///tmp/a.py": [text_edit(0, 0, 1, &"x".repeat(1024 * 1024 + 1))]
+        file_uri("a.py"): [text_edit(0, 0, 1, &"x".repeat(1024 * 1024 + 1))]
     }});
     assert!(normalize_workspace_edit(&huge).is_err());
 }
@@ -152,7 +152,7 @@ fn ipc_edit_validation_rechecks_caps() {
         }],
     };
     assert!(validate_workspace_edit(&LspWorkspaceEdit {
-        files: vec![edit("/tmp/a.py")]
+        files: vec![edit(&abs_path("a.py").display().to_string())]
     })
     .is_ok());
     assert!(validate_workspace_edit(&LspWorkspaceEdit {
@@ -160,17 +160,26 @@ fn ipc_edit_validation_rechecks_caps() {
     })
     .is_err());
     assert!(validate_workspace_edit(&LspWorkspaceEdit {
-        files: vec![edit("/tmp/a.py"), edit("/tmp/a.py")]
+        files: vec![
+            edit(&abs_path("a.py").display().to_string()),
+            edit(&abs_path("a.py").display().to_string())
+        ]
     })
     .is_err());
     /* Canonical duplicates over IPC: different spellings of
      * one file are still one file listed twice. */
     assert!(validate_workspace_edit(&LspWorkspaceEdit {
-        files: vec![edit("/tmp/a.py"), edit("/tmp/./a.py")]
+        files: vec![
+            edit(&abs_path("a.py").display().to_string()),
+            edit(&abs_path("./a.py").display().to_string())
+        ]
     })
     .is_err());
     assert!(validate_workspace_edit(&LspWorkspaceEdit {
-        files: vec![edit("/tmp/a.py"), edit("/tmp/sub/../a.py")]
+        files: vec![
+            edit(&abs_path("a.py").display().to_string()),
+            edit(&abs_path("sub/../a.py").display().to_string())
+        ]
     })
     .is_err());
 }
@@ -204,7 +213,7 @@ fn code_actions_normalize_every_shape() {
             "title": "Organize imports",
             "kind": "source.organizeImports",
             "isPreferred": true,
-            "edit": { "changes": { "file:///tmp/a.py": [text_edit(0, 0, 1, "x")] } }
+            "edit": { "changes": { file_uri("a.py"): [text_edit(0, 0, 1, "x")] } }
         },
         {
             "title": "Extract function",
@@ -220,7 +229,7 @@ fn code_actions_normalize_every_shape() {
         {
             "title": "File move",
             "kind": "refactor",
-            "edit": { "documentChanges": [{ "kind": "create", "uri": "file:///tmp/b.py" }] }
+            "edit": { "documentChanges": [{ "kind": "create", "uri": file_uri("b.py") }] }
         },
         { "title": "   ", "kind": "quickfix" },
         "not an action"
@@ -251,7 +260,7 @@ fn code_action_with_edit_and_command_keeps_both() {
     let result = json!([{
         "title": "Fix and organize",
         "kind": "source.fixAll",
-        "edit": { "changes": { "file:///tmp/a.py": [text_edit(0, 0, 1, "x")] } },
+        "edit": { "changes": { file_uri("a.py"): [text_edit(0, 0, 1, "x")] } },
         "command": { "title": "Organize", "command": "pyright.organize", "arguments": [] }
     }]);
     let actions = normalize_code_actions(&result);
@@ -271,13 +280,13 @@ fn code_action_with_broken_half_is_disabled_not_halved() {
     let result = json!([{
         "title": "Move and run",
         "kind": "refactor",
-        "edit": { "documentChanges": [{ "kind": "create", "uri": "file:///tmp/b.py" }] },
+        "edit": { "documentChanges": [{ "kind": "create", "uri": file_uri("b.py") }] },
         "command": { "title": "Run", "command": "pyright.fix", "arguments": [] }
     }, {
         /* Runnable edit + uncarriable command: likewise. */
         "title": "Fix and run",
         "kind": "quickfix",
-        "edit": { "changes": { "file:///tmp/a.py": [text_edit(0, 0, 1, "x")] } },
+        "edit": { "changes": { file_uri("a.py"): [text_edit(0, 0, 1, "x")] } },
         "command": { "title": "Run", "command": "", "arguments": [] }
     }, {
         /* Bare command that cannot be carried stays listed. */
@@ -340,7 +349,7 @@ fn signature_help_normalizes_and_clamps() {
 #[test]
 fn references_preview_uses_current_text() {
     let result = json!([{
-        "uri": "file:///tmp/main.py",
+        "uri": file_uri("main.py"),
         "range": {
             "start": { "line": 0, "character": 3 },
             "end": { "line": 0, "character": 8 }
@@ -348,7 +357,7 @@ fn references_preview_uses_current_text() {
     }]);
     let locations = normalize_locations(
         &result,
-        Some((Path::new("/tmp/main.py"), "a\u{1F600}greet()")),
+        Some((abs_path("main.py").as_path(), "a\u{1F600}greet()")),
     );
     assert_eq!(locations.len(), 1);
     /* Emoji is two UTF-16 units, one editor column. */
