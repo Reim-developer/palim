@@ -134,7 +134,7 @@ impl Viewer {
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         };
-        let connection =
+        let mut connection =
             Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         // Bounded memory: a small page cache, no mmap of a
         // potentially huge file, and temp data spilled to

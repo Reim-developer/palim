@@ -9,7 +9,13 @@ description = "Capability-sandboxed WebAssembly plugin host"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wasmi = { version = "0.46", default-features = false, features = ["std", "extra-checks"] }
+# validate and auto-dispatch are load-bearing, not optional:
+# without validate, Module::new does not exist and only the
+# unchecked constructor remains; without auto-dispatch, the
+# tail-call dispatch runs even in unoptimized builds where
+# sibling-call optimization is not guaranteed, and a guest
+# loop overflows the host stack instead of exhausting fuel.
+wasmi = { version = "2.0", default-features = false, features = ["std", "extra-checks", "validate", "auto-dispatch"] }
 
 [dev-dependencies]
 wat = "1"

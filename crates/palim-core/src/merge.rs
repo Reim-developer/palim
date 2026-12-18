@@ -795,8 +795,12 @@ impl DiffHook for ChangeCapture {
 /// coarser replacement the diff library substitutes when its
 /// deadline passes.
 ///
-/// The raw Myers hook is used deliberately, not the compacting
-/// capture: compaction slides change boundaries across repeated
+/// `RawMyers` is used deliberately: similar 3's Myers applies
+/// heuristics that can trade a shortest edit script for bounded
+/// work, which would change alignments (and therefore conflict
+/// boundaries) on difficult inputs; the work and deadline bounds
+/// above already cap the raw search. The compacting capture is
+/// likewise avoided: compaction slides change boundaries across repeated
 /// units, which can emit operations whose old and new ranges are
 /// not monotonic together. A merge needs one consistent alignment,
 /// so contiguous delete/insert runs are coalesced here into a
@@ -863,7 +867,7 @@ fn diff_changes(
         pending: None,
     };
     let _ = diff_deadline(
-        Algorithm::Myers,
+        Algorithm::RawMyers,
         &mut capture,
         base_middle,
         0..base_middle.len(),
