@@ -45,7 +45,7 @@ fn framed_messages_parse() {
         panic!("expected a message");
     };
     assert_eq!(message["id"], 1);
-    assert!(matches!(read_message(&mut reader), ReadOutcome::Eof));
+    assert!(matches!(read_message(&mut reader), ReadOutcome::Fatal(reason) if reason == "exited"));
 }
 
 #[test]
@@ -126,19 +126,19 @@ fn framed_message_bounds_reject_hostile_headers() {
     let input = b"Content-Length: 18446744073709551615\r\n\r\n{}";
     assert!(matches!(
         read_message(&mut BufReader::new(&input[..])),
-        ReadOutcome::Eof
+        ReadOutcome::Fatal(_)
     ));
     /* Endless headers must not spin the reader forever. */
     let input = "X-Pad: y\r\n".repeat(10_000);
     assert!(matches!(
         read_message(&mut BufReader::new(input.as_bytes())),
-        ReadOutcome::Eof
+        ReadOutcome::Fatal(_)
     ));
     /* An overlong header line is malformed, not buffered. */
     let input = format!("X-Pad: {}\r\n\r\n", "y".repeat(64 * 1024));
     assert!(matches!(
         read_message(&mut BufReader::new(input.as_bytes())),
-        ReadOutcome::Eof
+        ReadOutcome::Fatal(_)
     ));
 }
 
@@ -361,4 +361,59 @@ fn diagnostics_store_is_byte_capped() {
      * budget stops the publish far below 500 entries. */
     assert!(stored.len() < 500, "stored {}", stored.len());
     assert!(!stored.is_empty());
+}
+
+#[test]
+fn malformed_body_is_skipped_and_framing_stays_in_sync() {
+    /* One framed but unparsable message (bad JSON, invalid
+     * UTF-8, empty body) must not wedge the session: its
+     * length was honored, so the next message parses. */
+    let good = br#"{"jsonrpc":"2.0","id":7,"result":null}"#;
+    for bad in [&b"not json"[..], b"\xff\xfe{}", b"", b"{\"id\":"] {
+        let mut input = format!("Content-Length: {}\r\n\r\n", bad.len()).into_bytes();
+        input.extend_from_slice(bad);
+        input.extend_from_slice(format!("Content-Length: {}\r\n\r\n", good.len()).as_bytes());
+        input.extend_from_slice(good);
+        let mut reader = BufReader::new(&input[..]);
+        assert!(
+            matches!(read_message(&mut reader), ReadOutcome::Skipped),
+            "body {bad:?}"
+        );
+        let ReadOutcome::Message(message) = read_message(&mut reader) else {
+            panic!("expected the message after {bad:?}");
+        };
+        assert_eq!(message["id"], 7);
+    }
+}
+
+#[test]
+fn broken_framing_is_fatal_with_a_reason() {
+    /* Framing that cannot resynchronize ends the session
+     * with a stated reason, never a silent reader death
+     * behind a live process. */
+    let cases: &[&[u8]] = &[
+        b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}",
+        b"Content-Length: soon\r\n\r\n{}",
+        b"Content-Length: -1\r\n\r\n{}",
+        b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+        b"garbage without a colon\r\n\r\n",
+        b"Content-Length: 10\r\n\r\n{}",
+        b"Content-Length: 2\r\n",
+        b"Content-Length: 1073741824\r\n\r\n{}",
+    ];
+    for input in cases {
+        let ReadOutcome::Fatal(reason) = read_message(&mut BufReader::new(&input[..])) else {
+            panic!("expected fatal for {:?}", String::from_utf8_lossy(input));
+        };
+        assert!(
+            reason.contains("malformed") && reason.contains("session terminated"),
+            "{reason}"
+        );
+    }
+    /* A clean EOF between messages is an exit, not a
+     * malformation. */
+    assert!(matches!(
+        read_message(&mut BufReader::new(&b""[..])),
+        ReadOutcome::Fatal(reason) if reason == "exited"
+    ));
 }

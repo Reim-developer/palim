@@ -43,10 +43,16 @@ impl LspManager {
                  * the next request, so report starting (the
                  * state that lets a request through to
                  * respawn it) with the reason, not a plain
-                 * "starting" that hides the crash. */
+                 * "starting" that hides the crash. The
+                 * recorded reason distinguishes a clean exit
+                 * from a terminated session (malformed
+                 * framing, a wedged input queue). */
+                let reason = server
+                    .dead_reason()
+                    .unwrap_or_else(|| format!("{} exited", kind.label()));
                 return base(
                     "starting",
-                    format!("{} exited; restarting on the next request", kind.label()),
+                    format!("{reason}; restarting on the next request"),
                 );
             }
         }

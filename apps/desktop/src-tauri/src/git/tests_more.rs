@@ -173,3 +173,26 @@ fn fetch_and_push_against_a_local_bare_remote() {
     let _ = std::fs::remove_dir_all(&bare);
     let _ = std::fs::remove_dir_all(&clone_root);
 }
+
+#[test]
+fn remotes_list_a_long_multibyte_url_without_panicking() {
+    /* The URL cap is 4096 bytes; a multibyte character
+     * straddling it used to panic the listing. Both the
+     * fetch and the push URL go through the cap. */
+    let repo = committed("remote-multibyte-url");
+    let prefix = "https://example.com/";
+    let pad = 4096 - 1 - prefix.len();
+    let url = format!("{prefix}{}\u{e9}{}", "a".repeat(pad), "b".repeat(64));
+    assert!(!url.is_char_boundary(4096));
+    {
+        let repository = git2::Repository::open(&repo.root).unwrap();
+        repository.remote("origin", &url).unwrap();
+        let mut config = repository.config().unwrap();
+        config.set_str("remote.origin.pushurl", &url).unwrap();
+    }
+    let listed = remotes(&repo.root).unwrap();
+    assert_eq!(listed.len(), 1);
+    let expected = format!("{prefix}{}...", "a".repeat(pad));
+    assert_eq!(listed[0].url, expected);
+    assert_eq!(listed[0].push_url.as_deref(), Some(expected.as_str()));
+}

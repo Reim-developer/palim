@@ -180,6 +180,25 @@ const REMOTE_LIMIT: usize = 100;
 /// Longest remote name or URL shown.
 const REMOTE_TEXT_LIMIT: usize = 4096;
 
+/// One remote URL as shown: credentials redacted, then
+/// capped at [`REMOTE_TEXT_LIMIT`] bytes. The cap cuts on a
+/// character boundary: a multibyte character straddling the
+/// byte limit is dropped whole with the tail, never sliced
+/// through (slicing there panics, and a hostile or merely
+/// long non-ASCII URL in repository config must not crash
+/// the panel).
+fn cap_remote_url(url: &str) -> String {
+    let redacted = redact_url(url);
+    if redacted.len() <= REMOTE_TEXT_LIMIT {
+        return redacted;
+    }
+    let mut end = REMOTE_TEXT_LIMIT;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &redacted[..end])
+}
+
 /// Lists configured remotes with redacted URLs.
 pub fn remotes(root: &Path) -> Result<Vec<GitRemote>, String> {
     let repository = repository_at(root)?;
@@ -196,18 +215,10 @@ pub fn remotes(root: &Path) -> Result<Vec<GitRemote>, String> {
         let remote = repository
             .find_remote(name)
             .map_err(|error| error.message().to_owned())?;
-        let cap = |url: &str| {
-            let redacted = redact_url(url);
-            if redacted.len() > REMOTE_TEXT_LIMIT {
-                format!("{}...", &redacted[..REMOTE_TEXT_LIMIT])
-            } else {
-                redacted
-            }
-        };
         result.push(GitRemote {
             name: name.to_owned(),
-            url: remote.url().map_or_else(|_| String::new(), cap),
-            push_url: remote.pushurl().ok().flatten().map(cap),
+            url: remote.url().map_or_else(|_| String::new(), cap_remote_url),
+            push_url: remote.pushurl().ok().flatten().map(cap_remote_url),
         });
     }
     Ok(result)
@@ -423,7 +434,9 @@ pub fn push(
 
 #[cfg(test)]
 mod tests {
-    use super::{credentials_allowed, redact_url, GitCredentials};
+    use super::{
+        cap_remote_url, credentials_allowed, redact_url, GitCredentials, REMOTE_TEXT_LIMIT,
+    };
 
     #[test]
     fn urls_are_redacted_before_display() {
@@ -504,5 +517,39 @@ mod tests {
             Some("example.com")
         ));
         assert!(!credentials_allowed(&https, "/srv/repos/app.git", None));
+    }
+
+    #[test]
+    fn remote_url_cap_never_slices_a_multibyte_character() {
+        /* A 2-, 3-, and 4-byte character each starting one
+         * byte before the cap: the old byte slice panicked
+         * on every one. The character is dropped whole. */
+        for ch in ['\u{e9}', '\u{20ac}', '\u{1f600}'] {
+            let prefix = "https://example.com/";
+            let pad = REMOTE_TEXT_LIMIT - 1 - prefix.len();
+            let url = format!("{prefix}{}{ch}{}", "a".repeat(pad), "b".repeat(64));
+            assert!(url.len() > REMOTE_TEXT_LIMIT);
+            assert!(!url.is_char_boundary(REMOTE_TEXT_LIMIT));
+            let capped = cap_remote_url(&url);
+            assert_eq!(capped, format!("{prefix}{}...", "a".repeat(pad)));
+            assert!(capped.len() <= REMOTE_TEXT_LIMIT + 3);
+        }
+        /* A character ending exactly at the cap is kept. */
+        let prefix = "https://example.com/";
+        let pad = REMOTE_TEXT_LIMIT - 2 - prefix.len();
+        let url = format!("{prefix}{}\u{e9}{}", "a".repeat(pad), "b".repeat(64));
+        assert!(url.is_char_boundary(REMOTE_TEXT_LIMIT));
+        assert_eq!(
+            cap_remote_url(&url),
+            format!("{prefix}{}\u{e9}...", "a".repeat(pad))
+        );
+        /* At or under the cap, and redaction, are unchanged. */
+        assert_eq!(
+            cap_remote_url("https://user:secret@example.com/repo.git"),
+            "https://***@example.com/repo.git"
+        );
+        let exact = format!("https://example.com/{}", "a".repeat(REMOTE_TEXT_LIMIT - 20));
+        assert_eq!(exact.len(), REMOTE_TEXT_LIMIT);
+        assert_eq!(cap_remote_url(&exact), exact);
     }
 }

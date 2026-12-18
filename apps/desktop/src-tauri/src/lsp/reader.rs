@@ -1,24 +1,25 @@
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::normalize::StoredDiagnostic;
-use super::server::Server;
+use super::server::{PendingApply, Server, APPLY_QUEUE_LIMIT};
 use super::{CONFIGURATION_ITEM_LIMIT, DIAGNOSTICS_URI_LIMIT};
 
-/// Hands a server-initiated apply-edit to the waiting
-/// command thread and reports whether it landed, with the
-/// reason when it did not. With no command waiting, the
-/// edit is refused immediately and never stored: blocking
-/// the reader on an unsolicited edit would stall every
-/// later message (diagnostics, responses) behind it, and
-/// storing it would let a later, unrelated command apply
-/// an edit nobody asked for.
-fn answer_apply_edit(server: &Arc<Server>, message: &Value) -> Value {
-    let refused = |reason: &str| json!({ "applied": false, "failureReason": reason });
+/// Queues a server-initiated apply-edit for the waiting
+/// command thread, which applies it and sends the answer.
+/// Returns the immediate refusal result, or `None` when the
+/// edit was queued and its answer is deferred to the
+/// waiter. The reader never waits on an apply: a slow or
+/// wedged apply must not stall every later message
+/// (diagnostics, responses) behind it. With no command
+/// waiting, the edit is refused immediately and never
+/// stored, so a later, unrelated command cannot apply an
+/// edit nobody asked for.
+fn queue_apply_edit(server: &Arc<Server>, id: i64, message: &Value) -> Option<Value> {
+    let refused = |reason: &str| Some(json!({ "applied": false, "failureReason": reason }));
     let Some(edit) = message
         .get("params")
         .and_then(|params| params.get("edit"))
@@ -26,35 +27,17 @@ fn answer_apply_edit(server: &Arc<Server>, message: &Value) -> Value {
     else {
         return refused("applyEdit carried no edit");
     };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    {
-        let Ok(mut slot) = server.apply_slot.lock() else {
-            return refused("language server apply state unavailable");
-        };
-        if !slot.waiting {
-            return refused("no command is waiting for an edit");
-        }
-        if slot.pending.is_some() {
-            return refused("another edit is already being applied");
-        }
-        slot.pending = Some((edit, sender));
+    let Ok(mut slot) = server.apply_slot.lock() else {
+        return refused("language server apply state unavailable");
+    };
+    if !slot.waiting {
+        return refused("no command is waiting for an edit");
     }
-    /* The waiter answers after applying, or refuses the
-     * pending edit when it unregisters, so this wait ends
-     * with the command. The timeout is only a backstop
-     * against a wedged apply; it must stay well past the
-     * request timeout so a slow-but-landing edit is not
-     * reported as refused. */
-    let outcome = receiver
-        .recv_timeout(Duration::from_secs(60))
-        .unwrap_or_else(|_| Err("edit was not applied in time".to_owned()));
-    if let Ok(mut slot) = server.apply_slot.lock() {
-        slot.pending = None;
+    if slot.queue.len() >= APPLY_QUEUE_LIMIT {
+        return refused("too many edits are already queued");
     }
-    match outcome {
-        Ok(()) => json!({ "applied": true }),
-        Err(reason) => refused(&super::normalize::cap_display(&reason, 500)),
-    }
+    slot.queue.push_back(PendingApply { id, edit });
+    None
 }
 
 /// Answers `workspace/configuration` with one null per
@@ -167,34 +150,48 @@ pub(super) fn store_diagnostics(store: &mut DiagnosticsStore, uri: &str, items: 
     }
 }
 
-/// Reads framed messages until the server exits, dispatching
-/// responses to waiters, storing published diagnostics, and
-/// answering server-initiated requests with the minimum the
-/// protocol requires.
+/// Reads framed messages until the stream ends or breaks,
+/// dispatching responses to waiters, storing published
+/// diagnostics, and answering server-initiated requests
+/// with the minimum the protocol requires. However it
+/// ends, the session is terminated with the reason: the
+/// child is killed, waiters fail with that reason, and the
+/// manager respawns on the next request. A reader that
+/// simply stopped would leave a live process behind a
+/// "ready" status whose requests time out forever.
 pub(super) fn read_loop(server: &Arc<Server>, stdout: std::process::ChildStdout) {
     let mut reader = BufReader::new(stdout);
-    loop {
+    let mut fatal: Option<String> = None;
+    while fatal.is_none() {
         let message = match read_message(&mut reader) {
             ReadOutcome::Message(message) => message,
-            /* An oversized or node-flooded message is
-             * skipped, not fatal: framing stays in sync
-             * because its body was read and discarded. */
+            /* An oversized, node-flooded, or unparsable
+             * message is skipped, not fatal: framing stays
+             * in sync because its body was read and
+             * discarded whole. */
             ReadOutcome::Skipped => continue,
-            ReadOutcome::Eof => break,
+            ReadOutcome::Fatal(reason) => {
+                fatal = Some(reason);
+                continue;
+            }
         };
         let id = message.get("id").and_then(Value::as_i64);
         let method = message.get("method").and_then(Value::as_str);
         match (id, method) {
             (Some(id), Some(method)) => {
-                /* Server-initiated request. */
+                /* Server-initiated request. An accepted
+                 * apply-edit is answered later by the waiting
+                 * command thread, not here. */
                 let result = match method {
-                    "workspace/configuration" => configuration_result(&message),
-                    "workspace/applyEdit" => answer_apply_edit(server, &message),
-                    _ => Value::Null,
+                    "workspace/configuration" => Some(configuration_result(&message)),
+                    "workspace/applyEdit" => queue_apply_edit(server, id, &message),
+                    _ => Some(Value::Null),
                 };
-                let _ = server.send(&json!({
-                    "jsonrpc": "2.0", "id": id, "result": result
-                }));
+                if let Some(result) = result {
+                    let _ = server.send(&json!({
+                        "jsonrpc": "2.0", "id": id, "result": result
+                    }));
+                }
             }
             (Some(id), None) => {
                 let sender = server
@@ -251,24 +248,24 @@ pub(super) fn read_loop(server: &Arc<Server>, stdout: std::process::ChildStdout)
             _ => {}
         }
     }
-    /* Server exited: fail every waiter instead of hanging. */
-    if let Ok(mut pending) = server.pending.lock() {
-        for (_, sender) in pending.drain() {
-            let _ = sender.send(Err(format!("{} exited", server.kind.label())));
-        }
-    }
+    let reason = fatal.unwrap_or_else(|| "exited".to_owned());
+    server.terminate(&format!("{} {reason}", server.kind.label()));
 }
 
 /// Outcome of reading one framed message.
 pub(super) enum ReadOutcome {
     /// A parsed message within every bound.
     Message(Value),
-    /// A framed message past a bound; its body was read and
-    /// discarded, so the stream stays in sync.
+    /// A framed message past a bound or unparsable as JSON;
+    /// its body was read and discarded whole, so the stream
+    /// stays in sync and the session continues.
     Skipped,
-    /// EOF or a malformed header; the stream cannot
-    /// resynchronize after either.
-    Eof,
+    /// The stream ended or its framing broke, with the
+    /// reason as a fragment after the server label ("exited",
+    /// "sent a malformed message ..."). Framing cannot
+    /// resynchronize after either, so the session is
+    /// terminated with this reason rather than left wedged.
+    Fatal(String),
 }
 
 /// Largest framed message accepted. A language server is a
@@ -284,8 +281,20 @@ const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// `Value` nodes. The node budget is what bounds the
 /// parse; the byte cap bounds the body.
 const MAX_MESSAGE_NODES: usize = 100_000;
+/// Largest oversized body discarded to stay in sync. Past
+/// this the declared length itself is the malfunction:
+/// discarding without bound would let a server park the
+/// reader in a discard that never ends, so the session is
+/// terminated instead.
+const MAX_DISCARD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
+
+fn malformed(detail: &str) -> ReadOutcome {
+    ReadOutcome::Fatal(format!(
+        "sent a malformed message ({detail}); session terminated"
+    ))
+}
 
 /// Counts structural tokens (`{`, `[`, `,`, `:`, string
 /// starts) outside strings. Every JSON value contributes
@@ -323,7 +332,7 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> ReadOutcome {
     loop {
         headers += 1;
         if headers > MAX_HEADERS {
-            return ReadOutcome::Eof;
+            return malformed("too many headers");
         }
         let mut line = String::new();
         match reader
@@ -331,35 +340,52 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> ReadOutcome {
             .take(MAX_HEADER_LINE_BYTES)
             .read_line(&mut line)
         {
-            Ok(0) | Err(_) => return ReadOutcome::Eof,
+            /* EOF before any header of a new message is a
+             * clean exit; EOF or an error part-way through
+             * the headers is a broken stream. Both end the
+             * session, but the reason must say which. */
+            Ok(0) if headers == 1 => return ReadOutcome::Fatal("exited".to_owned()),
+            Ok(0) => return malformed("stream ended inside the headers"),
+            Err(_) => return malformed("stream read failed"),
             Ok(_) => {}
         }
         if line.len() as u64 >= MAX_HEADER_LINE_BYTES && !line.ends_with('\n') {
-            return ReadOutcome::Eof;
+            return malformed("header line too long");
         }
         let line = line.trim_end();
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().ok();
+        let Some((name, value)) = line.split_once(':') else {
+            return malformed("header line without a colon");
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return malformed("duplicate Content-Length");
             }
+            let Ok(parsed) = value.trim().parse::<usize>() else {
+                return malformed("invalid Content-Length");
+            };
+            length = Some(parsed);
         }
     }
     let Some(length) = length else {
-        return ReadOutcome::Eof;
+        return malformed("missing Content-Length");
     };
+    if length > MAX_DISCARD_BYTES {
+        return malformed("Content-Length past the discard limit");
+    }
     if length > MAX_MESSAGE_BYTES {
         /* Discard the body in bounded chunks so framing
          * stays in sync without allocating it. A body that
-         * never arrives ends the stream at EOF. */
+         * never arrives ends the stream. */
         let mut remaining = length as u64;
         let mut sink = [0_u8; 8192];
         while remaining > 0 {
             let want = usize::try_from(remaining.min(sink.len() as u64)).unwrap_or(sink.len());
             match reader.read(&mut sink[..want]) {
-                Ok(0) | Err(_) => return ReadOutcome::Eof,
+                Ok(0) => return malformed("stream ended inside an oversized message"),
+                Err(_) => return malformed("stream read failed"),
                 Ok(read) => remaining -= read as u64,
             }
         }
@@ -367,10 +393,14 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> ReadOutcome {
     }
     let mut body = vec![0_u8; length];
     if reader.read_exact(&mut body).is_err() {
-        return ReadOutcome::Eof;
+        return malformed("stream ended inside a message");
     }
     if structural_tokens(&body) > MAX_MESSAGE_NODES {
         return ReadOutcome::Skipped;
     }
-    serde_json::from_slice(&body).map_or(ReadOutcome::Eof, ReadOutcome::Message)
+    /* An unparsable body is skipped, not fatal: its length
+     * was honored, so framing is still in sync and the next
+     * message parses normally. One malformed message must
+     * not wedge the session. */
+    serde_json::from_slice(&body).map_or(ReadOutcome::Skipped, ReadOutcome::Message)
 }
