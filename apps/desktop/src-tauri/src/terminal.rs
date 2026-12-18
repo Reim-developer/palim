@@ -479,7 +479,23 @@ struct Session {
     job: JobHandle,
 }
 
+/// A session closed while its grace period still runs: the
+/// `SIGHUP` is sent and the `SIGKILL` escalation is pending
+/// on a detached thread. Tracked in the registry so quitting
+/// within the grace period can finish the escalation itself
+/// instead of the thread dying with the process and leaving
+/// a `SIGHUP`-resistant grandchild behind.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct PendingTermination {
+    token: u64,
+    #[cfg(unix)]
+    leader: LeaderIdentity,
+    shared: Arc<SessionShared>,
+    deadline: Instant,
+}
+
 #[derive(Default)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Registry {
     sessions: BTreeMap<u64, Session>,
     /// Slots reserved by spawns in progress. The cap counts
@@ -487,6 +503,8 @@ struct Registry {
     /// race past it.
     reservations: usize,
     next_id: u64,
+    pending: Vec<PendingTermination>,
+    next_pending_token: u64,
 }
 
 /// Releases a spawn reservation unless it was converted into a
@@ -1034,54 +1052,76 @@ fn signal_session(leader: LeaderIdentity, leader_exited: bool, signal: i32) {
 /// Whether anything signalled for this session still runs,
 /// so a grace period is worth waiting out.
 #[cfg(unix)]
-fn session_has_live_members(session: &Session) -> bool {
-    let Some(leader) = session.leader else {
-        return !session.shared.exited();
+fn has_live_members(leader: Option<LeaderIdentity>, shared: &SessionShared) -> bool {
+    let Some(leader) = leader else {
+        return !shared.exited();
     };
     #[cfg(target_os = "linux")]
     {
         let entries = proc_entries();
         if entries.is_empty() {
-            return !session.shared.exited();
+            return !shared.exited();
         }
         !select_session_members(&entries, leader).is_empty()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = leader;
-        !session.shared.exited()
-    }
-}
-
-/// Terminates a removed session's process tree. The shell may
-/// already have exited while a grandchild still runs in its
-/// session or job; closing the tab ends the grandchild too,
-/// within the identification limits documented on
-/// `signal_session`.
-fn terminate_session(session: &Session) {
-    session.shared.cancel();
-    #[cfg(windows)]
-    session.job.terminate();
-    #[cfg(unix)]
-    if let Some(leader) = session.leader {
-        signal_session(leader, session.shared.exited(), libc::SIGHUP);
-        let shared = Arc::clone(&session.shared);
-        std::thread::spawn(move || {
-            std::thread::sleep(TERMINATE_GRACE);
-            /* Rescan and re-verify: processes started during
-             * the grace period are in the same session and end
-             * too, and a leader pid reused in the meantime is
-             * not signalled. */
-            signal_session(leader, shared.exited(), libc::SIGKILL);
-        });
-        return;
-    }
-    if let Ok(mut killer) = session.killer.lock() {
-        let _ = killer.kill();
+        !shared.exited()
     }
 }
 
 impl TerminalManager {
+    /// Terminates a removed session's process tree. The shell
+    /// may already have exited while a grandchild still runs
+    /// in its session or job; closing the tab ends the
+    /// grandchild too, within the identification limits
+    /// documented on `signal_session`. On Unix the pending
+    /// escalation is registered before `SIGHUP` is sent, so
+    /// `close_all_for_exit` can finish it when the
+    /// application quits within the grace period.
+    fn terminate(&self, session: &Session) {
+        session.shared.cancel();
+        #[cfg(windows)]
+        session.job.terminate();
+        #[cfg(unix)]
+        if let Some(leader) = session.leader {
+            let deadline = Instant::now() + TERMINATE_GRACE;
+            let token = self.registry.lock().map_or(0, |mut registry| {
+                registry.next_pending_token += 1;
+                let token = registry.next_pending_token;
+                registry.pending.push(PendingTermination {
+                    token,
+                    leader,
+                    shared: Arc::clone(&session.shared),
+                    deadline,
+                });
+                token
+            });
+            signal_session(leader, session.shared.exited(), libc::SIGHUP);
+            let shared = Arc::clone(&session.shared);
+            let registry = Arc::clone(&self.registry);
+            std::thread::spawn(move || {
+                std::thread::sleep(TERMINATE_GRACE);
+                /* Rescan and re-verify: processes started
+                 * during the grace period are in the same
+                 * session and end too, and a leader pid reused
+                 * in the meantime is not signalled. When
+                 * close_all_for_exit already finished this
+                 * escalation the record is gone and the rescan
+                 * finds nothing of ours to signal. */
+                signal_session(leader, shared.exited(), libc::SIGKILL);
+                if let Ok(mut registry) = registry.lock() {
+                    registry.pending.retain(|pending| pending.token != token);
+                }
+            });
+            return;
+        }
+        if let Ok(mut killer) = session.killer.lock() {
+            let _ = killer.kill();
+        }
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Registry>, String> {
         self.registry
             .lock()
@@ -1185,7 +1225,7 @@ impl TerminalManager {
              * than exceeding the cap if it ever happens. */
             if registry.sessions.len() >= MAX_SESSIONS {
                 drop(registry);
-                terminate_session(&session);
+                self.terminate(&session);
                 return Err(format!(
                     "at most {MAX_SESSIONS} terminals can be open; close one first"
                 ));
@@ -1299,7 +1339,7 @@ impl TerminalManager {
                 .remove(&id)
                 .ok_or_else(|| "terminal session is not open".to_owned())?
         };
-        terminate_session(&session);
+        self.terminate(&session);
         // Dropping the master and the input sender closes the
         // pseudo-terminal; the reader then ends and delivery
         // stops at the cancellation flag.
@@ -1321,7 +1361,7 @@ impl TerminalManager {
             },
         );
         for session in &sessions {
-            terminate_session(session);
+            self.terminate(session);
         }
         drop(sessions);
     }
@@ -1329,19 +1369,26 @@ impl TerminalManager {
     /// Closes every session and waits briefly for processes
     /// that ignore `SIGHUP`, for application exit where
     /// detached escalation threads would die with the process.
-    /// When everything has already exited the grace period is
-    /// skipped entirely, and it ends early once the last
-    /// process is gone.
+    /// Terminations still pending from tabs closed within
+    /// their grace period are finished here too, so closing a
+    /// tab and immediately quitting cannot strand a
+    /// `SIGHUP`-resistant grandchild. When everything has
+    /// already exited the grace period is skipped entirely,
+    /// and it ends early once the last process is gone.
     pub fn close_all_for_exit(&self) {
-        let sessions: Vec<Session> = self.registry.lock().map_or_else(
-            |_| Vec::new(),
-            |mut registry| {
-                std::mem::take(&mut registry.sessions)
-                    .into_values()
-                    .collect()
-            },
-        );
-        if sessions.is_empty() {
+        let (sessions, pending): (Vec<Session>, Vec<PendingTermination>) =
+            self.registry.lock().map_or_else(
+                |_| (Vec::new(), Vec::new()),
+                |mut registry| {
+                    (
+                        std::mem::take(&mut registry.sessions)
+                            .into_values()
+                            .collect(),
+                        std::mem::take(&mut registry.pending),
+                    )
+                },
+            );
+        if sessions.is_empty() && pending.is_empty() {
             return;
         }
         for session in &sessions {
@@ -1355,8 +1402,27 @@ impl TerminalManager {
         }
         #[cfg(unix)]
         {
-            let deadline = Instant::now() + TERMINATE_GRACE;
-            while sessions.iter().any(session_has_live_members) {
+            /* Sessions closed here get a full grace period;
+             * pending terminations keep the deadline from
+             * when their tab closed. Wait for whichever ends
+             * last, but only while something still runs. */
+            let mut deadline = pending
+                .iter()
+                .map(|pending| pending.deadline)
+                .max()
+                .unwrap_or_else(Instant::now);
+            if !sessions.is_empty() {
+                deadline = deadline.max(Instant::now() + TERMINATE_GRACE);
+            }
+            let any_live = || {
+                sessions
+                    .iter()
+                    .any(|session| has_live_members(session.leader, &session.shared))
+                    || pending
+                        .iter()
+                        .any(|pending| has_live_members(Some(pending.leader), &pending.shared))
+            };
+            while any_live() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -1366,11 +1432,16 @@ impl TerminalManager {
             for session in &sessions {
                 if let Some(leader) = session.leader {
                     /* Rescan and re-verify before SIGKILL, as
-                     * in terminate_session. */
+                     * in terminate. */
                     signal_session(leader, session.shared.exited(), libc::SIGKILL);
                 }
             }
+            for pending in &pending {
+                signal_session(pending.leader, pending.shared.exited(), libc::SIGKILL);
+            }
         }
+        #[cfg(not(unix))]
+        drop(pending);
         drop(sessions);
     }
 }
@@ -2200,6 +2271,55 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "grandchild {pid} survived close_all_for_exit"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_then_quit_within_the_grace_kills_a_hup_resistant_grandchild() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(
+                info.id,
+                "(trap '' HUP; sleep 60) & echo grand''child:$!; wait\n",
+            )
+            .unwrap();
+        let output = wait_for_output(&manager, &receiver, info.id, "grandchild:");
+        let pid: i32 = output
+            .split("grandchild:")
+            .nth(1)
+            .and_then(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .expect("grandchild pid in output");
+        /* Close the tab and quit at once, well within the
+         * grace period: the pending escalation is tracked,
+         * and close_all_for_exit finishes it instead of the
+         * detached thread dying with the process. */
+        manager.close(info.id).unwrap();
+        assert_eq!(manager.registry.lock().unwrap().pending.len(), 1);
+        manager.close_all_for_exit();
+        assert!(manager.registry.lock().unwrap().pending.is_empty());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: signal 0 only probes existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {pid} survived close then quit"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
