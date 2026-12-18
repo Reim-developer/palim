@@ -1,0 +1,3 @@
+* text=auto eol=lf
+fuzz/corpus/** binary
+apps/desktop/src-tauri/icons/** binary

@@ -5,3 +5,4 @@
 apps/desktop/src-tauri/gen/
 node_modules/
 dist/
+fuzz/artifacts/
