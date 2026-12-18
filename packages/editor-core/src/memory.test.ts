@@ -480,6 +480,129 @@ describe("memory backend byte accounting", () => {
   });
 });
 
+describe("memory backend invalid positions", () => {
+  it("rejects an insert on a line outside the document", async () => {
+    const backend = createMemoryBackend(seed("abc\ndef"));
+    const id = firstId(backend);
+    await expect(backend.insert(id, 99, 0, "x")).rejects.toThrow(
+      "line 99 is outside the document",
+    );
+    const stats = await backend.activate(id);
+    expect(stats.lines).toBe(2);
+    expect(stats.bytes).toBe(7);
+    expect(stats.dirty).toBe(false);
+    expect(stats.undo_depth).toBe(0);
+    expect(await backend.getLines(id, 0, 5)).toEqual(["abc", "def"]);
+  });
+
+  it("clamps an insert column past the line end, undoably", async () => {
+    const backend = createMemoryBackend(seed("abc"));
+    const id = firstId(backend);
+    await backend.insert(id, 0, 99, "d");
+    expect(await backend.getLines(id, 0, 1)).toEqual(["abcd"]);
+    await backend.undo(id);
+    expect(await backend.getLines(id, 0, 1)).toEqual(["abc"]);
+    await backend.redo(id);
+    expect(await backend.getLines(id, 0, 1)).toEqual(["abcd"]);
+  });
+
+  it("rejects NaN, negative, and fractional positions", async () => {
+    const backend = createMemoryBackend(seed("abc"));
+    const id = firstId(backend);
+    await expect(backend.insert(id, Number.NaN, 0, "x")).rejects.toThrow(
+      "non-negative integer",
+    );
+    await expect(backend.insert(id, 0, -1, "x")).rejects.toThrow(
+      "non-negative integer",
+    );
+    await expect(backend.insert(id, 0.5, 0, "x")).rejects.toThrow(
+      "non-negative integer",
+    );
+    await expect(backend.deleteRange(id, 0, 0, Number.NaN, 1)).rejects.toThrow(
+      "non-negative integer",
+    );
+    await expect(backend.getLines(id, -1, 1)).rejects.toThrow(
+      "non-negative integer",
+    );
+    await expect(backend.getLines(id, 0, Number.NaN)).rejects.toThrow(
+      "non-negative integer",
+    );
+    expect(await backend.getLines(id, 99, 5)).toEqual([]);
+    expect((await backend.activate(id)).dirty).toBe(false);
+  });
+
+  it("rejects a delete ending past the last line without corrupting bytes", async () => {
+    const backend = createMemoryBackend(seed("abc"));
+    const id = firstId(backend);
+    await expect(backend.deleteRange(id, 0, 0, 99, 0)).rejects.toThrow(
+      "line 99 is outside the document",
+    );
+    const stats = await backend.activate(id);
+    expect(stats.bytes).toBe(3);
+    expect(stats.dirty).toBe(false);
+    expect(await backend.getLines(id, 0, 1)).toEqual(["abc"]);
+  });
+
+  it("clamps delete columns and treats reversed ranges as no-ops", async () => {
+    const backend = createMemoryBackend(seed("abc\ndef"));
+    const id = firstId(backend);
+    const reversed = await backend.deleteRange(id, 1, 2, 0, 1);
+    expect(reversed.dirty).toBe(false);
+    expect(reversed.undo_depth).toBe(0);
+    expect(await backend.getLines(id, 0, 2)).toEqual(["abc", "def"]);
+    await backend.deleteRange(id, 0, 1, 0, 99);
+    expect(await backend.getLines(id, 0, 2)).toEqual(["a", "def"]);
+    await backend.undo(id);
+    expect(await backend.getLines(id, 0, 2)).toEqual(["abc", "def"]);
+  });
+
+  it("replaces across lines and splits newline replacements", async () => {
+    const backend = createMemoryBackend(seed("foo foo\nfoo"));
+    const id = firstId(backend);
+    const result = await backend.replaceAll(id, "foo", "a\nb");
+    expect(result.replaced).toBe(3);
+    expect(result.stats.lines).toBe(5);
+    expect(await backend.getLines(id, 0, 5)).toEqual([
+      "a",
+      "b a",
+      "b",
+      "a",
+      "b",
+    ]);
+    expect(result.stats.bytes).toBe(
+      new TextEncoder().encode("a\nb a\nb\na\nb").length,
+    );
+    await backend.undo(id);
+    expect(await backend.getLines(id, 0, 2)).toEqual(["foo foo", "foo"]);
+    const spanning = await backend.replaceAll(id, "foo\nfoo", "bar");
+    expect(spanning.replaced).toBe(1);
+    expect(await backend.getLines(id, 0, 2)).toEqual(["foo bar"]);
+  });
+
+  it("closes and reorders when destructured off the backend", async () => {
+    const backend = createMemoryBackend(seed("note"));
+    const first = await backend.open("palim/note.md");
+    const second = await backend.newDocument();
+    const { reorderDocuments, close } = backend;
+    const listed = await reorderDocuments([second.id, second.id, first.id, 999]);
+    expect(listed.map((doc) => doc.id)).toEqual([second.id, first.id]);
+    const remaining = await close(second.id, true);
+    expect(remaining.map((doc) => doc.id)).toEqual([first.id]);
+  });
+
+  it("rejects invalid filter rows", async () => {
+    const backend = createMemoryBackend(seed("abc\ndef"));
+    const id = firstId(backend);
+    await backend.setFilter(id, "b");
+    await expect(backend.getFilteredLines(id, -1, 1)).rejects.toThrow(
+      "non-negative integer",
+    );
+    await expect(backend.rowOfLine(id, Number.NaN)).rejects.toThrow(
+      "non-negative integer",
+    );
+  });
+});
+
 describe("tokenize", () => {
   it("classifies keywords, strings, numbers, and comments", () => {
     const tokens = tokenize('let x = "hi" + 42; // note');

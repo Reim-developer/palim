@@ -9,7 +9,7 @@
  * desktop core; the preview reports that honestly instead
  * of faking them. The few read-only listings that have an
  * honest empty answer (git status, review list, plugin
- * list) stay in the memory backend itself. */
+ * list) live in memory-unavailable. */
 
 import type {
   DatabaseBackend,
@@ -25,7 +25,7 @@ function unavailable<T>(feature: string): () => Promise<T> {
   };
 }
 
-export type DesktopOnlyFacets = Omit<
+type DesktopOnlyFacets = Omit<
   GitBackend,
   "gitStatus"
 > &
