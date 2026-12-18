@@ -4,7 +4,7 @@
 //! Windows `ConPTY`); this module owns the session registry, shell
 //! and working-directory resolution, size and input bounds, and
 //! output delivery. Input crosses a bounded writer queue and
-//! output crosses a bounded channel plus an acknowledgement
+//! output crosses a bounded byte queue plus an acknowledgement
 //! window: the interface acknowledges each output chunk after
 //! the emulator has processed it, so a program that produces
 //! output faster than the interface consumes it blocks on the
@@ -57,8 +57,12 @@ pub const MAX_ROWS: u16 = 500;
 pub const MAX_SESSIONS: usize = 16;
 /// Largest single output chunk delivered to the interface.
 pub const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
-/// Output chunks buffered between the reader and delivery.
-pub const OUTPUT_QUEUE_CHUNKS: usize = 64;
+/// Output bytes buffered between the reader and delivery.
+/// The bound is bytes, not chunks: pseudo-terminal reads may
+/// be far smaller than a chunk under load, and a chunk-count
+/// bound would then hold far less output than intended, so
+/// whether a producer finishes would depend on read sizes.
+pub const OUTPUT_QUEUE_BYTES: usize = 64 * OUTPUT_CHUNK_BYTES;
 /// Output chunks sent to the interface before it must
 /// acknowledge processed chunks. At most this many chunks wait
 /// in the emulator queue, far below any queue limit there.
@@ -521,12 +525,78 @@ enum ReaderEvent {
     End,
 }
 
+/// Bounded byte queue between the reader and delivery. The
+/// reader blocks while the queued bytes fill the bound;
+/// delivery never blocks taking from it. A chunk larger than
+/// the bound still queues when the queue is empty, so one
+/// chunk can never deadlock against its own size.
+struct ChunkQueue {
+    state: Mutex<ChunkQueueState>,
+    not_full: Condvar,
+}
+
+#[derive(Default)]
+struct ChunkQueueState {
+    events: VecDeque<ReaderEvent>,
+    bytes: usize,
+}
+
+impl ChunkQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ChunkQueueState::default()),
+            not_full: Condvar::new(),
+        }
+    }
+
+    /// Queues one chunk, blocking while the byte bound is
+    /// full. Returns false when the session is cancelled
+    /// while waiting, so a closed session's reader thread
+    /// ends instead of blocking on a queue nobody drains.
+    fn push_chunk(&self, data: Vec<u8>, shared: &SessionShared) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        while state.bytes > 0 && state.bytes + data.len() > OUTPUT_QUEUE_BYTES {
+            if shared.cancelled.load(Ordering::Acquire) {
+                return false;
+            }
+            let Ok((next, _)) = self.not_full.wait_timeout(state, Duration::from_millis(50)) else {
+                return false;
+            };
+            state = next;
+        }
+        state.bytes += data.len();
+        state.events.push_back(ReaderEvent::Chunk(data));
+        true
+    }
+
+    fn push_end(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.events.push_back(ReaderEvent::End);
+        }
+        self.not_full.notify_all();
+    }
+
+    fn try_pop(&self) -> Option<ReaderEvent> {
+        let mut state = self.state.lock().ok()?;
+        let event = state.events.pop_front()?;
+        if let ReaderEvent::Chunk(data) = &event {
+            state.bytes = state.bytes.saturating_sub(data.len());
+        }
+        drop(state);
+        self.not_full.notify_all();
+        Some(event)
+    }
+}
+
 /// Streams one session's output to `sink` and reports its exit.
 ///
-/// Reader -> bounded channel -> delivery -> interface, with an
-/// acknowledgement window on the last hop. The reader blocks
-/// when the channel is full and delivery blocks when the window
-/// is unacknowledged; both fill the pseudo-terminal buffer and
+/// Reader -> bounded byte queue -> delivery -> interface, with
+/// an acknowledgement window on the last hop. The reader
+/// blocks when the queue's byte bound is full and delivery
+/// blocks when the window is unacknowledged; both fill the
+/// pseudo-terminal buffer and
 /// block the producing program: backpressure instead of an
 /// unbounded queue in either process. The exit is reported
 /// only after buffered output has been delivered and
@@ -541,11 +611,11 @@ fn stream_session(
     shared: Arc<SessionShared>,
     sink: EventSink,
 ) {
-    let (chunk_sender, chunk_receiver): (SyncSender<ReaderEvent>, Receiver<ReaderEvent>) =
-        sync_channel(OUTPUT_QUEUE_CHUNKS);
+    let chunk_queue = Arc::new(ChunkQueue::new());
     let (exit_sender, exit_receiver) = channel::<ExitInfo>();
 
     let reader_shared = Arc::clone(&shared);
+    let reader_queue = Arc::clone(&chunk_queue);
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
@@ -553,10 +623,7 @@ fn stream_session(
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    if chunk_sender
-                        .send(ReaderEvent::Chunk(buffer[..count].to_vec()))
-                        .is_err()
-                    {
+                    if !reader_queue.push_chunk(buffer[..count].to_vec(), &reader_shared) {
                         reader_shared.wake.notify();
                         return;
                     }
@@ -564,7 +631,7 @@ fn stream_session(
                 }
             }
         }
-        let _ = chunk_sender.send(ReaderEvent::End);
+        reader_queue.push_end();
         reader_shared.wake.notify();
     });
 
@@ -596,7 +663,7 @@ fn stream_session(
     });
 
     std::thread::spawn(move || {
-        deliver_session(id, &chunk_receiver, &exit_receiver, &shared, &sink);
+        deliver_session(id, &chunk_queue, &exit_receiver, &shared, &sink);
     });
 }
 
@@ -606,7 +673,7 @@ fn stream_session(
 /// there.
 fn deliver_session(
     id: u64,
-    chunk_receiver: &Receiver<ReaderEvent>,
+    chunk_queue: &ChunkQueue,
     exit_receiver: &Receiver<ExitInfo>,
     shared: &Arc<SessionShared>,
     sink: &EventSink,
@@ -649,20 +716,20 @@ fn deliver_session(
         let unacknowledged = sent_seq - acknowledged;
         /* Pull from the reader only while the window has
          * room, so pending output here stays bounded by the
-         * window and the rest waits in the bounded channel
+         * window and the rest waits in the bounded byte queue
          * and the pseudo-terminal buffer. */
         while !reader_ended && (pending.len() as u64) + unacknowledged < OUTPUT_WINDOW_CHUNKS {
-            match chunk_receiver.try_recv() {
-                Ok(ReaderEvent::Chunk(data)) => {
+            match chunk_queue.try_pop() {
+                Some(ReaderEvent::Chunk(data)) => {
                     pending.push_back(data);
                     last_chunk_at = Instant::now();
                     progressed = true;
                 }
-                Ok(ReaderEvent::End) | Err(TryRecvError::Disconnected) => {
+                Some(ReaderEvent::End) => {
                     reader_ended = true;
                     progressed = true;
                 }
-                Err(TryRecvError::Empty) => break,
+                None => break,
             }
         }
         let mut unacknowledged_now = unacknowledged;
@@ -1747,6 +1814,47 @@ mod tests {
         manager.close(info.id).unwrap();
     }
 
+    #[test]
+    fn output_queue_is_bounded_in_bytes_not_chunks() {
+        /* Many small reads totalling the byte bound queue
+         * without blocking, however they are chunked; one
+         * more chunk blocks until delivery takes bytes out.
+         * A chunk-count bound would block far earlier when
+         * reads are small, which is what made the slow
+         * consumer exit test depend on read sizes. */
+        let queue = Arc::new(ChunkQueue::new());
+        let shared = Arc::new(SessionShared::new());
+        let small = 256_usize;
+        let count = OUTPUT_QUEUE_BYTES / small;
+        let producer_queue = Arc::clone(&queue);
+        let producer_shared = Arc::clone(&shared);
+        let (done_sender, done_receiver) = channel();
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                assert!(producer_queue.push_chunk(vec![b'y'; small], &producer_shared));
+            }
+            let _ = done_sender.send(());
+            assert!(producer_queue.push_chunk(vec![b'z'; small], &producer_shared));
+            let _ = done_sender.send(());
+        });
+        done_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("small chunks totalling the byte bound must queue");
+        assert!(
+            done_receiver
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "a chunk past the byte bound queued without blocking"
+        );
+        match queue.try_pop() {
+            Some(ReaderEvent::Chunk(data)) => assert_eq!(data.len(), small),
+            _ => panic!("expected a queued chunk"),
+        }
+        done_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("blocked chunk must queue once bytes are taken");
+    }
+
     #[cfg(unix)]
     #[test]
     fn exit_is_reported_to_a_slow_consumer_within_the_max_wait() {
@@ -1764,7 +1872,11 @@ mod tests {
         /* Take one window and acknowledge nothing. The exit
          * must still arrive within the maximum wait instead
          * of waiting for acknowledgements that may never come;
-         * the buffered output follows once acknowledged. */
+         * the buffered output follows once acknowledged. The
+         * producer finishes deterministically however the
+         * pseudo-terminal chunks its reads: the reader queue
+         * is bounded in bytes and holds the whole burst, so
+         * the shell exits even though the window is stalled. */
         let mut held: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut exit_seen = None;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
