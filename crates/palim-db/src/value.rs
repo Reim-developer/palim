@@ -53,7 +53,7 @@ impl Cell {
     /// Bytes this cell materializes in a page, preview plus a
     /// fixed allowance for the enum and vector slots, so a
     /// page byte budget bounds real memory and not just text.
-    pub(crate) fn materialized_len(&self) -> usize {
+    pub(crate) const fn materialized_len(&self) -> usize {
         const OVERHEAD: usize = 32;
         let payload = match self {
             Self::Null | Self::Integer { .. } | Self::Real { .. } => 8,
