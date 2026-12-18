@@ -9,7 +9,7 @@ description = "Capability-sandboxed WebAssembly plugin host"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wasmi = { version = "0.46", default-features = false, features = ["std", "extra-checks"] }
+wasmi = { version = "2.0", default-features = false, features = ["std", "extra-checks"] }
 
 [dev-dependencies]
 wat = "1"
