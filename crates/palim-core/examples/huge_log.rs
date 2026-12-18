@@ -28,8 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while written < target {
         let level = if line.is_multiple_of(997) {
             "ERROR"     
-    } else {    
-        "INFO" 
+        } else {    
+            "INFO" 
         };
         let text = format!(
             "2026-12-18T02:00:{:02}.{:03}Z {level} worker={} request={line} \
