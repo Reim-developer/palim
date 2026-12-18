@@ -25,6 +25,10 @@ impl Repo {
         config
             .set_str("user.email", "test@example.invalid")
             .unwrap();
+        /* Fixtures assert exact bytes after checkout and
+         * stash; the runner's global autocrlf (true by
+         * default on Windows) must not rewrite them. */
+        config.set_str("core.autocrlf", "false").unwrap();
         drop(config);
         drop(repository);
         Self {
@@ -274,12 +278,23 @@ fn hostile_paths_are_refused_and_odd_names_work() {
         assert!(validate_relative_path(bad).is_err(), "{bad}");
     }
     let repo = Repo::new("odd-names");
-    for name in [
+    /* A glob character in a name is the odd case; `*`
+     * cannot exist in a Windows file name at all. */
+    #[cfg(not(windows))]
+    let names = [
         "[draft] *.txt",
         "-leading-dash.txt",
         "sp ace.txt",
         "ünïcode.txt",
-    ] {
+    ];
+    #[cfg(windows)]
+    let names = [
+        "[draft].txt",
+        "-leading-dash.txt",
+        "sp ace.txt",
+        "ünïcode.txt",
+    ];
+    for name in names {
         repo.write(name, "content\n");
         repo.stage(&[name]);
         let shown = diff(&repo.root, name, true).unwrap();

@@ -92,7 +92,16 @@ pub(super) fn wait_for_output(
 
 pub(super) fn sh_request(cwd: &Path) -> SpawnRequest {
     SpawnRequest {
-        shell: Some("/bin/sh".to_owned()),
+        /* The platform shell: /bin/sh on Unix, the
+         * default (PowerShell or cmd) on Windows, where
+         * /bin/sh does not exist. Unix tests assert sh
+         * behavior; the one cross-platform user only
+         * needs a session that starts. */
+        shell: if cfg!(windows) {
+            None
+        } else {
+            Some("/bin/sh".to_owned())
+        },
         args: Vec::new(),
         cwd: Some(cwd.display().to_string()),
         cols: 80,
