@@ -23,6 +23,7 @@ pub(super) fn collect_sink() -> (EventSink, Receiver<TerminalEvent>) {
     (sink, receiver)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn wait_for_exit(
     manager: &TerminalManager,
     receiver: &Receiver<TerminalEvent>,
@@ -56,7 +57,7 @@ pub(super) fn wait_for_exit(
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn wait_for_output(
     manager: &TerminalManager,
     receiver: &Receiver<TerminalEvent>,
