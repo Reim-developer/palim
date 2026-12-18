@@ -304,11 +304,15 @@ impl Journal {
     ///
     /// Returns an I/O error if the file cannot be opened or written.
     pub fn open(path: &Path, base: &BaseFingerprint) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        /* Write as well as append on Windows: an append-only
+         * handle cannot truncate there, and checkpointing is
+         * set_len on this handle. Append still forces every
+         * write to the end, so records cannot overwrite. */
+        #[cfg(windows)]
+        options.write(true);
+        let mut file = options.open(path)?;
         let existing = file.metadata()?.len();
         let header_bytes = if existing == 0 {
             let header = base.header();
