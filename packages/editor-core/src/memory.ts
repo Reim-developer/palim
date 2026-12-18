@@ -1475,6 +1475,9 @@ export function createMemoryBackend(
     async dbClose(): Promise<never> {
       throw new Error("Database browsing is available in the desktop app");
     },
+    async dbSchema(): Promise<never> {
+      throw new Error("Database browsing is available in the desktop app");
+    },
     async dbTablePage(): Promise<never> {
       throw new Error("Database browsing is available in the desktop app");
     },

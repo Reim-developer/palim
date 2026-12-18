@@ -1810,13 +1810,12 @@ export class EditorStore {
 
   confirmSaveAs(name: string): Promise<void> {
     const prompt = this.saveAsPrompt;
-    const trimmed = name.trim();
-    if (!prompt || !trimmed) return Promise.resolve();
+    if (!prompt || name === "") return Promise.resolve();
     this.saveAsPrompt = null;
     return this.#enqueue(async () => {
       await this.#finishSaveAs(
         prompt.id,
-        trimmed,
+        name,
         prompt.closeAfter,
         prompt.groupId,
       );

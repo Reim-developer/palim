@@ -20,19 +20,17 @@
   let writable = $state(false);
 
   const ready = $derived(
-    host.trim() !== "" &&
-      databaseName.trim() !== "" &&
-      user.trim() !== "" &&
+    host !== "" && databaseName !== "" && user !== "" &&
       port > 0 &&
       port <= 65535,
   );
 
   async function connect(): Promise<void> {
     await database.connectPostgres({
-      host: host.trim(),
+      host,
       port,
-      database: databaseName.trim(),
-      user: user.trim(),
+      database: databaseName,
+      user,
       password: password === "" ? null : password,
       sslMode,
       writable,

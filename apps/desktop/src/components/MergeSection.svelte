@@ -22,7 +22,7 @@
 
   const documentId = $derived(editor.stats?.id ?? null);
   const ready = $derived(
-    documentId !== null && basePath.trim() !== "" && theirsPath.trim() !== "",
+    documentId !== null && basePath !== "" && theirsPath !== "",
   );
 
   async function pick(which: "base" | "theirs"): Promise<void> {
@@ -37,8 +37,8 @@
     if (
       await review.startMerge(
         documentId,
-        basePath.trim(),
-        theirsPath.trim(),
+        basePath,
+        theirsPath,
         unit,
       )
     ) {

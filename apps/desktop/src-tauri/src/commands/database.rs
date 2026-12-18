@@ -13,12 +13,12 @@
 //! the connect config, live only in the session, and are
 //! never returned or stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use palim_db::{
-    ColumnInfo, Page, Param, PgConfig, PgSession, Schema, Viewer, Writable, WriteOutcome,
+    ColumnInfo, DbSession, Page, Param, PgConfig, PgSession, Schema, Viewer, Writable, WriteOutcome,
 };
 use serde::Serialize;
 use tauri::State;
@@ -37,154 +37,28 @@ pub struct DatabaseState {
 #[derive(Default)]
 struct Registry {
     by_id: BTreeMap<u64, Entry>,
+    /// Canonical paths with an open in flight. Reserving
+    /// the path under the registry lock makes duplicate
+    /// opens atomic: the second opener is refused by name
+    /// instead of racing the first into a duplicate
+    /// session.
+    pending: HashSet<PathBuf>,
     next_id: u64,
 }
 
-/// The identity is immutable, so duplicate checks never need
-/// the session's lock (which a slow query may hold).
+/// One open session. Identity is immutable, so duplicate
+/// checks never need the session's lock (which a slow
+/// query may hold).
 struct Entry {
     /// Canonical SQLite path, for duplicate detection.
     /// `None` for PostgreSQL, where two sessions to one
     /// server are legitimate.
     path: Option<PathBuf>,
-    session: Arc<Mutex<Session>>,
-}
-
-/// One open session in one explicit mode.
-enum Session {
-    SqliteViewer(Viewer),
-    SqliteWritable(Writable),
-    Postgres(PgSession),
-}
-
-impl Session {
-    const fn kind(&self) -> &'static str {
-        match self {
-            Self::SqliteViewer(_) | Self::SqliteWritable(_) => "sqlite",
-            Self::Postgres(_) => "postgres",
-        }
-    }
-
-    const fn writable(&self) -> bool {
-        match self {
-            Self::SqliteViewer(_) => false,
-            Self::SqliteWritable(_) => true,
-            Self::Postgres(session) => session.writable(),
-        }
-    }
-
-    const fn in_transaction(&self) -> bool {
-        match self {
-            Self::SqliteViewer(_) => false,
-            Self::SqliteWritable(session) => session.in_transaction(),
-            Self::Postgres(session) => session.in_transaction(),
-        }
-    }
-
-    fn name(&self) -> String {
-        match self {
-            Self::SqliteViewer(viewer) => file_name(viewer.path()),
-            Self::SqliteWritable(session) => file_name(session.path()),
-            Self::Postgres(session) => session.database().to_owned(),
-        }
-    }
-
-    fn display_path(&self) -> String {
-        match self {
-            Self::SqliteViewer(viewer) => viewer.path().display().to_string(),
-            Self::SqliteWritable(session) => session.path().display().to_string(),
-            Self::Postgres(session) => format!(
-                "{}@{}/{}",
-                session.user(),
-                session.host(),
-                session.database()
-            ),
-        }
-    }
-
-    fn schema(&mut self) -> Result<Schema, String> {
-        match self {
-            Self::SqliteViewer(viewer) => viewer.schema(),
-            Self::SqliteWritable(session) => session.schema(),
-            Self::Postgres(session) => session.schema(),
-        }
-        .map_err(|error| error.to_string())
-    }
-
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>, String> {
-        match self {
-            Self::SqliteViewer(viewer) => viewer.columns(table),
-            Self::SqliteWritable(session) => session.columns(table),
-            Self::Postgres(session) => session.columns(table),
-        }
-        .map_err(|error| error.to_string())
-    }
-
-    fn table_page(&mut self, table: &str, offset: usize, limit: usize) -> Result<Page, String> {
-        match self {
-            Self::SqliteViewer(viewer) => viewer.table_page(table, offset, limit),
-            Self::SqliteWritable(session) => session.table_page(table, offset, limit),
-            Self::Postgres(session) => session.table_page(table, offset, limit),
-        }
-        .map_err(|error| error.to_string())
-    }
-
-    fn query_page(
-        &mut self,
-        sql: &str,
-        params: &[Param],
-        offset: usize,
-        limit: usize,
-    ) -> Result<Page, String> {
-        match self {
-            Self::SqliteViewer(viewer) => viewer.query_page(sql, params, offset, limit),
-            Self::SqliteWritable(session) => session.query_page(sql, params, offset, limit),
-            Self::Postgres(session) => session.query_page(sql, params, offset, limit),
-        }
-        .map_err(|error| error.to_string())
-    }
-
-    fn execute(&mut self, sql: &str, params: &[Param]) -> Result<WriteOutcome, String> {
-        match self {
-            Self::SqliteViewer(_) => {
-                Err("this database is open read-only; reopen it writable to modify it".to_owned())
-            }
-            Self::SqliteWritable(session) => {
-                session.execute(sql, params).map_err(|e| e.to_string())
-            }
-            Self::Postgres(session) => session.execute(sql, params).map_err(|e| e.to_string()),
-        }
-    }
-
-    fn begin(&mut self) -> Result<(), String> {
-        match self {
-            Self::SqliteViewer(_) => {
-                Err("this database is open read-only; it has no transactions".to_owned())
-            }
-            Self::SqliteWritable(session) => session.begin().map_err(|e| e.to_string()),
-            Self::Postgres(session) => session.begin().map_err(|e| e.to_string()),
-        }
-    }
-
-    fn commit(&mut self) -> Result<(), String> {
-        match self {
-            Self::SqliteViewer(_) => {
-                Err("this database is open read-only; it has no transactions".to_owned())
-            }
-            Self::SqliteWritable(session) => session.commit().map_err(|e| e.to_string()),
-            Self::Postgres(session) => session.commit().map_err(|e| e.to_string()),
-        }
-    }
-
-    fn rollback(&mut self) -> Result<(), String> {
-        match self {
-            Self::SqliteViewer(_) => {
-                Err("this database is open read-only; it has no transactions".to_owned())
-            }
-            Self::SqliteWritable(session) => session.rollback().map_err(|e| e.to_string()),
-            Self::Postgres(session) => session.rollback().map_err(|e| e.to_string()),
-        }
-    }
+    kind: &'static str,
+    name: String,
+    display_path: String,
+    writable: bool,
+    session: Arc<Mutex<Box<dyn DbSession>>>,
 }
 
 fn file_name(path: &Path) -> String {
@@ -208,18 +82,6 @@ pub struct DatabaseSummary {
     schema: Schema,
 }
 
-fn summary(id: u64, session: &mut Session) -> Result<DatabaseSummary, String> {
-    Ok(DatabaseSummary {
-        id,
-        kind: session.kind(),
-        name: session.name(),
-        path: session.display_path(),
-        writable: session.writable(),
-        in_transaction: session.in_transaction(),
-        schema: session.schema()?,
-    })
-}
-
 async fn blocking<T, F>(work: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -231,58 +93,92 @@ where
 }
 
 impl DatabaseState {
-    fn session(&self, id: u64) -> Result<Arc<Mutex<Session>>, String> {
-        let registry = self
-            .sessions
+    fn registry(&self) -> Result<std::sync::MutexGuard<'_, Registry>, String> {
+        self.sessions
             .lock()
-            .map_err(|_| "database registry is unavailable".to_owned())?;
-        registry
-            .by_id
-            .get(&id)
-            .map(|entry| Arc::clone(&entry.session))
-            .ok_or_else(|| format!("database {id} is not open"))
+            .map_err(|_| "database registry is unavailable".to_owned())
     }
 
+    /// Runs `action` on session `id`. The session is
+    /// re-verified after its lock is taken: a close that
+    /// landed while the action waited removes the entry,
+    /// and the action then refuses instead of running on a
+    /// closed session.
     fn with_session<T>(
         &self,
         id: u64,
-        action: impl FnOnce(&mut Session) -> Result<T, String>,
+        action: impl FnOnce(&mut dyn DbSession) -> Result<T, String>,
     ) -> Result<T, String> {
-        let session = self.session(id)?;
-        let mut session = session
-            .lock()
-            .map_err(|_| "database session is unavailable".to_owned())?;
-        action(&mut session)
-    }
-
-    fn existing(&self, canonical: &Path) -> Result<Option<DatabaseSummary>, String> {
-        let found = {
-            let registry = self
-                .sessions
-                .lock()
-                .map_err(|_| "database registry is unavailable".to_owned())?;
+        let session = {
+            let registry = self.registry()?;
             registry
                 .by_id
-                .iter()
-                .find(|(_, entry)| entry.path.as_deref() == Some(canonical))
-                .map(|(id, entry)| (*id, Arc::clone(&entry.session)))
+                .get(&id)
+                .map(|entry| Arc::clone(&entry.session))
+                .ok_or_else(|| format!("database {id} is not open"))?
         };
-        match found {
-            Some((id, session)) => {
-                let mut session = session
-                    .lock()
-                    .map_err(|_| "database session is unavailable".to_owned())?;
-                summary(id, &mut session).map(Some)
-            }
-            None => Ok(None),
+        let mut locked = session
+            .lock()
+            .map_err(|_| "database session is unavailable".to_owned())?;
+        let still_open = self.registry().is_ok_and(|registry| {
+            registry
+                .by_id
+                .get(&id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.session, &session))
+        });
+        if !still_open {
+            return Err(format!("database {id} is not open"));
         }
+        action(locked.as_mut())
     }
 
-    fn insert(&self, path: Option<PathBuf>, session: Session) -> Result<DatabaseSummary, String> {
-        let mut registry = self
-            .sessions
-            .lock()
-            .map_err(|_| "database registry is unavailable".to_owned())?;
+    fn summary(&self, id: u64) -> Result<DatabaseSummary, String> {
+        let (kind, name, display_path, writable) = {
+            let registry = self.registry()?;
+            let entry = registry
+                .by_id
+                .get(&id)
+                .ok_or_else(|| format!("database {id} is not open"))?;
+            (
+                entry.kind,
+                entry.name.clone(),
+                entry.display_path.clone(),
+                entry.writable,
+            )
+        };
+        let (schema, in_transaction) = self.with_session(id, |session| {
+            Ok((
+                session.schema().map_err(|error| error.to_string())?,
+                session.in_transaction(),
+            ))
+        })?;
+        Ok(DatabaseSummary {
+            id,
+            kind,
+            name,
+            path: display_path,
+            writable,
+            in_transaction,
+            schema,
+        })
+    }
+
+    /// Registers a session whose schema was already read:
+    /// a schema failure therefore never leaves an orphan
+    /// session registered behind an error the caller
+    /// cannot act on.
+    fn insert(
+        &self,
+        path: Option<PathBuf>,
+        kind: &'static str,
+        name: String,
+        display_path: String,
+        session: Box<dyn DbSession>,
+        schema: Schema,
+    ) -> Result<DatabaseSummary, String> {
+        let writable = session.writable();
+        let in_transaction = session.in_transaction();
+        let mut registry = self.registry()?;
         if registry.by_id.len() >= MAX_OPEN_DATABASES {
             return Err(format!(
                 "at most {MAX_OPEN_DATABASES} databases can be open at once"
@@ -290,57 +186,104 @@ impl DatabaseState {
         }
         registry.next_id += 1;
         let id = registry.next_id;
-        let session = Arc::new(Mutex::new(session));
         registry.by_id.insert(
             id,
             Entry {
                 path,
-                session: Arc::clone(&session),
+                kind,
+                name: name.clone(),
+                display_path: display_path.clone(),
+                writable,
+                session: Arc::new(Mutex::new(session)),
             },
         );
         drop(registry);
-        let mut session = session
-            .lock()
-            .map_err(|_| "database session is unavailable".to_owned())?;
-        summary(id, &mut session)
+        Ok(DatabaseSummary {
+            id,
+            kind,
+            name,
+            path: display_path,
+            writable,
+            in_transaction,
+            schema,
+        })
     }
 
     fn open_sqlite(&self, path: &str, writable: bool) -> Result<DatabaseSummary, String> {
         let canonical = Path::new(path)
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(path));
-        if let Some(existing) = self.existing(&canonical)? {
-            if existing.writable == writable {
-                return Ok(existing);
+        /* Reserve the path atomically with the duplicate
+         * check, then open unlocked so a slow open cannot
+         * stall other databases. */
+        {
+            let mut registry = self.registry()?;
+            if let Some((id, existing_writable)) = registry
+                .by_id
+                .iter()
+                .find(|(_, entry)| entry.path.as_deref() == Some(canonical.as_path()))
+                .map(|(id, entry)| (*id, entry.writable))
+            {
+                drop(registry);
+                if existing_writable == writable {
+                    return self.summary(id);
+                }
+                return Err(format!(
+                    "{} is already open {}; close it before reopening {}",
+                    canonical.display(),
+                    if existing_writable {
+                        "writable"
+                    } else {
+                        "read-only"
+                    },
+                    if writable { "writable" } else { "read-only" }
+                ));
             }
-            return Err(format!(
-                "{} is already open {}; close it before reopening {}",
-                canonical.display(),
-                if existing.writable {
-                    "writable"
-                } else {
-                    "read-only"
-                },
-                if writable { "writable" } else { "read-only" }
-            ));
-        }
-        /* The slow open runs unlocked so it cannot stall
-         * queries against other databases. */
-        let session = if writable {
-            Session::SqliteWritable(Writable::open(&canonical).map_err(|error| error.to_string())?)
-        } else {
-            Session::SqliteViewer(Viewer::open(&canonical).map_err(|error| error.to_string())?)
-        };
-        if let Some(existing) = self.existing(&canonical)? {
-            if existing.writable == writable {
-                return Ok(existing);
+            if !registry.pending.insert(canonical.clone()) {
+                return Err(format!("{} is already being opened", canonical.display()));
             }
-            return Err(format!(
-                "{} is already open in the other mode; close it first",
-                canonical.display()
-            ));
         }
-        self.insert(Some(canonical), session)
+        let opened = (|| {
+            let mut session: Box<dyn DbSession> = if writable {
+                Box::new(Writable::open(&canonical).map_err(|error| error.to_string())?)
+            } else {
+                Box::new(Viewer::open(&canonical).map_err(|error| error.to_string())?)
+            };
+            let schema = session.schema().map_err(|error| error.to_string())?;
+            Ok::<_, String>((session, schema))
+        })();
+        if let Ok(mut registry) = self.registry() {
+            registry.pending.remove(&canonical);
+        }
+        let (session, schema) = opened?;
+        self.insert(
+            Some(canonical.clone()),
+            "sqlite",
+            file_name(&canonical),
+            canonical.display().to_string(),
+            session,
+            schema,
+        )
+    }
+
+    fn connect_postgres(&self, config: PgConfig) -> Result<DatabaseSummary, String> {
+        let mut session = PgSession::connect(config).map_err(|error| error.to_string())?;
+        let name = session.database().to_owned();
+        let display_path = format!(
+            "{}@{}/{}",
+            session.user(),
+            session.host(),
+            session.database()
+        );
+        let schema = session.schema().map_err(|error| error.to_string())?;
+        self.insert(
+            None,
+            "postgres",
+            name,
+            display_path,
+            Box::new(session),
+            schema,
+        )
     }
 }
 
@@ -378,11 +321,7 @@ pub async fn db_connect_postgres(
     config: PgConfig,
 ) -> Result<DatabaseSummary, String> {
     let state = state.inner().clone();
-    blocking(move || {
-        let session = PgSession::connect(config).map_err(|error| error.to_string())?;
-        state.insert(None, Session::Postgres(session))
-    })
-    .await
+    blocking(move || state.connect_postgres(config)).await
 }
 
 /// Re-reads the schema of an open database.
@@ -390,7 +329,8 @@ pub async fn db_connect_postgres(
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 pub async fn db_schema(state: State<'_, DatabaseState>, id: u64) -> Result<Schema, String> {
     let state = state.inner().clone();
-    blocking(move || state.with_session(id, Session::schema)).await
+    blocking(move || state.with_session(id, |session| session.schema().map_err(|e| e.to_string())))
+        .await
 }
 
 /// Columns of one table or view.
@@ -402,7 +342,12 @@ pub async fn db_columns(
     table: String,
 ) -> Result<Vec<ColumnInfo>, String> {
     let state = state.inner().clone();
-    blocking(move || state.with_session(id, |session| session.columns(&table))).await
+    blocking(move || {
+        state.with_session(id, |session| {
+            session.columns(&table).map_err(|e| e.to_string())
+        })
+    })
+    .await
 }
 
 /// One page of a table or view.
@@ -416,8 +361,14 @@ pub async fn db_table_page(
     limit: usize,
 ) -> Result<Page, String> {
     let state = state.inner().clone();
-    blocking(move || state.with_session(id, |session| session.table_page(&table, offset, limit)))
-        .await
+    blocking(move || {
+        state.with_session(id, |session| {
+            session
+                .table_page(&table, offset, limit)
+                .map_err(|e| e.to_string())
+        })
+    })
+    .await
 }
 
 /// One page of a read-only query with bound parameters.
@@ -434,7 +385,9 @@ pub async fn db_query(
     let state = state.inner().clone();
     blocking(move || {
         state.with_session(id, |session| {
-            session.query_page(&sql, &params, offset, limit)
+            session
+                .query_page(&sql, &params, offset, limit)
+                .map_err(|e| e.to_string())
         })
     })
     .await
@@ -450,7 +403,12 @@ pub async fn db_execute(
     params: Vec<Param>,
 ) -> Result<WriteOutcome, String> {
     let state = state.inner().clone();
-    blocking(move || state.with_session(id, |session| session.execute(&sql, &params))).await
+    blocking(move || {
+        state.with_session(id, |session| {
+            session.execute(&sql, &params).map_err(|e| e.to_string())
+        })
+    })
+    .await
 }
 
 /// Begins an explicit transaction; returns the summary so
@@ -460,10 +418,8 @@ pub async fn db_execute(
 pub async fn db_begin(state: State<'_, DatabaseState>, id: u64) -> Result<DatabaseSummary, String> {
     let state = state.inner().clone();
     blocking(move || {
-        state.with_session(id, |session| {
-            session.begin()?;
-            summary(id, session)
-        })
+        state.with_session(id, |session| session.begin().map_err(|e| e.to_string()))?;
+        state.summary(id)
     })
     .await
 }
@@ -477,10 +433,8 @@ pub async fn db_commit(
 ) -> Result<DatabaseSummary, String> {
     let state = state.inner().clone();
     blocking(move || {
-        state.with_session(id, |session| {
-            session.commit()?;
-            summary(id, session)
-        })
+        state.with_session(id, |session| session.commit().map_err(|e| e.to_string()))?;
+        state.summary(id)
     })
     .await
 }
@@ -494,10 +448,8 @@ pub async fn db_rollback(
 ) -> Result<DatabaseSummary, String> {
     let state = state.inner().clone();
     blocking(move || {
-        state.with_session(id, |session| {
-            session.rollback()?;
-            summary(id, session)
-        })
+        state.with_session(id, |session| session.rollback().map_err(|e| e.to_string()))?;
+        state.summary(id)
     })
     .await
 }

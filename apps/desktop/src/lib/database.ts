@@ -26,13 +26,20 @@ export function cellText(cell: DbCell): string {
       return String(cell.value);
     case "text":
       return cell.truncated
-        ? `${cell.value}... (${cell.bytes} bytes)`
+        ? `${cell.value}... (${formatSize(cell.bytes)} total)`
         : cell.value;
     case "blob":
       return cell.truncated
-        ? `blob ${cell.bytes} bytes: ${cell.previewHex}...`
-        : `blob ${cell.bytes} bytes: ${cell.previewHex}`;
+        ? `binary, ${formatSize(cell.bytes)}: ${cell.previewHex}...`
+        : `binary, ${formatSize(cell.bytes)}: ${cell.previewHex}`;
   }
+}
+
+/** Human size for a truncated cell's true length. */
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 /** Whether a cell is SQL NULL, for muted rendering. */
@@ -58,7 +65,7 @@ export function modeLabel(summary: {
 }): string {
   const engine = summary.kind === "postgres" ? "PostgreSQL" : "SQLite";
   const access = summary.writable ? "writable" : "read-only";
-  return summary.inTransaction
-    ? `${engine} · ${access} · in transaction`
-    : `${engine} · ${access}`;
+  /* Transaction state is not repeated here: the Commit
+   * and Roll back buttons already show it. */
+  return `${engine} · ${access}`;
 }

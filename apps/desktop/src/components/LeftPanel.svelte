@@ -182,14 +182,14 @@
   function commitInline(): void {
     const edit = inlineEdit;
     inlineEdit = null;
-    if (!edit || !edit.value.trim()) return;
+    if (!edit || edit.value === "") return;
     if (edit.mode === "rename") {
-      if (edit.value.trim() !== edit.path.split(/[\\/]/).pop()) {
-        void editor.renameEntry(edit.path, edit.value.trim());
+      if (edit.value !== edit.path.split(/[\\/]/).pop()) {
+        void editor.renameEntry(edit.path, edit.value);
       }
     } else {
       void editor
-        .createEntry(edit.parent, edit.value.trim(), edit.mode === "create-folder")
+        .createEntry(edit.parent, edit.value, edit.mode === "create-folder")
         .then(focusEditor);
     }
   }

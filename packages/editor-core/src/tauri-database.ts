@@ -138,6 +138,7 @@ type DatabaseBackend = Pick<
   | "dbCommit"
   | "dbRollback"
   | "dbClose"
+  | "dbSchema"
   | "dbTablePage"
   | "dbQuery"
 >;
@@ -205,6 +206,11 @@ export function createDatabaseBackend(invoke: Invoke): DatabaseBackend {
     },
     async dbClose(id: number): Promise<void> {
       await invoke("db_close", { id });
+    },
+    async dbSchema(id: number): Promise<DbSchema> {
+      return normalizeSchema(
+        await invoke<DbSchemaDto>("db_schema", { id }),
+      );
     },
     async dbTablePage(
       id: number,

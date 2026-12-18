@@ -87,9 +87,14 @@ class DatabaseStore {
         sql,
         [],
       );
+      /* DDL changes the schema listing; refresh it so the
+       * panel never shows objects that no longer exist or
+       * hides ones just created. */
+      const schema = await backend.dbSchema(this.summary.id);
       this.summary = {
         ...this.summary,
         inTransaction: outcome.inTransaction,
+        schema,
       };
       this.notice =
         outcome.rowsAffected === 1
@@ -105,7 +110,7 @@ class DatabaseStore {
   }
 
   async begin(): Promise<void> {
-    await this.#transaction((id) => backend.dbBegin(id), "Transaction open");
+    await this.#transaction((id) => backend.dbBegin(id), null);
   }
 
   async commit(): Promise<void> {
@@ -118,7 +123,7 @@ class DatabaseStore {
 
   async #transaction(
     action: (id: number) => Promise<DbSummary>,
-    notice: string,
+    notice: string | null,
   ): Promise<void> {
     if (this.summary === null || this.busy) return;
     this.busy = true;
@@ -149,14 +154,22 @@ class DatabaseStore {
   }
 
   async close(): Promise<void> {
-    if (this.summary === null) return;
-    const id = this.summary.id;
-    this.summary = null;
-    this.page = null;
-    this.mode = { kind: "none" };
+    if (this.summary === null || this.busy) return;
+    this.busy = true;
     this.error = null;
-    this.notice = null;
-    await backend.dbClose(id).catch(() => undefined);
+    try {
+      await backend.dbClose(this.summary.id);
+      this.summary = null;
+      this.page = null;
+      this.mode = { kind: "none" };
+      this.notice = null;
+    } catch (error) {
+      /* A failed close is shown, not swallowed: the
+       * session may still be open. */
+      this.error = String(error);
+    } finally {
+      this.busy = false;
+    }
   }
 
   async browse(table: string, offset = 0): Promise<void> {

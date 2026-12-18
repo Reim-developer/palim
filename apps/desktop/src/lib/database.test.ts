@@ -17,7 +17,7 @@ describe("cellText", () => {
   it("makes truncation visible with the true length", () => {
     expect(
       cellText({ kind: "text", value: "abc", bytes: 9000, truncated: true }),
-    ).toBe("abc... (9000 bytes)");
+    ).toBe("abc... (8.8 KiB total)");
     expect(
       cellText({
         kind: "blob",
@@ -25,7 +25,7 @@ describe("cellText", () => {
         bytes: 4096,
         truncated: true,
       }),
-    ).toContain("4096 bytes");
+    ).toContain("4.0 KiB");
   });
 });
 
@@ -51,12 +51,12 @@ describe("pageLabel", () => {
 });
 
 describe("modeLabel", () => {
-  it("names engine, access, and transaction state once", () => {
+  it("names engine and access; transaction state lives on its buttons", () => {
     expect(
       modeLabel({ kind: "sqlite", writable: false, inTransaction: false }),
     ).toBe("SQLite · read-only");
     expect(
       modeLabel({ kind: "postgres", writable: true, inTransaction: true }),
-    ).toBe("PostgreSQL · writable · in transaction");
+    ).toBe("PostgreSQL · writable");
   });
 });

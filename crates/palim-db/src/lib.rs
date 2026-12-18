@@ -25,6 +25,7 @@ mod guard;
 mod postgres;
 mod postgres_types;
 mod schema;
+mod session;
 mod value;
 mod viewer;
 mod writable;
@@ -35,6 +36,7 @@ pub use guard::{
 };
 pub use postgres::{PgConfig, PgSession, PgSslMode};
 pub use schema::{ColumnInfo, Schema, SchemaObject, MAX_SCHEMA_OBJECTS};
+pub use session::DbSession;
 pub use value::{Cell, Param, MAX_CELL_BYTES};
 pub use viewer::{
     Page, Viewer, DEFAULT_QUERY_BUDGET, MAX_COLUMNS, MAX_PAGE_BYTES, MAX_PAGE_ROWS, MAX_PARAMS,

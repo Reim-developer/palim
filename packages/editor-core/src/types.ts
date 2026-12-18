@@ -948,6 +948,8 @@ export interface Backend {
   dbCommit(id: number): Promise<DbSummary>;
   dbRollback(id: number): Promise<DbSummary>;
   dbClose(id: number): Promise<void>;
+  /** Fresh schema listing for an open session. */
+  dbSchema(id: number): Promise<DbSchema>;
   /** One page of a table or view. */
   dbTablePage(
     id: number,
