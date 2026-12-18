@@ -43,16 +43,23 @@ fn normalize_text_edit(value: &Value) -> Option<LspTextEdit> {
 /// compare case-insensitively.
 pub fn canonical_path_key(path: &Path) -> PathBuf {
     let resolved = path.canonicalize().unwrap_or_else(|_| {
-        let normalized = lexical_normalize(path);
-        let mut ancestor = normalized.as_path();
+        /* Walk the original path, not a lexically
+         * normalized one: a `..` after a symlinked
+         * component must resolve through the link target,
+         * which canonicalizing the longest existing
+         * ancestor (possibly ending in `..`) does. The
+         * remaining suffix then normalizes against that
+         * canonical ancestor, so a nonexistent intermediate
+         * (`/tmp/sub/../a.py`) still keys with `/tmp/a.py`. */
+        let mut ancestor = path;
         loop {
             if let Ok(canonical) = ancestor.canonicalize() {
-                let suffix = normalized.strip_prefix(ancestor).unwrap_or(&normalized);
-                return canonical.join(suffix);
+                let suffix = path.strip_prefix(ancestor).unwrap_or(path);
+                return lexical_normalize(&canonical.join(suffix));
             }
             match ancestor.parent() {
                 Some(parent) => ancestor = parent,
-                None => return normalized,
+                None => return lexical_normalize(path),
             }
         }
     });

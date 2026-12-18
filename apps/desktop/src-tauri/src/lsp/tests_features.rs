@@ -1,6 +1,6 @@
 use super::actions::normalize_code_actions;
 use super::apply::prepare_edits;
-use super::edit::{normalize_workspace_edit, validate_workspace_edit};
+use super::edit::{canonical_path_key, normalize_workspace_edit, validate_workspace_edit};
 use super::normalize::normalize_locations;
 use super::signature::normalize_signature_help;
 use super::types::{LspFileEdits, LspTextEdit, LspWorkspaceEdit};
@@ -173,6 +173,28 @@ fn ipc_edit_validation_rechecks_caps() {
         files: vec![edit("/tmp/a.py"), edit("/tmp/sub/../a.py")]
     })
     .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_key_resolves_dotdot_through_symlinks() {
+    /* `link/../a.py` names the file beside the link
+     * target, not beside the link: the `..` resolves
+     * through the symlink even when the leaf does not
+     * exist yet. */
+    let temp_guard_31 = tempfile::tempdir().unwrap();
+    let root = temp_guard_31.path();
+    std::fs::create_dir_all(root.join("outside/deep")).unwrap();
+    std::fs::create_dir_all(root.join("ws")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside/deep"), root.join("ws/link")).unwrap();
+    assert_eq!(
+        canonical_path_key(&root.join("ws/link/../a.py")),
+        canonical_path_key(&root.join("outside/a.py"))
+    );
+    assert_ne!(
+        canonical_path_key(&root.join("ws/link/../a.py")),
+        canonical_path_key(&root.join("ws/a.py"))
+    );
 }
 
 #[test]

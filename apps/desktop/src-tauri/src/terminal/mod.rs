@@ -27,7 +27,10 @@
 //! its job object, which a session must join to start at all.
 //! A program that starts its own session with `setsid`
 //! escapes this cleanup on Unix, as it escapes every
-//! terminal's. The same cleanup runs when the application
+//! terminal's. On macOS that identification is the known
+//! limitation: a grandchild in its own job group survives
+//! tab close, and output it writes after the shell exits
+//! is not delivered; Linux and Windows cover both. The same cleanup runs when the application
 //! exits, including terminations still in their grace
 //! period from tabs closed just before. The leader's start
 //! time is recorded at spawn and verified before signalling
@@ -54,7 +57,9 @@ pub use types::{EventSink, SessionInfo, SpawnRequest, TerminalEvent};
 /// output that was already buffered to be read and
 /// acknowledged before reporting the exit. Output arriving
 /// later (a grandchild still writing) is still delivered,
-/// after the exit.
+/// after the exit, where the pseudo-terminal keeps
+/// reporting it; macOS reports end-of-output at leader
+/// exit instead.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 /// Quiet period required before the exit is reported while a
 /// grandchild holds the pseudo-terminal open.
