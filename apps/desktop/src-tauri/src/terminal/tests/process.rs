@@ -2,7 +2,7 @@
 use super::super::process::{
     parse_proc_stat, process_start_time, select_session_members, LeaderIdentity, ProcEntry,
 };
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use super::*;
 
 #[cfg(target_os = "linux")]
