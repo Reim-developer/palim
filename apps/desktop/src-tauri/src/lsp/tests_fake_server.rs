@@ -65,12 +65,13 @@ while True:
 #[cfg(unix)]
 #[test]
 fn unsolicited_apply_edit_is_refused_and_solicited_one_applies() {
-    let _env_guard = super::PYRIGHT_ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use super::manager::LspManager;
     use super::types::Snapshot;
     use std::os::unix::fs::PermissionsExt;
+
+    let _env_guard = super::PYRIGHT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let root = std::env::temp_dir().join(format!("palim-lsp-fake-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

@@ -28,7 +28,7 @@ mod signature;
 /// env override: the fake-server test points it at a script,
 /// and the live Pyright test must not spawn that script.
 #[cfg(test)]
-pub(crate) static PYRIGHT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static PYRIGHT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests;
