@@ -31,6 +31,7 @@ import {
 import { MAX_IMAGE_BYTES, imageDataUrl, imageMimeForName } from "./image";
 import { inspectImage } from "./image-info";
 import { ENCODINGS, FIND_LIMIT } from "./types";
+import { createDesktopOnlyFacets } from "./memory-desktop";
 import type { Detection } from "./encoding";
 import type {
   Backend,
@@ -1430,8 +1431,9 @@ export function createMemoryBackend(
     async lspSignatureHelp() {
       return null;
     },
-    /* No filesystem in a browser tab: Git is a desktop
-     * capability, reported as such instead of faked. */
+    /* No filesystem in a browser tab: Git, databases,
+     * review, and plugins are desktop capabilities,
+     * reported as such instead of faked. */
     async gitStatus() {
       return {
         state: "unavailable" as const,
@@ -1452,151 +1454,19 @@ export function createMemoryBackend(
         truncated: false,
       };
     },
-    async gitDiff(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitStage(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitUnstage(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitCommit(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    /* No filesystem in a browser tab: database browsing is a
-     * desktop capability, reported as such instead of faked. */
-    async dbPickOpen(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbOpen(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbClose(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbSchema(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbTablePage(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbQuery(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbOpenWritable(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbConnectPostgres(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbExecute(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbBegin(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbCommit(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    async dbRollback(): Promise<never> {
-      throw new Error("Database browsing is available in the desktop app");
-    },
-    /* Branches, stash, and remotes need a real repository:
-     * desktop capabilities, reported as such. */
-    async gitBranches(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitCreateBranch(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitSwitchBranch(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitDeleteBranch(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitStashList(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitStashPush(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitStashPop(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitStashDrop(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitRemotes(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitFetch(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
-    async gitPush(): Promise<never> {
-      throw new Error("Git is available in the desktop app");
-    },
     async pickFilePath(): Promise<null> {
       return null;
     },
     async pickDirectoryPath(): Promise<null> {
       return null;
     },
-    /* Merge review, agent transactions, and plugins run in
-     * the desktop core; the preview reports that honestly
-     * instead of faking sessions. */
-    async mergeStart(): Promise<never> {
-      throw new Error("Merge review is available in the desktop app");
-    },
-    async mergeApply(): Promise<never> {
-      throw new Error("Merge review is available in the desktop app");
-    },
-    async mergeDiscard(): Promise<never> {
-      throw new Error("Merge review is available in the desktop app");
-    },
-    async agentPropose(): Promise<never> {
-      throw new Error("Agent review is available in the desktop app");
-    },
-    async agentApply(): Promise<never> {
-      throw new Error("Agent review is available in the desktop app");
-    },
-    async agentDiscard(): Promise<never> {
-      throw new Error("Agent review is available in the desktop app");
-    },
-    async agentRollback(): Promise<never> {
-      throw new Error("Agent review is available in the desktop app");
-    },
-    async agentDiscardApplied(): Promise<never> {
-      throw new Error("Agent review is available in the desktop app");
-    },
     async reviewList() {
       return { merges: [], proposals: [], applied: [] };
-    },
-    async pluginInspect(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
-    },
-    async pluginInstall(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
     },
     async pluginList() {
       return [];
     },
-    async pluginEnable(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
-    },
-    async pluginDisable(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
-    },
-    async pluginUninstall(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
-    },
-    async pluginCall(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
-    },
-    async pluginCallText(): Promise<never> {
-      throw new Error("Plugins are available in the desktop app");
-    },
+    ...createDesktopOnlyFacets(),
   };
   return backend;
 }

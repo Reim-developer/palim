@@ -14,6 +14,15 @@ import type { Backend } from "./types";
 export { ENCODINGS, FIND_LIMIT, FOLDER_SEARCH_LIMIT } from "./types";
 export type {
   Backend,
+  DatabaseBackend,
+  DocumentBackend,
+  GitBackend,
+  LspBackend,
+  PluginBackend,
+  PreviewBackend,
+  ReviewBackend,
+  SettingsBackend,
+  WorkspaceBackend,
   DirectoryEntry,
   DirectoryListing,
   DocumentKind,
