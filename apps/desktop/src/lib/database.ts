@@ -49,3 +49,16 @@ export function pageLabel(page: DbPage): string {
   if (page.truncated) return `${range}, page truncated at the size limit`;
   return page.hasMore ? `${range}, more available` : range;
 }
+
+/** Mode badge for an open session, shown once in the head. */
+export function modeLabel(summary: {
+  kind: "sqlite" | "postgres";
+  writable: boolean;
+  inTransaction: boolean;
+}): string {
+  const engine = summary.kind === "postgres" ? "PostgreSQL" : "SQLite";
+  const access = summary.writable ? "writable" : "read-only";
+  return summary.inTransaction
+    ? `${engine} · ${access} · in transaction`
+    : `${engine} · ${access}`;
+}

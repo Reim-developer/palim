@@ -4,13 +4,17 @@
    * Copyright 2026 Scheherazade
    * SPDX-License-Identifier: Apache-2.0
    */
-  import { cellIsNull, cellText, pageLabel } from "@/lib/database";
+  import DatabaseConnect from "@/components/DatabaseConnect.svelte";
+  import { cellIsNull, cellText, modeLabel, pageLabel } from "@/lib/database";
   import { database } from "@/state/database.svelte";
 
-  /* Read-only SQLite browsing: schema on top, one page of
-   * rows below, and a query box for a single read-only
-   * statement. The backend enforces read-only and paging;
-   * this panel only renders what one page carries. */
+  /* Database sessions: SQLite files and PostgreSQL
+   * connections, read-only unless opened writable by name.
+   * Schema on top, one page of rows below, a query box for
+   * one read-only statement, and -- in a writable session --
+   * a separate explicit write action with transaction
+   * controls. The backend enforces mode and paging; this
+   * panel only renders what one page carries. */
 
   let sql = $state("");
 
@@ -37,22 +41,32 @@
     </p>
   {:else if database.summary === null}
     <p class="panel-note">
-      Open a SQLite database to browse it read-only. The file is
-      never modified.
+      Open a SQLite database read-only, or writable when you
+      mean to change it.
     </p>
-    <button
-      class="database-open"
-      disabled={database.busy}
-      onclick={() => void database.openPicked()}
-    >
-      Open database
-    </button>
+    <div class="git-form-row">
+      <button
+        class="database-open"
+        disabled={database.busy}
+        onclick={() => void database.openPicked(false)}
+      >
+        Open read-only
+      </button>
+      <button
+        class="database-open"
+        disabled={database.busy}
+        onclick={() => void database.openPicked(true)}
+      >
+        Open writable
+      </button>
+    </div>
+    <DatabaseConnect />
   {:else}
     <div class="database-head">
       <span class="database-name" title={database.summary.path}>
         {database.summary.name}
       </span>
-      <span class="database-readonly">read-only</span>
+      <span class="database-readonly">{modeLabel(database.summary)}</span>
       <button
         class="database-close"
         onclick={() => void database.close()}
@@ -92,13 +106,56 @@
         class="field-input database-sql"
         bind:value={sql}
         rows="3"
-        placeholder="SELECT ... (one read-only statement)"
+        placeholder="One statement"
         aria-label="SQL query"
       ></textarea>
-      <button type="submit" disabled={database.busy || sql.trim() === ""}>
-        Run
-      </button>
+      <div class="git-form-row">
+        <button type="submit" disabled={database.busy || sql.trim() === ""}>
+          Run query
+        </button>
+        {#if database.summary.writable}
+          <button
+            type="button"
+            disabled={database.busy || sql.trim() === ""}
+            title="Execute as one write statement"
+            onclick={() => void database.executeWrite(sql)}
+          >
+            Execute write
+          </button>
+        {/if}
+      </div>
     </form>
+    {#if database.summary.writable}
+      <div class="git-form-row">
+        {#if database.summary.inTransaction}
+          <button
+            class="database-open"
+            disabled={database.busy}
+            onclick={() => void database.commit()}
+          >
+            Commit
+          </button>
+          <button
+            class="database-open"
+            disabled={database.busy}
+            onclick={() => void database.rollback()}
+          >
+            Roll back
+          </button>
+        {:else}
+          <button
+            class="database-open"
+            disabled={database.busy}
+            onclick={() => void database.begin()}
+          >
+            Begin transaction
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {#if database.notice !== null}
+      <p class="database-notice" role="status">{database.notice}</p>
+    {/if}
   {/if}
 
   {#if database.error !== null}

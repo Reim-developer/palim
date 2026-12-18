@@ -3,16 +3,22 @@
  * Copyright 2026 Scheherazade
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { DbPage, DbSummary } from "@palim/editor-core";
+import type {
+  DbPage,
+  DbSummary,
+  DbWriteOutcome,
+  PgConfigInput,
+} from "@palim/editor-core";
 import { backend } from "@/lib/backend";
 import { DB_PAGE_SIZE } from "@/lib/database";
 
-/* Database viewer state. The database itself lives in the
- * desktop backend, opened read-only; this store holds the
- * schema listing and one page of rows at a time. Browsing a
- * table and running a query share the paging controls, and
- * the mode says which one the page belongs to. Where no
- * desktop backend exists the panel says so plainly. */
+/* Database session state. The session lives in the desktop
+ * backend; read-only is the default and write mode is opened
+ * or connected explicitly. This store holds the schema
+ * listing and one page of rows at a time. Browsing a table
+ * and running a query share the paging controls, and the
+ * mode says which one the page belongs to. Where no desktop
+ * backend exists the panel says so plainly. */
 
 export type DatabaseMode =
   | { kind: "none" }
@@ -24,22 +30,103 @@ class DatabaseStore {
   page = $state<DbPage | null>(null);
   mode = $state<DatabaseMode>({ kind: "none" });
   error = $state<string | null>(null);
+  notice = $state<string | null>(null);
   busy = $state(false);
 
   get available(): boolean {
     return backend.kind === "tauri";
   }
 
-  async openPicked(): Promise<void> {
+  async openPicked(writable: boolean): Promise<void> {
     if (!this.available || this.busy) return;
     this.busy = true;
     this.error = null;
+    this.notice = null;
     try {
-      const summary = await backend.dbPickOpen();
+      const summary = await backend.dbPickOpen(writable);
       if (summary === null) return;
       this.summary = summary;
       this.page = null;
       this.mode = { kind: "none" };
+    } catch (error) {
+      this.error = String(error);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async connectPostgres(config: PgConfigInput): Promise<boolean> {
+    if (!this.available || this.busy) return false;
+    this.busy = true;
+    this.error = null;
+    this.notice = null;
+    try {
+      this.summary = await backend.dbConnectPostgres(config);
+      this.page = null;
+      this.mode = { kind: "none" };
+      return true;
+    } catch (error) {
+      this.error = String(error);
+      return false;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** Executes one write statement in a writable session.
+   * Separate from runQuery so a write is never sent by the
+   * read path. */
+  async executeWrite(sql: string): Promise<void> {
+    if (this.summary === null || this.busy) return;
+    this.busy = true;
+    this.error = null;
+    this.notice = null;
+    try {
+      const outcome: DbWriteOutcome = await backend.dbExecute(
+        this.summary.id,
+        sql,
+        [],
+      );
+      this.summary = {
+        ...this.summary,
+        inTransaction: outcome.inTransaction,
+      };
+      this.notice =
+        outcome.rowsAffected === 1
+          ? "1 row affected"
+          : `${outcome.rowsAffected} rows affected`;
+      this.page = null;
+      this.mode = { kind: "none" };
+    } catch (error) {
+      this.error = String(error);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async begin(): Promise<void> {
+    await this.#transaction((id) => backend.dbBegin(id), "Transaction open");
+  }
+
+  async commit(): Promise<void> {
+    await this.#transaction((id) => backend.dbCommit(id), "Committed");
+  }
+
+  async rollback(): Promise<void> {
+    await this.#transaction((id) => backend.dbRollback(id), "Rolled back");
+  }
+
+  async #transaction(
+    action: (id: number) => Promise<DbSummary>,
+    notice: string,
+  ): Promise<void> {
+    if (this.summary === null || this.busy) return;
+    this.busy = true;
+    this.error = null;
+    this.notice = null;
+    try {
+      this.summary = await action(this.summary.id);
+      this.notice = notice;
     } catch (error) {
       this.error = String(error);
     } finally {
@@ -68,6 +155,7 @@ class DatabaseStore {
     this.page = null;
     this.mode = { kind: "none" };
     this.error = null;
+    this.notice = null;
     await backend.dbClose(id).catch(() => undefined);
   }
 

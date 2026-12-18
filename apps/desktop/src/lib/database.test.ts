@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, expect, it } from "vitest";
-import { cellText, pageLabel } from "@/lib/database";
+import { cellText, modeLabel, pageLabel } from "@/lib/database";
 import type { DbPage } from "@palim/editor-core";
 
 describe("cellText", () => {
@@ -47,5 +47,16 @@ describe("pageLabel", () => {
       "Rows 101-200, more available",
     );
     expect(pageLabel(page(50, 200, false))).toBe("Rows 201-250");
+  });
+});
+
+describe("modeLabel", () => {
+  it("names engine, access, and transaction state once", () => {
+    expect(
+      modeLabel({ kind: "sqlite", writable: false, inTransaction: false }),
+    ).toBe("SQLite · read-only");
+    expect(
+      modeLabel({ kind: "postgres", writable: true, inTransaction: true }),
+    ).toBe("PostgreSQL · writable · in transaction");
   });
 });
