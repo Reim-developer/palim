@@ -6,6 +6,8 @@ use super::types::Snapshot;
 use serde_json::{json, Value};
 use std::io::BufReader;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[test]
@@ -229,4 +231,27 @@ fn real_servers_answer() {
         "vtsls completion missing push"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn framed_message_bounds_reject_hostile_headers() {
+    /* An absurd Content-Length must not allocate. */
+    let input = b"Content-Length: 18446744073709551615\r\n\r\n{}";
+    assert!(read_message(&mut BufReader::new(&input[..])).is_none());
+    /* Endless headers must not spin the reader forever. */
+    let input = "X-Pad: y\r\n".repeat(10_000);
+    assert!(read_message(&mut BufReader::new(input.as_bytes())).is_none());
+    /* An overlong header line is malformed, not buffered. */
+    let input = format!("X-Pad: {}\r\n\r\n", "y".repeat(64 * 1024));
+    assert!(read_message(&mut BufReader::new(input.as_bytes())).is_none());
+}
+
+#[test]
+fn locations_are_capped() {
+    let item = json!({
+        "uri": "file:///tmp/main.py",
+        "range": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 2 } }
+    });
+    let result = Value::Array(vec![item; 10_000]);
+    assert_eq!(normalize_locations(&result).len(), 100);
 }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -69,7 +69,6 @@ impl Server {
             .is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
     }
 }
-
 
 pub(super) fn spawn_server(kind: ServerKind, root: &Path) -> Result<Arc<Server>, String> {
     let binary = find_binary(kind, root).ok_or_else(|| kind.install_hint())?;
@@ -208,11 +207,32 @@ pub(super) fn read_loop(server: &Arc<Server>, stdout: std::process::ChildStdout)
 
 /// One `Content-Length` framed message, or `None` at EOF or on a
 /// malformed header (the stream cannot resynchronize after one).
+/// Largest framed message accepted. A language server is a
+/// subprocess, not a trusted peer: an unbounded `Content-Length`
+/// or header line must not allocate without limit.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: u64 = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+
 pub(super) fn read_message(reader: &mut impl BufRead) -> Option<Value> {
     let mut length: Option<usize> = None;
+    let mut headers = 0_usize;
     loop {
+        headers += 1;
+        if headers > MAX_HEADERS {
+            return None;
+        }
         let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
+        if reader
+            .by_ref()
+            .take(MAX_HEADER_LINE_BYTES)
+            .read_line(&mut line)
+            .ok()?
+            == 0
+        {
+            return None;
+        }
+        if line.len() as u64 >= MAX_HEADER_LINE_BYTES && !line.ends_with('\n') {
             return None;
         }
         let line = line.trim_end();
@@ -225,7 +245,8 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> Option<Value> {
             }
         }
     }
-    let mut body = vec![0_u8; length?];
+    let length = length.filter(|length| *length <= MAX_MESSAGE_BYTES)?;
+    let mut body = vec![0_u8; length];
     reader.read_exact(&mut body).ok()?;
     serde_json::from_slice(&body).ok()
 }

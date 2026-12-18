@@ -102,14 +102,14 @@ pub(super) fn completion_kind(kind: Option<u64>) -> Option<String> {
 }
 
 pub(super) fn normalize_completion(result: &Value, line_text: &str) -> Vec<LspCompletion> {
-    let items = match result {
-        Value::Array(items) => items.clone(),
+    let empty: &[Value] = &[];
+    let items: &[Value] = match result {
+        Value::Array(items) => items,
         Value::Object(_) => result
             .get("items")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        _ => Vec::new(),
+            .map_or(empty, Vec::as_slice),
+        _ => empty,
     };
     items
         .iter()
@@ -175,14 +175,24 @@ pub(super) fn normalize_hover(result: &Value) -> Option<LspHover> {
     (!text.is_empty()).then_some(LspHover { text })
 }
 
+/// Most definition targets reported; a server returning more
+/// is malfunctioning, and each target costs a file read.
+const LOCATION_LIMIT: usize = 100;
+
 pub(super) fn normalize_locations(result: &Value) -> Vec<LspLocation> {
-    let items: Vec<Value> = match result {
-        Value::Array(items) => items.clone(),
-        Value::Object(_) => vec![result.clone()],
-        _ => Vec::new(),
+    let empty: &[Value] = &[];
+    let items: &[Value] = match result {
+        Value::Array(items) => items,
+        Value::Object(_) => std::slice::from_ref(result),
+        _ => empty,
     };
+    /* Target files are read once per path, not once per
+     * location in that file. */
+    let mut file_lines: std::collections::HashMap<PathBuf, Option<Vec<String>>> =
+        std::collections::HashMap::new();
     items
         .iter()
+        .take(LOCATION_LIMIT)
         .filter_map(|item| {
             /* Location { uri, range } or LocationLink
              * { targetUri, targetSelectionRange }. */
@@ -198,9 +208,15 @@ pub(super) fn normalize_locations(result: &Value) -> Vec<LspLocation> {
             let path = uri_to_path(uri)?;
             /* Convert against the target line on disk; the
              * document may not be open yet. */
-            let line_text = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| text.lines().nth(line).map(str::to_owned));
+            let line_text = file_lines
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    std::fs::read_to_string(&path)
+                        .ok()
+                        .map(|text| text.lines().map(str::to_owned).collect())
+                })
+                .as_ref()
+                .and_then(|lines| lines.get(line).cloned());
             Some(LspLocation {
                 path: path.display().to_string(),
                 line,
