@@ -66,7 +66,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bytes += text.len();
         }
     }
-    println!("200 random 50-line windows ({bytes} bytes): {:?}", started.elapsed());
+    println!(
+        "200 random 50-line windows ({bytes} bytes): {:?}",
+        started.elapsed()
+    );
 
     let started = Instant::now();
     let found = document.table().find_all("ERROR");

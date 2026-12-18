@@ -24,17 +24,28 @@ mod document;
 mod encoding;
 mod error;
 mod journal;
+mod merge;
 mod settings;
 mod source;
+mod transaction;
 
 pub use buffer::{Edit, PieceTable};
 pub use document::{Document, Recovery, TailPoll};
 pub use encoding::{detect, Detection, LineEnding, TextEncoding};
 pub use error::{Error, Result};
 pub use journal::{BaseFingerprint, Journal, Replay};
+pub use merge::{
+    merge3, MergeConflict, MergeError, MergeOptions, MergeOutcome, MergeSegment, MergeUnit,
+    Resolution,
+};
 pub use settings::{
     ensure_settings, is_workspace_settings_path, load_settings, user_settings_path,
     workspace_settings_path, write_settings, SettingsFile, SettingsFiles, SettingsScope,
     SETTINGS_TEMPLATE,
 };
 pub use source::ByteSource;
+pub use transaction::{
+    AppliedDocument, AppliedTransaction, ContentHash, DocumentFailure, DocumentPlan, EditFailure,
+    FailureKind, MultiDocumentTransaction, TransactionError, TransactionLimits, VerifiedEdit,
+    VerifiedTransaction,
+};

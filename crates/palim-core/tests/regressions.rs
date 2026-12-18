@@ -14,3 +14,12 @@ mod torn_tail_future_recovery;
 mod journal_base_conflict;
 #[path = "regressions/005_RenameKeepsJournal.rs"]
 mod rename_keeps_journal;
+
+#[path = "regressions/006_AsymmetricRollbackLimits.rs"]
+mod asymmetric_rollback_limits;
+
+#[path = "regressions/007_ExpectedMismatchDisplayCap.rs"]
+mod expected_mismatch_display_cap;
+
+#[path = "regressions/008_MergeLimitsBeforeSplit.rs"]
+mod merge_limits_before_split;
