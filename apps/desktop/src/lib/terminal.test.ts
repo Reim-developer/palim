@@ -249,6 +249,44 @@ describe("terminalKeyDecision", () => {
     });
   });
 
+  it("keeps a pending sequence across a lone modifier", () => {
+    const modified: KeyBinding[] = [
+      {
+        command: "toggleTerminal",
+        label: "Toggle terminal",
+        keys: "space ctrl+t",
+        scope: "normal",
+      },
+      {
+        command: "newTerminal",
+        label: "New terminal",
+        keys: "space t ctrl+shift+t",
+        scope: "normal",
+      },
+    ];
+    expect(terminalKeyDecision(modified, "", "space")).toEqual({
+      action: "pending",
+      pending: "space",
+    });
+    expect(terminalKeyDecision(modified, "ctrl+t", "space")).toEqual({
+      action: "dispatch",
+      command: "toggleTerminal",
+    });
+    expect(terminalKeyDecision(modified, "", "space t")).toEqual({
+      action: "pending",
+      pending: "space t",
+    });
+    expect(
+      terminalKeyDecision(modified, "ctrl+shift+t", "space t"),
+    ).toEqual({ action: "dispatch", command: "newTerminal" });
+    expect(terminalKeyDecision(modified, "", "")).toEqual({
+      action: "pass",
+    });
+    expect(terminalKeyDecision(modified, "", "space", true)).toEqual({
+      action: "pass",
+    });
+  });
+
   it("supports a sequence rebound in normal scope", () => {
     expect(terminalKeyDecision(bindings, "space", "")).toEqual({
       action: "pending",

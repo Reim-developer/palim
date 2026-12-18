@@ -241,6 +241,40 @@ describe("sequenceStep", () => {
     });
   });
 
+  it("keeps a pending prefix across a lone modifier", () => {
+    /* A modified second or third chord starts with a lone
+     * modifier press (empty chord); it must not cancel the
+     * sequence it is about to complete. */
+    const modified: KeyBinding[] = [
+      { command: "save", label: "Save", keys: "space ctrl+s", scope: "normal" },
+      {
+        command: "saveAs",
+        label: "Save as",
+        keys: "space t ctrl+shift+s",
+        scope: "normal",
+      },
+    ];
+    expect(sequenceStep(modified, "space", "", "normal")).toEqual({
+      action: "pending",
+      pending: "space",
+    });
+    expect(sequenceStep(modified, "space", "ctrl+s", "normal")).toEqual({
+      action: "dispatch",
+      binding: modified[0],
+    });
+    expect(sequenceStep(modified, "space t", "", "normal")).toEqual({
+      action: "pending",
+      pending: "space t",
+    });
+    expect(
+      sequenceStep(modified, "space t", "ctrl+shift+s", "normal"),
+    ).toEqual({ action: "dispatch", binding: modified[1] });
+    /* No prefix, no pending: a lone modifier alone is nothing. */
+    expect(sequenceStep(modified, "", "", "normal")).toEqual({
+      action: "none",
+    });
+  });
+
   it("expires a pending prefix so a late key reads fresh", () => {
     expect(isSequenceExpired(1000, 1000 + SEQUENCE_TIMEOUT_MS - 1)).toBe(false);
     expect(isSequenceExpired(1000, 1000 + SEQUENCE_TIMEOUT_MS)).toBe(true);

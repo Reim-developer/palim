@@ -368,26 +368,24 @@ export function attachKeyboard(): () => void {
       event.target instanceof HTMLElement &&
       event.target.closest(".terminal-host")
     ) {
-      if (chord) {
-        const decision = terminalKeyDecision(
-          keyBindings.bindings,
-          chord,
-          pendingTerminal,
-        );
-        if (decision.action === "dispatch") {
-          event.preventDefault();
-          event.stopPropagation();
-          setPendingTerminal("");
-          dispatch(decision.command);
-        } else if (decision.action === "pending") {
-          event.preventDefault();
-          event.stopPropagation();
-          setPendingTerminal(decision.pending);
-        } else if (decision.action === "swallow") {
-          event.preventDefault();
-          event.stopPropagation();
-          setPendingTerminal("");
-        }
+      const decision = terminalKeyDecision(
+        keyBindings.bindings,
+        chord,
+        pendingTerminal,
+      );
+      if (decision.action === "dispatch") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPendingTerminal("");
+        dispatch(decision.command);
+      } else if (decision.action === "pending") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPendingTerminal(decision.pending);
+      } else if (decision.action === "swallow") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPendingTerminal("");
       }
       return;
     }
@@ -404,37 +402,35 @@ export function attachKeyboard(): () => void {
       event.target instanceof HTMLElement &&
       event.target.closest(".terminal-panel")
     ) {
-      if (chord) {
-        const decision = terminalKeyDecision(
-          keyBindings.bindings,
-          chord,
-          pendingTerminal,
-        );
-        if (decision.action === "dispatch") {
-          event.preventDefault();
-          event.stopPropagation();
-          setPendingTerminal("");
-          dispatch(decision.command);
-          return;
-        }
-        if (decision.action === "pending") {
-          event.preventDefault();
-          event.stopPropagation();
-          setPendingTerminal(decision.pending);
-          return;
-        }
-        if (decision.action === "swallow") {
-          event.preventDefault();
-          event.stopPropagation();
-          setPendingTerminal("");
-          return;
-        }
-        const binding = findBinding(keyBindings.bindings, chord, "global");
-        if (binding && EDITABLE_GLOBAL.has(binding.command)) {
-          event.preventDefault();
-          event.stopPropagation();
-          dispatch(binding.command);
-        }
+      const decision = terminalKeyDecision(
+        keyBindings.bindings,
+        chord,
+        pendingTerminal,
+      );
+      if (decision.action === "dispatch") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPendingTerminal("");
+        dispatch(decision.command);
+        return;
+      }
+      if (decision.action === "pending") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPendingTerminal(decision.pending);
+        return;
+      }
+      if (decision.action === "swallow") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPendingTerminal("");
+        return;
+      }
+      const binding = findBinding(keyBindings.bindings, chord, "global");
+      if (binding && EDITABLE_GLOBAL.has(binding.command)) {
+        event.preventDefault();
+        event.stopPropagation();
+        dispatch(binding.command);
       }
       return;
     }
@@ -455,7 +451,10 @@ export function attachKeyboard(): () => void {
     /* Advance a pending sequence ("space e", "g g", up to
      * three chords). An unknown completion is swallowed,
      * never typed; an expired prefix was already forgotten
-     * above, so this key would have been read fresh. */
+     * above, so this key would have been read fresh. A lone
+     * modifier (empty chord) is the first half of a modified
+     * second or third chord: sequenceStep keeps the prefix
+     * pending and setPending refreshes its expiry. */
     if (pending) {
       event.preventDefault();
       const step = sequenceStep(keyBindings.bindings, pending, chord, scope());

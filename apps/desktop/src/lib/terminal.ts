@@ -334,15 +334,21 @@ export type TerminalKeyDecision =
  * shell), and either binding scope, because terminal focus is
  * its own surface. An expired pending prefix is forgotten
  * first, so the chord is read fresh: a late Ctrl+C still
- * interrupts the shell. */
+ * interrupts the shell. A lone modifier (empty chord) leaves
+ * a live prefix pending: it is the first half of a modified
+ * second or third chord, not a cancellation. */
 export function terminalKeyDecision(
   bindings: readonly KeyBinding[],
   chord: string,
   pending: string,
   pendingExpired = false,
 ): TerminalKeyDecision {
-  if (!chord) return { action: "pass" };
   const livePending = pendingExpired ? "" : pending;
+  if (!chord) {
+    return livePending
+      ? { action: "pending", pending: livePending }
+      : { action: "pass" };
+  }
   const step = sequenceStep(bindings, livePending, chord, "normal", (binding) =>
     TERMINAL_COMMANDS.has(binding.command),
   );

@@ -546,7 +546,10 @@ export type SequenceStep =
  * exact binding on the same chords, which is why
  * findConflicts reports that shorter binding as shadowed.
  * `accept` restricts the bindings considered, for surfaces
- * that intercept only some commands.
+ * that intercept only some commands. An empty chord is a lone
+ * modifier press, the first half of a modified next chord: it
+ * leaves a pending prefix pending instead of cancelling the
+ * sequence the modifier is about to complete.
  */
 export function sequenceStep(
   bindings: readonly KeyBinding[],
@@ -555,7 +558,9 @@ export function sequenceStep(
   scope: BindingScope,
   accept: (binding: KeyBinding) => boolean = () => true,
 ): SequenceStep {
-  if (!chord) return { action: "none" };
+  if (!chord) {
+    return pending ? { action: "pending", pending } : { action: "none" };
+  }
   const candidate = pending ? `${pending} ${chord}` : chord;
   const accepted = bindings.filter(
     (binding) => accept(binding) && scopeMatches(binding, scope),
