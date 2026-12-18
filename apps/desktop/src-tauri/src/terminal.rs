@@ -28,9 +28,13 @@
 //! A program that starts its own session with `setsid`
 //! escapes this cleanup on Unix, as it escapes every
 //! terminal's. The same cleanup runs when the application
-//! exits. The leader's start time is recorded at spawn and
-//! verified before signalling, so a pid reused after the
-//! shell exited long ago is never signalled by mistake.
+//! exits, including terminations still in their grace
+//! period from tabs closed just before. The leader's start
+//! time is recorded at spawn and verified before signalling
+//! on Linux, where members are signalled individually
+//! through a pidfd and an unverifiable identity signals
+//! nothing, so a pid reused after the shell exited long ago
+//! is never signalled by mistake.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -936,13 +940,22 @@ fn proc_entries() -> Vec<ProcEntry> {
 /// started before the stranger cannot belong to its session
 /// (a session is joined only by fork), so they are the
 /// original session's and still end with the tab.
+///
+/// Without a recorded start time the leader's identity
+/// cannot be verified at all, so nothing is selected: a
+/// session id alone could name a stranger's session after
+/// pid reuse, and signalling it would kill strangers.
+/// Cleanup fails closed instead.
 #[cfg(target_os = "linux")]
 fn select_session_members(entries: &[ProcEntry], leader: LeaderIdentity) -> Vec<ProcEntry> {
+    let Some(recorded) = leader.start_time else {
+        return Vec::new();
+    };
     let leader_entry = entries
         .iter()
         .find(|entry| entry.pid == i32::try_from(leader.pid).unwrap_or(-1));
-    let reused_since = match (leader_entry, leader.start_time) {
-        (Some(entry), Some(recorded)) if entry.start_time != recorded => Some(entry.start_time),
+    let reused_since = match leader_entry {
+        Some(entry) if entry.start_time != recorded => Some(entry.start_time),
         _ => None,
     };
     entries
@@ -951,18 +964,6 @@ fn select_session_members(entries: &[ProcEntry], leader: LeaderIdentity) -> Vec<
         .filter(|entry| entry.session == leader.pid)
         .filter(|entry| reused_since.is_none_or(|since| entry.start_time < since))
         .collect()
-}
-
-/// Whether the leader in this scan is verifiably the shell
-/// that was spawned, so its process group may be signalled
-/// as a group.
-#[cfg(target_os = "linux")]
-fn leader_verified(entries: &[ProcEntry], leader: LeaderIdentity) -> bool {
-    leader.start_time.is_some_and(|recorded| {
-        entries.iter().any(|entry| {
-            entry.pid == i32::try_from(leader.pid).unwrap_or(-1) && entry.start_time == recorded
-        })
-    })
 }
 
 /// Signals one scanned member. A pidfd pins the process
@@ -1015,12 +1016,26 @@ fn signal_member(member: ProcEntry, signal: i32) {
 /// Signals a session's processes. On Linux the scan is
 /// verified against the leader's recorded start time before
 /// `SIGHUP`, again before `SIGKILL`, and on every rescan, so
-/// a reused leader pid is never signalled. On other Unix
-/// platforms there is no portable start-time identity, so
-/// only the leader's process group is signalled, and only
-/// while the leader still runs: after it exits its pid may
-/// be reused, and grandchildren in their own job groups are
-/// not reachable there in any case.
+/// a reused leader pid is never signalled, and members are
+/// signalled individually through a pidfd: a process-group
+/// signal would race the leader exiting and its pid being
+/// reused between verification and the signal. A process
+/// forked after the final scan can still escape, as it can
+/// from every terminal; the grace-period rescan narrows
+/// that window to the last moments before `SIGKILL`. With
+/// no recorded start time nothing is signalled on Linux
+/// while procfs is readable: identity fails closed.
+///
+/// On other Unix platforms, and on Linux without procfs,
+/// there is no start-time identity, so only the leader's
+/// process group is signalled, and only while the leader
+/// still runs. That check cannot be made atomic with the
+/// signal: a leader that exits, is reaped, and whose pid is
+/// reused as a new session leader in the gap could have its
+/// group signalled by mistake. The window is the gap
+/// between the exit check and one syscall, and
+/// grandchildren in their own job groups are not reachable
+/// there in any case.
 #[cfg(unix)]
 fn signal_session(leader: LeaderIdentity, leader_exited: bool, signal: i32) {
     #[cfg(target_os = "linux")]
@@ -1033,9 +1048,6 @@ fn signal_session(leader: LeaderIdentity, leader_exited: bool, signal: i32) {
                 signal_process_group(leader.pid, signal);
             }
             return;
-        }
-        if leader_verified(&entries, leader) {
-            signal_process_group(leader.pid, signal);
         }
         for member in select_session_members(&entries, leader) {
             signal_member(member, signal);
@@ -2167,12 +2179,10 @@ mod tests {
             member(200, 200, 1100),
         ];
         assert_eq!(select_session_members(&alive, leader).len(), 2);
-        assert!(leader_verified(&alive, leader));
         /* Leader exited long ago, session members remain, pid
          * not reused: the members still end with the tab. */
         let orphaned = vec![member(101, 100, 1100), member(102, 100, 5000)];
         assert_eq!(select_session_members(&orphaned, leader).len(), 2);
-        assert!(!leader_verified(&orphaned, leader));
         /* Pid reused by a stranger who leads its own session
          * with the same id: the stranger and anything started
          * after it are never selected; original members
@@ -2186,7 +2196,18 @@ mod tests {
             select_session_members(&reused, leader),
             vec![member(101, 100, 1100)]
         );
-        assert!(!leader_verified(&reused, leader));
+        /* No recorded start time: identity cannot be
+         * verified, so nothing is selected, whether the
+         * leader pid is present or only members remain. A
+         * session id alone could be a stranger's after pid
+         * reuse; cleanup fails closed. */
+        let unverified = LeaderIdentity {
+            pid: 100,
+            start_time: None,
+        };
+        assert!(select_session_members(&alive, unverified).is_empty());
+        assert!(select_session_members(&orphaned, unverified).is_empty());
+        assert!(select_session_members(&reused, unverified).is_empty());
     }
 
     #[cfg(target_os = "linux")]
