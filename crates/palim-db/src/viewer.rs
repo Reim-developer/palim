@@ -215,7 +215,7 @@ impl Viewer {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        guard::check_single_statement(sql)?;
+        guard::check_read_statement(sql)?;
         if params.len() > MAX_PARAMS {
             return Err(DbError::InvalidRequest(format!(
                 "at most {MAX_PARAMS} parameters"

@@ -115,6 +115,7 @@ pub struct PgSession {
     user: String,
     writable: bool,
     in_transaction: bool,
+    budget: Duration,
 }
 
 impl PgSession {
@@ -188,6 +189,7 @@ impl PgSession {
             user: config.user,
             writable: config.writable,
             in_transaction: false,
+            budget,
         })
     }
 
@@ -267,7 +269,7 @@ impl PgSession {
                     "table".to_owned()
                 },
                 name: format!("{namespace}.{name}"),
-                table_name: namespace,
+                table_name: name,
                 sql,
                 sql_truncated,
             };
@@ -402,7 +404,50 @@ impl PgSession {
         offset: usize,
         limit: usize,
     ) -> Result<Page> {
-        guard::check_single_statement(sql)?;
+        guard::check_read_statement(sql)?;
+        /* Server-side enforcement, not only classification:
+         * outside an explicit transaction the query runs in
+         * a read-only transaction with the statement timeout
+         * re-asserted locally, so a statement that slipped
+         * past the classifier still cannot write, and no
+         * earlier statement can have loosened either setting
+         * for this one. Inside an explicit transaction the
+         * timeout is re-asserted the same way; the
+         * classifier is what keeps writes out there, since
+         * the transaction may legitimately hold them. */
+        if self.in_transaction {
+            self.reassert_timeout()?;
+            return self.query_page_inner(sql, params, offset, limit);
+        }
+        self.client
+            .batch_execute("BEGIN TRANSACTION READ ONLY")
+            .map_err(|error| server_error(&error))?;
+        let result = self
+            .reassert_timeout()
+            .and_then(|()| self.query_page_inner(sql, params, offset, limit));
+        let ending = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        match self.client.batch_execute(ending) {
+            Ok(()) => result,
+            Err(error) => Err(server_error(&error)),
+        }
+    }
+
+    fn reassert_timeout(&mut self) -> Result<()> {
+        self.client
+            .batch_execute(&format!(
+                "SET LOCAL statement_timeout = {}",
+                self.budget.as_millis()
+            ))
+            .map_err(|error| server_error(&error))
+    }
+
+    fn query_page_inner(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page> {
         if params.len() > MAX_PARAMS {
             return Err(DbError::InvalidRequest(format!(
                 "at most {MAX_PARAMS} parameters"
@@ -501,6 +546,27 @@ impl PgSession {
             ));
         }
         guard::check_write_statement(sql)?;
+        if self.in_transaction {
+            self.reassert_timeout()?;
+            return self.execute_inner(sql, params);
+        }
+        /* One statement, one transaction, timeout asserted
+         * inside it: nothing a previous statement did to
+         * session settings carries into this write. */
+        self.client
+            .batch_execute("BEGIN")
+            .map_err(|error| server_error(&error))?;
+        let result = self
+            .reassert_timeout()
+            .and_then(|()| self.execute_inner(sql, params));
+        let ending = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        match self.client.batch_execute(ending) {
+            Ok(()) => result,
+            Err(error) => Err(server_error(&error)),
+        }
+    }
+
+    fn execute_inner(&mut self, sql: &str, params: &[Param]) -> Result<WriteOutcome> {
         if params.len() > MAX_PARAMS {
             return Err(DbError::InvalidRequest(format!(
                 "at most {MAX_PARAMS} parameters"

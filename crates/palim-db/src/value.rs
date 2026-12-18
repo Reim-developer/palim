@@ -85,10 +85,26 @@ impl Cell {
         }
     }
 
-    /// A blob cell from owned bytes, hex-previewed.
-    pub(crate) fn blob_preview(bytes: &[u8]) -> Self {
-        let total = bytes.len();
-        let preview = &bytes[..total.min(MAX_CELL_BYTES / 2)];
+    /// A text cell from a bounded head of the value plus
+    /// its true length, so a huge server value is never
+    /// copied whole just to preview it. The head may end
+    /// mid-character; the preview trims to a boundary.
+    pub(crate) fn text_preview_head(head: &[u8], total: usize) -> Self {
+        let text = String::from_utf8_lossy(&head[..head.len().min(MAX_CELL_BYTES)]);
+        let mut end = text.len().min(MAX_CELL_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self::Text {
+            value: text[..end].to_owned(),
+            bytes: total,
+            truncated: total > end,
+        }
+    }
+
+    /// A blob cell from a bounded head plus true length.
+    pub(crate) fn blob_preview_head(head: &[u8], total: usize) -> Self {
+        let preview = &head[..head.len().min(MAX_CELL_BYTES / 2)];
         let mut preview_hex = String::with_capacity(preview.len() * 2);
         for byte in preview {
             use std::fmt::Write as _;

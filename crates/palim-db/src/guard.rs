@@ -65,6 +65,16 @@ const ARG_PRAGMAS: &[&str] = &[
 /// depend on either fact staying true.
 const DENIED_FUNCTIONS: &[&str] = &["fts3_tokenizer", "load_extension", "readfile", "writefile"];
 
+fn pragma_allowed(name: &str, value: Option<&str>) -> bool {
+    (value.is_none()
+        && READ_PRAGMAS
+            .iter()
+            .any(|read| read.eq_ignore_ascii_case(name)))
+        || ARG_PRAGMAS
+            .iter()
+            .any(|read| read.eq_ignore_ascii_case(name))
+}
+
 /// Authorizer callback: allow reads, deny everything else,
 /// including action codes this build does not know.
 pub fn authorize(context: AuthContext<'_>) -> Authorization {
@@ -76,15 +86,7 @@ pub fn authorize(context: AuthContext<'_>) -> Authorization {
         AuthAction::Pragma {
             pragma_name,
             pragma_value,
-        } => {
-            (READ_PRAGMAS
-                .iter()
-                .any(|read| read.eq_ignore_ascii_case(pragma_name))
-                && pragma_value.is_none())
-                || ARG_PRAGMAS
-                    .iter()
-                    .any(|read| read.eq_ignore_ascii_case(pragma_name))
-        }
+        } => pragma_allowed(pragma_name, pragma_value),
         _ => false,
     };
     if allowed {
@@ -94,78 +96,137 @@ pub fn authorize(context: AuthContext<'_>) -> Authorization {
     }
 }
 
-/// Rejects empty input, oversized input, and more than one
-/// statement. Semicolons inside string literals, quoted
-/// identifiers, and comments do not split statements; one
-/// trailing semicolon is accepted.
-///
-/// # Errors
-///
-/// Returns [`DbError::NotReadOnly`] for empty or multi-statement
-/// input and [`DbError::InvalidRequest`] for oversized input.
-pub fn check_single_statement(sql: &str) -> Result<()> {
-    if sql.len() > MAX_SQL_BYTES {
-        return Err(DbError::InvalidRequest(format!(
-            "statement exceeds {MAX_SQL_BYTES} bytes"
-        )));
-    }
+/// One lexical token. Strings, quoted identifiers, and
+/// comments never produce tokens, so a keyword inside them
+/// cannot be mistaken for statement structure -- and a
+/// keyword hidden by comment nesting cannot hide either:
+/// PostgreSQL block comments nest, and this lexer nests
+/// with them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Token {
+    Word(String),
+    Semicolon,
+    OpenParen,
+    Other,
+}
+
+/// Tokenizes statement text. A byte-order mark is trivia
+/// wherever it appears before a token (SQLite skips it, so
+/// the guard must too, or a BOM before `BEGIN` would read
+/// as punctuation and smuggle transaction control past the
+/// first-keyword check). Dollar-quoted strings and
+/// `E'...'` escape strings follow PostgreSQL rules.
+fn tokenize(sql: &str) -> Vec<Token> {
     let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
     let mut index = 0;
-    let mut saw_token = false;
     while index < bytes.len() {
         let byte = bytes[index];
+        if bytes[index..].starts_with(&[0xef, 0xbb, 0xbf]) {
+            index += 3;
+            continue;
+        }
         match byte {
-            b'\'' | b'"' | b'`' => {
-                saw_token = true;
-                index = skip_quoted(bytes, index, byte);
-            }
-            b'[' => {
-                saw_token = true;
-                index = skip_until(bytes, index + 1, b']');
-            }
+            byte if byte.is_ascii_whitespace() => index += 1,
             b'-' if bytes.get(index + 1) == Some(&b'-') => {
                 index = skip_until(bytes, index + 2, b'\n');
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
                 index = skip_block_comment(bytes, index + 2);
             }
+            b'\'' => index = skip_quoted(bytes, index, b'\'', false),
+            b'"' | b'`' => index = skip_quoted(bytes, index, byte, false),
+            b'[' => index = skip_until(bytes, index + 1, b']'),
             b';' => {
-                // Only whitespace and comments may follow.
-                if rest_is_trivia(&bytes[index + 1..]) {
-                    break;
-                }
-                return Err(DbError::NotReadOnly(
-                    "only one statement at a time".to_owned(),
-                ));
+                tokens.push(Token::Semicolon);
+                index += 1;
             }
-            byte if byte.is_ascii_whitespace() => index += 1,
+            b'(' => {
+                tokens.push(Token::OpenParen);
+                index += 1;
+            }
+            b'$' => {
+                if let Some(end) = dollar_quote_end(bytes, index) {
+                    index = end;
+                } else {
+                    tokens.push(Token::Other);
+                    index += 1;
+                }
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80 => {
+                let start = index;
+                while bytes.get(index).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || *b >= 0x80
+                }) {
+                    index += 1;
+                }
+                let word = sql[start..index].to_ascii_lowercase();
+                /* E'...' is an escape string: a backslash
+                 * escapes the next byte, including a quote.
+                 * B'...' and X'...' are plain quoted runs. */
+                if (word == "e" || word == "b" || word == "x") && bytes.get(index) == Some(&b'\'') {
+                    index = skip_quoted(bytes, index, b'\'', word == "e");
+                } else {
+                    tokens.push(Token::Word(word));
+                }
+            }
             _ => {
-                saw_token = true;
+                tokens.push(Token::Other);
                 index += 1;
             }
         }
     }
-    if saw_token {
-        Ok(())
-    } else {
-        Err(DbError::NotReadOnly("statement is empty".to_owned()))
-    }
+    tokens
 }
 
-/// Index just past a quoted run starting at `start`, honoring
-/// the doubled-quote escape. An unterminated run consumes the
-/// rest; SQLite reports the syntax error.
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+/// Index just past a dollar-quoted string starting at
+/// `start` (`$$...$$`, `$tag$...$tag$`), or `None` when the
+/// `$` is a parameter placeholder (`$1`) or an operator.
+fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    while bytes
+        .get(index)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'$') {
+        return None;
+    }
+    /* A tag cannot start with a digit; `$1$` is a parameter
+     * followed by an operator, not a quote. */
+    if bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let tag = &bytes[start..=index];
+    let body = index + 1;
+    let mut scan = body;
+    while scan + tag.len() <= bytes.len() {
+        if &bytes[scan..scan + tag.len()] == tag {
+            return Some(scan + tag.len());
+        }
+        scan += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Index just past a quoted run starting at `start`,
+/// honoring the doubled-quote escape and, for escape
+/// strings, backslash escapes. An unterminated run consumes
+/// the rest; the engine reports the syntax error.
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8, escapes: bool) -> usize {
     let mut index = start + 1;
     while index < bytes.len() {
-        if bytes[index] == quote {
-            if bytes.get(index + 1) == Some(&quote) {
-                index += 2;
-            } else {
-                return index + 1;
+        match bytes[index] {
+            b'\\' if escapes => index += 2,
+            byte if byte == quote => {
+                if bytes.get(index + 1) == Some(&quote) {
+                    index += 2;
+                } else {
+                    return index + 1;
+                }
             }
-        } else {
-            index += 1;
+            _ => index += 1,
         }
     }
     bytes.len()
@@ -179,32 +240,107 @@ fn skip_until(bytes: &[u8], start: usize, end: u8) -> usize {
     (index + 1).min(bytes.len())
 }
 
+/// Index just past a block comment whose opening `/*` ends
+/// at `start`. Comments nest (PostgreSQL rules; SQLite
+/// treats the inner `/*` as text, which only makes this
+/// lexer stricter there, never looser): `/* /* */ BEGIN */`
+/// is one comment to PostgreSQL, and a lexer that stopped
+/// at the first `*/` would see `BEGIN` as a keyword the
+/// server never runs -- or, reversed, miss one it does.
 const fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 1_usize;
     let mut index = start;
     while index + 1 < bytes.len() {
-        if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-            return index + 2;
+        if bytes[index] == b'/' && bytes[index + 1] == b'*' {
+            depth += 1;
+            index += 2;
+        } else if bytes[index] == b'*' && bytes[index + 1] == b'/' {
+            depth -= 1;
+            if depth == 0 {
+                return index + 2;
+            }
+            index += 2;
+        } else {
+            index += 1;
         }
-        index += 1;
     }
     bytes.len()
 }
 
-fn rest_is_trivia(bytes: &[u8]) -> bool {
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            byte if byte.is_ascii_whitespace() => index += 1,
-            b'-' if bytes.get(index + 1) == Some(&b'-') => {
-                index = skip_until(bytes, index + 2, b'\n');
+fn words(tokens: &[Token]) -> impl Iterator<Item = &str> {
+    tokens.iter().filter_map(|token| match token {
+        Token::Word(word) => Some(word.as_str()),
+        _ => None,
+    })
+}
+
+fn first_word(tokens: &[Token]) -> Option<&str> {
+    words(tokens).next()
+}
+
+/// Whether the tokens form `CREATE [TEMP|TEMPORARY] TRIGGER`,
+/// whose body legitimately contains semicolons between its
+/// `BEGIN` and `END`.
+fn is_create_trigger(tokens: &[Token]) -> bool {
+    let mut words = words(tokens);
+    if words.next() != Some("create") {
+        return false;
+    }
+    match words.next() {
+        Some("trigger") => true,
+        Some("temp" | "temporary") => words.next() == Some("trigger"),
+        _ => false,
+    }
+}
+
+/// Rejects empty, oversized, and multi-statement input.
+///
+/// Semicolons inside string literals, quoted
+/// identifiers, dollar quotes, and comments do not split
+/// statements; one trailing semicolon is accepted. A
+/// `CREATE TRIGGER` body may contain semicolons between
+/// `BEGIN` and its matching `END` (nested `CASE` counted),
+/// but nothing may follow that `END` but the trailing
+/// semicolon.
+///
+/// # Errors
+///
+/// Returns [`DbError::NotReadOnly`] for empty or
+/// multi-statement input and [`DbError::InvalidRequest`]
+/// for oversized input.
+pub fn check_single_statement(sql: &str) -> Result<()> {
+    check_single_tokens(&tokenize(sql), sql.len())
+}
+
+fn check_single_tokens(tokens: &[Token], bytes: usize) -> Result<()> {
+    if bytes > MAX_SQL_BYTES {
+        return Err(DbError::InvalidRequest(format!(
+            "statement exceeds {MAX_SQL_BYTES} bytes"
+        )));
+    }
+    if !tokens.iter().any(|token| *token != Token::Semicolon) {
+        return Err(DbError::NotReadOnly("statement is empty".to_owned()));
+    }
+    let trigger = is_create_trigger(tokens);
+    let mut depth = 0_usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Word(word) if trigger && (word == "begin" || word == "case") => depth += 1,
+            Token::Word(word) if trigger && word == "end" => {
+                depth = depth.saturating_sub(1);
             }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(bytes, index + 2);
+            Token::Semicolon => {
+                let trailing = index + 1 == tokens.len();
+                if !trailing && (!trigger || depth == 0) {
+                    return Err(DbError::NotReadOnly(
+                        "only one statement at a time".to_owned(),
+                    ));
+                }
             }
-            _ => return false,
+            _ => {}
         }
     }
-    true
+    Ok(())
 }
 
 /// Authorizer callback for write mode: data and schema
@@ -254,15 +390,7 @@ pub fn authorize_write(context: AuthContext<'_>) -> Authorization {
         AuthAction::Pragma {
             pragma_name,
             pragma_value,
-        } => {
-            (READ_PRAGMAS
-                .iter()
-                .any(|read| read.eq_ignore_ascii_case(pragma_name))
-                && pragma_value.is_none())
-                || ARG_PRAGMAS
-                    .iter()
-                    .any(|read| read.eq_ignore_ascii_case(pragma_name))
-        }
+        } => pragma_allowed(pragma_name, pragma_value),
         _ => false,
     };
     if allowed {
@@ -272,93 +400,235 @@ pub fn authorize_write(context: AuthContext<'_>) -> Authorization {
     }
 }
 
-/// First keywords refused in a write statement. Each names
-/// an action with an explicit API (transaction control) or
-/// an effect outside one bounded statement (attach, vacuum,
-/// pragma setters, explain of a write is still a write plan
-/// the caller did not ask to run).
-const REFUSED_WRITE_KEYWORDS: &[&str] = &[
+/// Functions that change session state or reach outside the
+/// database when called, in any statement class. A read
+/// statement calling `set_config('default_transaction_
+/// read_only', 'off', false)` is a write in waiting, and
+/// `set_config('statement_timeout', '0', false)` removes
+/// the time budget; neither runs here.
+const STATEFUL_FUNCTIONS: &[&str] = &[
+    "dblink",
+    "dblink_exec",
+    "lo_export",
+    "lo_import",
+    "nextval",
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_all",
+    "pg_advisory_unlock_shared",
+    "pg_backup_start",
+    "pg_backup_stop",
+    "pg_cancel_backend",
+    "pg_create_physical_replication_slot",
+    "pg_create_restore_point",
+    "pg_drop_replication_slot",
+    "pg_logical_emit_message",
+    "pg_logical_slot_get_binary_changes",
+    "pg_logical_slot_get_changes",
+    "pg_logical_slot_peek_binary_changes",
+    "pg_logical_slot_peek_changes",
+    "pg_ls_dir",
+    "pg_ls_logdir",
+    "pg_ls_waldir",
+    "pg_promote",
+    "pg_read_binary_file",
+    "pg_read_file",
+    "pg_reload_conf",
+    "pg_replication_slot_advance",
+    "pg_rotate_logfile",
+    "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
+    "pg_stat_file",
+    "pg_switch_wal",
+    "pg_terminate_backend",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_wal_replay_pause",
+    "pg_wal_replay_resume",
+    "set_config",
+    "setval",
+];
+
+fn calls_stateful_function(tokens: &[Token]) -> Option<&str> {
+    tokens.windows(2).find_map(|pair| match pair {
+        [Token::Word(word), Token::OpenParen] if STATEFUL_FUNCTIONS.contains(&word.as_str()) => {
+            Some(word.as_str())
+        }
+        _ => None,
+    })
+}
+
+/// Words that make a statement a write, a schema change, or
+/// session control wherever they appear outside strings and
+/// quoted identifiers. Scanning the whole statement, not
+/// only its first word, is what catches a data-modifying
+/// CTE (`WITH x AS (DELETE ... RETURNING *) SELECT ...`)
+/// and `EXPLAIN DELETE`. `replace` is judged separately:
+/// `replace(a, b, c)` is a read function, `REPLACE INTO`
+/// is a write. `analyze` covers `EXPLAIN ANALYZE`, which
+/// executes the statement it explains.
+const WRITE_WORDS: &[&str] = &[
+    "alter",
+    "analyze",
     "attach",
     "begin",
     "call",
+    "checkpoint",
+    "cluster",
     "commit",
     "copy",
+    "create",
+    "delete",
     "detach",
+    "discard",
     "do",
-    "end",
+    "drop",
+    "grant",
+    "insert",
+    "into",
+    "listen",
+    "lock",
+    "merge",
+    "notify",
     "pragma",
+    "refresh",
+    "reindex",
     "release",
+    "reset",
+    "revoke",
     "rollback",
     "savepoint",
+    "set",
+    "truncate",
+    "unlisten",
+    "update",
     "vacuum",
 ];
 
-/// Checks one write statement.
+/// Checks one read statement.
 ///
-/// It must be a single statement whose first keyword is
-/// not transaction control or another refused action. The
-/// keyword scan skips whitespace and
-/// comments, so a comment cannot smuggle `BEGIN` past it,
-/// and a `WITH` prefix is judged by the statement it
-/// introduces only through the authorizer and the prepared
-/// statement's own read-only report, which the caller also
-/// checks.
+/// A single `SELECT`, `WITH` over reads, `TABLE`,
+/// `VALUES`, `SHOW`, `EXPLAIN` of a read, or a read
+/// `PRAGMA` (the SQLite authorizer still decides which
+/// pragmas). Anything that writes, changes
+/// the schema, controls a transaction, sets session state,
+/// or locks rows for update is refused before it reaches
+/// the engine; the server-side read-only transaction and
+/// the SQLite authorizer remain as independent layers.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::StatementRejected`] for empty,
-/// multi-statement, or refused-keyword input and
-/// [`DbError::InvalidRequest`] for oversized input.
-pub fn check_write_statement(sql: &str) -> Result<()> {
-    check_single_statement(sql).map_err(|error| match error {
-        DbError::NotReadOnly(reason) => DbError::StatementRejected(reason),
-        other => other,
-    })?;
-    if let Some(keyword) = first_keyword(sql) {
-        if REFUSED_WRITE_KEYWORDS.contains(&keyword.as_str()) {
-            return Err(DbError::StatementRejected(format!(
-                "{keyword} is not run as a statement; use the explicit session action"
-            )));
+/// Returns [`DbError::NotReadOnly`] for anything that is
+/// not one read statement and [`DbError::InvalidRequest`]
+/// for oversized input.
+pub fn check_read_statement(sql: &str) -> Result<()> {
+    let tokens = tokenize(sql);
+    check_single_tokens(&tokens, sql.len())?;
+    let first = first_word(&tokens).unwrap_or_default();
+    if !matches!(
+        first,
+        "select" | "with" | "table" | "values" | "show" | "explain" | "pragma"
+    ) {
+        return Err(DbError::NotReadOnly(format!(
+            "{first} is not a read statement; run writes through the explicit write action"
+        )));
+    }
+    if let Some(function) = calls_stateful_function(&tokens) {
+        return Err(DbError::NotReadOnly(format!(
+            "{function}() changes session or server state and does not run in a query"
+        )));
+    }
+    /* PRAGMA is judged by the authorizer, which knows the
+     * read-only list; the word scan would refuse it for
+     * naming itself. */
+    if first != "pragma" {
+        for (index, token) in tokens.iter().enumerate() {
+            let Token::Word(word) = token else { continue };
+            let write = WRITE_WORDS.contains(&word.as_str())
+                || (word == "replace" && tokens.get(index + 1) != Some(&Token::OpenParen));
+            if write {
+                return Err(DbError::NotReadOnly(format!(
+                    "{word} does not run in a read-only query"
+                )));
+            }
+            /* Row locks are writes in effect: FOR UPDATE,
+             * FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE. */
+            if word == "for"
+                && words(&tokens[index + 1..])
+                    .take(3)
+                    .any(|next| matches!(next, "update" | "share"))
+            {
+                return Err(DbError::NotReadOnly(
+                    "locking reads do not run in a read-only query".to_owned(),
+                ));
+            }
         }
     }
     Ok(())
 }
 
-/// The first bare word of a statement, lowercased, skipping
-/// whitespace and both comment forms. `None` when the
-/// statement starts with punctuation or a quote.
-fn first_keyword(sql: &str) -> Option<String> {
-    let bytes = sql.as_bytes();
-    let mut index = 0;
-    loop {
-        match bytes.get(index) {
-            Some(byte) if byte.is_ascii_whitespace() => index += 1,
-            Some(b'-') if bytes.get(index + 1) == Some(&b'-') => {
-                index = skip_until(bytes, index + 2, b'\n');
-            }
-            Some(b'/') if bytes.get(index + 1) == Some(&b'*') => {
-                index = skip_block_comment(bytes, index + 2);
-            }
-            _ => break,
+/// First words a write statement may start with. Reads
+/// (`SELECT`, `SHOW`, `EXPLAIN`, `TABLE`, `VALUES`),
+/// session control (`SET`, `RESET`), transaction control,
+/// and maintenance (`VACUUM`, `REINDEX`, `ANALYZE`) are
+/// absent on purpose: each has, or deliberately lacks, an
+/// explicit action, and none runs disguised as a write.
+/// `WITH` is judged by the write it introduces.
+const WRITE_FIRST_WORDS: &[&str] = &[
+    "alter", "comment", "create", "delete", "drop", "grant", "insert", "merge", "refresh",
+    "replace", "revoke", "security", "truncate", "update", "with",
+];
+
+/// Checks one write statement.
+///
+/// A single statement that actually writes. Transaction control, attach, vacuum,
+/// pragma, explain, and reads are refused; transactions
+/// begin, commit, and roll back only through explicit API
+/// calls, never as a side effect of statement text.
+///
+/// # Errors
+///
+/// Returns [`DbError::StatementRejected`] for empty,
+/// multi-statement, read, or refused-class input and
+/// [`DbError::InvalidRequest`] for oversized input.
+pub fn check_write_statement(sql: &str) -> Result<()> {
+    let tokens = tokenize(sql);
+    check_single_tokens(&tokens, sql.len()).map_err(|error| match error {
+        DbError::NotReadOnly(reason) => DbError::StatementRejected(reason),
+        other => other,
+    })?;
+    let first = first_word(&tokens).unwrap_or_default();
+    if !WRITE_FIRST_WORDS.contains(&first) {
+        return Err(DbError::StatementRejected(format!(
+            "{first} is not a write statement; use the explicit session action for it"
+        )));
+    }
+    if let Some(function) = calls_stateful_function(&tokens) {
+        return Err(DbError::StatementRejected(format!(
+            "{function}() changes session or server state and does not run as a statement"
+        )));
+    }
+    if first == "with" {
+        let writes = tokens.iter().enumerate().any(|(index, token)| {
+            matches!(token, Token::Word(word)
+                if matches!(word.as_str(), "insert" | "update" | "delete" | "merge")
+                    || (word == "replace"
+                        && tokens.get(index + 1) != Some(&Token::OpenParen)))
+        });
+        if !writes {
+            return Err(DbError::StatementRejected(
+                "statement does not write; run it as a query".to_owned(),
+            ));
         }
     }
-    let start = index;
-    while bytes
-        .get(index)
-        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
-    {
-        index += 1;
-    }
-    if index == start {
-        None
-    } else {
-        Some(sql[start..index].to_ascii_lowercase())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_single_statement;
+    use super::{check_read_statement, check_single_statement, check_write_statement};
 
     #[test]
     fn accepts_one_statement_with_trailing_trivia() {
@@ -369,6 +639,10 @@ mod tests {
             "SELECT \"a;b\", [c;d], `e;f` /* ; */",
             "SELECT 'it''s ; fine'; -- done",
             "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT $$a;b$$, $tag$x;y$tag$",
+            "SELECT E'it\\';s'",
+            /* Nested comment: one comment to PostgreSQL. */
+            "SELECT /* /* */ 1 */ 2",
         ] {
             assert!(check_single_statement(sql).is_ok(), "{sql}");
         }
@@ -383,6 +657,9 @@ mod tests {
             "SELECT 1;;",
             ";SELECT 1",
             "SELECT 1;/*x*/DROP TABLE t",
+            /* The nested comment ends at the second close;
+             * what follows is a second statement. */
+            "SELECT 1; /* /* */ x */ DELETE FROM t",
         ] {
             assert!(check_single_statement(sql).is_err(), "{sql}");
         }
@@ -392,5 +669,85 @@ mod tests {
     fn rejects_oversized_statement() {
         let sql = format!("SELECT '{}'", "x".repeat(super::MAX_SQL_BYTES));
         assert!(check_single_statement(&sql).is_err());
+    }
+
+    #[test]
+    fn read_statements_cannot_write_or_set_state() {
+        for sql in [
+            "SELECT 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "TABLE notes",
+            "VALUES (1)",
+            "SHOW server_version",
+            "EXPLAIN SELECT 1",
+            "SELECT replace(name, 'a', 'b') FROM notes",
+            "SELECT 'delete from t'",
+            "SELECT \"delete\" FROM notes",
+            "PRAGMA table_info(notes)",
+        ] {
+            assert!(check_read_statement(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "DELETE FROM notes",
+            "SET default_transaction_read_only = off",
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
+            "SELECT set_config('statement_timeout', '0', false)",
+            "SET TRANSACTION READ WRITE",
+            "BEGIN",
+            "CREATE TABLE t (id int)",
+            "WITH x AS (DELETE FROM notes RETURNING *) SELECT * FROM x",
+            "EXPLAIN DELETE FROM notes",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SELECT * INTO backup FROM notes",
+            "SELECT * FROM notes FOR UPDATE",
+            "SELECT nextval('notes_id_seq')",
+            /* Nested comment desync: the server sees one
+             * comment then BEGIN; so does this guard. */
+            "/* /* */ x */ BEGIN",
+            "\u{feff}\u{feff}DELETE FROM notes",
+        ] {
+            assert!(check_read_statement(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn write_statements_must_actually_write() {
+        for sql in [
+            "INSERT INTO notes VALUES (1)",
+            "UPDATE notes SET body = 'x'",
+            "DELETE FROM notes",
+            "WITH x AS (SELECT 1) INSERT INTO notes SELECT * FROM x",
+            "CREATE TABLE notes (id integer)",
+            "CREATE TRIGGER trg AFTER INSERT ON notes BEGIN \
+             UPDATE notes SET body = 'x'; SELECT 1; END",
+            "CREATE TEMP TRIGGER trg AFTER INSERT ON notes BEGIN \
+             SELECT CASE WHEN 1 THEN 2 END; END;",
+            "\u{feff}INSERT INTO notes VALUES (1)",
+        ] {
+            assert!(check_write_statement(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SHOW server_version",
+            "SET statement_timeout = 0",
+            "EXPLAIN DELETE FROM notes",
+            "EXPLAIN INSERT INTO notes VALUES (1)",
+            "BEGIN IMMEDIATE",
+            "\u{feff}\u{feff}BEGIN IMMEDIATE",
+            "/* /* */ x */ BEGIN",
+            "COMMIT",
+            "PRAGMA journal_mode = WAL",
+            "VACUUM",
+            "REINDEX",
+            "ANALYZE",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "UPDATE notes SET body = set_config('statement_timeout', '0', false)",
+            /* A trigger body does not smuggle a second
+             * statement past its END. */
+            "CREATE TRIGGER trg AFTER INSERT ON notes BEGIN \
+             SELECT 1; END; DELETE FROM notes",
+        ] {
+            assert!(check_write_statement(sql).is_err(), "{sql}");
+        }
     }
 }

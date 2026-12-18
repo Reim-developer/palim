@@ -6,3 +6,6 @@ mod page_byte_budget;
 
 #[path = "regressions/002_PragmaSetterForm.rs"]
 mod pragma_setter_form;
+
+#[path = "regressions/003_BomTransactionControl.rs"]
+mod bom_transaction_control;

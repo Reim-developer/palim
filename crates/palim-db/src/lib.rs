@@ -30,7 +30,9 @@ mod viewer;
 mod writable;
 
 pub use error::{DbError, Result};
-pub use guard::{check_single_statement, check_write_statement, MAX_SQL_BYTES};
+pub use guard::{
+    check_read_statement, check_single_statement, check_write_statement, MAX_SQL_BYTES,
+};
 pub use postgres::{PgConfig, PgSession, PgSslMode};
 pub use schema::{ColumnInfo, Schema, SchemaObject, MAX_SCHEMA_OBJECTS};
 pub use value::{Cell, Param, MAX_CELL_BYTES};
