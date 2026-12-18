@@ -46,8 +46,16 @@ export const MAX_TOTAL_SCROLLBACK = 100000;
 export const MAX_EARLY_OUTPUT_BYTES = 8 * 16 * 1024;
 /** Early output buffered across all unknown sessions. */
 export const MAX_EARLY_TOTAL_BYTES = 256 * 1024;
-/** How long early output or an early exit waits for its tab. */
+/** How long early output is kept for its tab. After that the
+ * chunks are dropped, but the record of the drop (and an early
+ * exit) is retained for one more interval so the tab can
+ * still acknowledge the loss and unstall delivery. */
 export const EARLY_OUTPUT_TTL_MS = 10000;
+/** Most unknown sessions tracked early at once, tombstone
+ * records included. Real unclaimed sessions are bounded by
+ * the tab cap; the headroom is for sessions whose tab is
+ * still starting while others finish. */
+export const MAX_EARLY_SESSIONS = 64;
 /** Input queued in the interface per session, in characters.
  * Beyond this a paste is refused plainly instead of growing
  * without bound behind a program that is not reading. */
@@ -186,30 +194,56 @@ export interface EarlyOutputChunk {
   data: Uint8Array;
 }
 
+/** What a tab claims when it learns its session id: the kept
+ * chunks, an early exit, whether output was lost, and the
+ * highest dropped or expired sequence. Acknowledging through
+ * that sequence is what unstalls the backend window after a
+ * loss; without it a session whose early output was all
+ * dropped, or expired before the tab appeared, would wait
+ * for acknowledgements that can never come. */
+export interface EarlyClaim {
+  chunks: EarlyOutputChunk[];
+  exit: { code: number | null; signal: string | null } | null;
+  overflowed: boolean;
+  acknowledgeThrough: number | null;
+}
+
 interface EarlyEntry {
   chunks: EarlyOutputChunk[];
   bytes: number;
+  /** Kept chunks expire at this time. */
   expiresAt: number;
+  /** The whole record, tombstone included, is retained until
+   * this time so a late tab can still claim the loss. */
+  retainUntil: number;
+  /** Highest sequence dropped on overflow or expired. */
+  droppedThrough: number | null;
+  overflowed: boolean;
+  exit: { code: number | null; signal: string | null } | null;
 }
 
 /** Output and exits that arrive before the spawn command
- * returns the session id. Bounded per session and in total,
- * and entries expire: output for a session whose tab never
- * appears is dropped, never held for the life of the panel.
- * Unacknowledged chunks pause the backend window, so the
- * per-session bound cannot be exceeded by a live session.
- * A chunk that does not fit is never acknowledged: the
- * backend window stalls instead of advancing past dropped
- * output, and the overflow is recorded so the tab can say
- * plainly that early output was lost. */
+ * returns the session id. Bounded per session, in total, and
+ * in session count. A chunk that does not fit is dropped
+ * unacknowledged for now: acknowledging it before the tab
+ * appears would advance the backend window past dropped
+ * output and lose the rest of the stream the same way, so
+ * the window stalls, bounded, and the highest dropped
+ * sequence is recorded. When the tab appears it claims the
+ * kept chunks, acknowledges through the dropped sequence,
+ * and reports the loss once; delivery then resumes. Kept
+ * chunks that expire before the tab appears become a
+ * recorded drop the same way, and an early exit is retained
+ * past the chunk expiry, so neither expiry can stall or
+ * strand a session. The store discards closed session ids,
+ * so entries here are sessions whose tab is still starting,
+ * at most one per tab; the session cap is headroom, and
+ * eviction under it takes the oldest tombstone record first,
+ * never a session still holding kept output while a
+ * tombstone can go instead. */
 export class EarlyOutputBuffer {
   #entries = new Map<number, EarlyEntry>();
-  #exits = new Map<
-    number,
-    { code: number | null; signal: string | null; expiresAt: number }
-  >();
   #totalBytes = 0;
-  #overflowed = new Set<number>();
 
   get size(): number {
     return this.#entries.size;
@@ -225,26 +259,25 @@ export class EarlyOutputBuffer {
     now: number = Date.now(),
   ): boolean {
     this.#prune(now);
-    const entry = this.#entries.get(sessionId) ?? {
-      chunks: [],
-      bytes: 0,
-      expiresAt: now + EARLY_OUTPUT_TTL_MS,
-    };
+    const entry = this.#entryFor(sessionId, now);
+    entry.retainUntil = Math.max(
+      entry.retainUntil,
+      now + 2 * EARLY_OUTPUT_TTL_MS,
+    );
     if (
       entry.bytes + chunk.data.length > MAX_EARLY_OUTPUT_BYTES ||
       this.#totalBytes + chunk.data.length > MAX_EARLY_TOTAL_BYTES
     ) {
-      if (this.#overflowed.size >= MAX_TERMINAL_TABS) {
-        const oldest = this.#overflowed.values().next().value;
-        if (oldest !== undefined) this.#overflowed.delete(oldest);
-      }
-      this.#overflowed.add(sessionId);
+      entry.overflowed = true;
+      entry.droppedThrough = Math.max(
+        entry.droppedThrough ?? 0,
+        chunk.seq,
+      );
       return false;
     }
     entry.chunks.push(chunk);
     entry.bytes += chunk.data.length;
     entry.expiresAt = now + EARLY_OUTPUT_TTL_MS;
-    this.#entries.set(sessionId, entry);
     this.#totalBytes += chunk.data.length;
     return true;
   }
@@ -256,44 +289,38 @@ export class EarlyOutputBuffer {
     now: number = Date.now(),
   ): void {
     this.#prune(now);
-    if (this.#exits.size >= MAX_TERMINAL_TABS && !this.#exits.has(sessionId)) {
-      const oldest = this.#exits.keys().next().value;
-      if (oldest !== undefined) this.#exits.delete(oldest);
-    }
-    this.#exits.set(sessionId, {
-      code,
-      signal,
-      expiresAt: now + EARLY_OUTPUT_TTL_MS,
-    });
+    const entry = this.#entryFor(sessionId, now);
+    /* The first exit is the exit; a repeat changes nothing. */
+    entry.exit ??= { code, signal };
+    entry.retainUntil = Math.max(
+      entry.retainUntil,
+      now + 2 * EARLY_OUTPUT_TTL_MS,
+    );
   }
 
-  take(sessionId: number, now: number = Date.now()): EarlyOutputChunk[] {
+  /** Claims everything recorded for a session, exactly once.
+   * The caller acknowledges through `acknowledgeThrough`
+   * when it is set, shows the kept chunks, reports
+   * `overflowed` once, and applies the early exit. */
+  claim(sessionId: number, now: number = Date.now()): EarlyClaim {
     this.#prune(now);
     const entry = this.#entries.get(sessionId);
-    if (!entry) return [];
+    if (!entry) {
+      return {
+        chunks: [],
+        exit: null,
+        overflowed: false,
+        acknowledgeThrough: null,
+      };
+    }
     this.#entries.delete(sessionId);
     this.#totalBytes -= entry.bytes;
-    return entry.chunks;
-  }
-
-  /** Whether output for this session overflowed the early
-   * buffer and was dropped unacknowledged. Read once, when
-   * the tab appears, so the loss is reported exactly once. */
-  takeOverflow(sessionId: number): boolean {
-    const overflowed = this.#overflowed.has(sessionId);
-    this.#overflowed.delete(sessionId);
-    return overflowed;
-  }
-
-  takeExit(
-    sessionId: number,
-    now: number = Date.now(),
-  ): { code: number | null; signal: string | null } | null {
-    this.#prune(now);
-    const exit = this.#exits.get(sessionId);
-    if (!exit) return null;
-    this.#exits.delete(sessionId);
-    return { code: exit.code, signal: exit.signal };
+    return {
+      chunks: entry.chunks,
+      exit: entry.exit,
+      overflowed: entry.overflowed,
+      acknowledgeThrough: entry.droppedThrough,
+    };
   }
 
   discard(sessionId: number): void {
@@ -302,19 +329,61 @@ export class EarlyOutputBuffer {
       this.#entries.delete(sessionId);
       this.#totalBytes -= entry.bytes;
     }
-    this.#exits.delete(sessionId);
-    this.#overflowed.delete(sessionId);
+  }
+
+  #entryFor(sessionId: number, now: number): EarlyEntry {
+    const existing = this.#entries.get(sessionId);
+    if (existing) return existing;
+    if (this.#entries.size >= MAX_EARLY_SESSIONS) this.#evictOldest();
+    const entry: EarlyEntry = {
+      chunks: [],
+      bytes: 0,
+      expiresAt: now + EARLY_OUTPUT_TTL_MS,
+      retainUntil: now + 2 * EARLY_OUTPUT_TTL_MS,
+      droppedThrough: null,
+      overflowed: false,
+      exit: null,
+    };
+    this.#entries.set(sessionId, entry);
+    return entry;
+  }
+
+  /** Frees one slot at the session cap: the oldest tombstone
+   * (a record holding no kept output) goes first, so a
+   * session still holding output for its tab is evicted only
+   * when every tracked session is. */
+  #evictOldest(): void {
+    let oldest: number | undefined;
+    for (const [sessionId, entry] of this.#entries) {
+      oldest ??= sessionId;
+      if (entry.bytes === 0) {
+        oldest = sessionId;
+        break;
+      }
+    }
+    if (oldest !== undefined) this.discard(oldest);
   }
 
   #prune(now: number): void {
     for (const [sessionId, entry] of this.#entries) {
-      if (entry.expiresAt <= now) {
-        this.#entries.delete(sessionId);
+      if (entry.chunks.length > 0 && entry.expiresAt <= now) {
+        /* Expired kept output is a recorded drop, exactly
+         * like overflow: the tab acknowledges through it and
+         * the loss is reported, instead of the window
+         * stalling on chunks nobody holds any more. */
+        const highest = Math.max(
+          ...entry.chunks.map((chunk) => chunk.seq),
+        );
+        entry.droppedThrough = Math.max(
+          entry.droppedThrough ?? 0,
+          highest,
+        );
+        entry.overflowed = true;
+        entry.chunks = [];
         this.#totalBytes -= entry.bytes;
+        entry.bytes = 0;
       }
-    }
-    for (const [sessionId, exit] of this.#exits) {
-      if (exit.expiresAt <= now) this.#exits.delete(sessionId);
+      if (entry.retainUntil <= now) this.#entries.delete(sessionId);
     }
   }
 }

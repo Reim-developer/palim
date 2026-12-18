@@ -36,9 +36,13 @@ import { settings } from "@/state/settings.svelte";
  * after the emulator processes it, and only then does the
  * window advance. Output that arrives before the spawn command
  * returns the session id waits in a bounded, expiring buffer;
- * output that overflows that buffer is not acknowledged, so
- * delivery stalls in a bounded way instead of dropping the
- * whole stream, and the tab reports the loss once.
+ * output that overflows that buffer, or expires there, is
+ * recorded by its highest sequence and acknowledged when the
+ * tab appears, so delivery stalls only until then instead of
+ * dropping the whole stream or stalling forever, and the tab
+ * reports the loss once. Closed session ids are remembered
+ * briefly so late output for them is acknowledged and dropped
+ * instead of filling the early buffer against starting tabs.
  * Input typed while a shell starts is queued in order behind
  * the size resync; input to a program that is not reading
  * retries against the bounded backend queue without blocking
@@ -102,6 +106,9 @@ export class TerminalStore {
   >();
   #runtime = new Map<number, Runtime>();
   #early = new EarlyOutputBuffer();
+  /** Recently closed session ids, bounded: late events for
+   * them are dropped, never buffered as early output. */
+  #discarded = new Set<number>();
   #listenPromise: Promise<boolean> | null = null;
   #starting = new Set<string>();
   #restarting = new Set<number>();
@@ -187,7 +194,7 @@ export class TerminalStore {
     if (runtime) runtime.cancelled = true;
     this.#runtime.delete(key);
     this.#handlers.delete(key);
-    if (tab.sessionId !== null) this.#early.discard(tab.sessionId);
+    if (tab.sessionId !== null) this.#discardSession(tab.sessionId);
     const removed = removeTab(this.tabs, key, this.activeKey);
     this.tabs = removed.tabs;
     this.activeKey = removed.activeKey;
@@ -219,7 +226,7 @@ export class TerminalStore {
       const runtime = this.#runtime.get(key);
       if (runtime) runtime.cancelled = true;
       if (tab.sessionId !== null) {
-        this.#early.discard(tab.sessionId);
+        this.#discardSession(tab.sessionId);
         try {
           await invoke("terminal_close", { id: tab.sessionId });
         } catch {
@@ -334,7 +341,7 @@ export class TerminalStore {
       if (!this.#isCurrent(key, generation)) {
         /* Tab closed or restarted while the shell started:
          * close the session so no shell outlives its tab. */
-        this.#early.discard(result.id);
+        this.#discardSession(result.id);
         await invoke("terminal_close", { id: result.id }).catch(
           () => undefined,
         );
@@ -354,26 +361,33 @@ export class TerminalStore {
             }
           : entry,
       );
-      for (const chunk of this.#early.take(result.id)) {
+      const early = this.#early.claim(result.id);
+      for (const chunk of early.chunks) {
         runtime.pendingOutput.push({
           sessionId: result.id,
           seq: chunk.seq,
           data: chunk.data,
         });
       }
-      if (this.#early.takeOverflow(result.id)) {
+      if (early.acknowledgeThrough !== null) {
+        /* Dropped or expired early output is acknowledged
+         * now that the tab exists: this is what unstalls the
+         * backend window, including when every early chunk
+         * was dropped and nothing was kept to acknowledge. */
+        this.#acknowledge(result.id, early.acknowledgeThrough);
+      }
+      if (early.overflowed) {
         editor.notify(
           "Some early terminal output could not be kept and was dropped",
         );
       }
       this.#pumpOutput(key);
-      const earlyExit = this.#early.takeExit(result.id);
-      if (earlyExit) {
+      if (early.exit) {
         this.tabs = markExited(
           this.tabs,
           result.id,
-          earlyExit.code,
-          earlyExit.signal,
+          early.exit.code,
+          early.exit.signal,
         );
       }
       /* Size resync: a resize that arrived while spawning is
@@ -561,14 +575,21 @@ export class TerminalStore {
   }
 
   #onOutput(sessionId: number, seq: number, data: Uint8Array): void {
+    if (this.#discarded.has(sessionId)) {
+      /* A closed session's late output is acknowledged and
+       * dropped, never buffered against starting tabs. */
+      this.#acknowledge(sessionId, seq);
+      return;
+    }
     const tab = this.tabs.find((entry) => entry.sessionId === sessionId);
     if (!tab) {
       /* Beyond the bounded early buffer the chunk is dropped
-       * unacknowledged on purpose: acknowledging it would
+       * and its sequence recorded: acknowledging it now would
        * advance the backend window past dropped output and
        * lose the rest of the stream the same way. The window
-       * stalls, bounded, until the tab appears and drains
-       * what was kept; the overflow is then reported once. */
+       * stalls, bounded, until the tab appears, claims what
+       * was kept, acknowledges through the drop, and reports
+       * the loss once. */
       this.#early.add(sessionId, { seq, data });
       return;
     }
@@ -582,6 +603,7 @@ export class TerminalStore {
     code: number | null,
     signal: string | null,
   ): void {
+    if (this.#discarded.has(sessionId)) return;
     if (!this.tabs.some((entry) => entry.sessionId === sessionId)) {
       this.#early.addExit(sessionId, code, signal);
       return;
@@ -605,6 +627,18 @@ export class TerminalStore {
         this.#acknowledge(chunk.sessionId, chunk.seq);
         editor.notify("Terminal output could not be displayed");
       }
+    }
+  }
+
+  /** Forgets a closed session: its early record is dropped
+   * and its id remembered, bounded, so late events for it
+   * cannot fill the early buffer. */
+  #discardSession(sessionId: number): void {
+    this.#early.discard(sessionId);
+    this.#discarded.add(sessionId);
+    if (this.#discarded.size > MAX_TERMINAL_TABS * 4) {
+      const oldest = this.#discarded.values().next().value;
+      if (oldest !== undefined) this.#discarded.delete(oldest);
     }
   }
 

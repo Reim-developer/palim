@@ -148,43 +148,110 @@ describe("isAllowedTerminalLink", () => {
 });
 
 describe("EarlyOutputBuffer", () => {
-  it("bounds per-session bytes and expires entries", () => {
+  it("bounds per-session bytes and claims kept chunks once", () => {
     const buffer = new EarlyOutputBuffer();
     const chunk = new Uint8Array(MAX_EARLY_OUTPUT_BYTES);
     expect(buffer.add(1, { seq: 1, data: chunk }, 1000)).toBe(true);
     expect(buffer.add(1, { seq: 2, data: new Uint8Array(1) }, 1000)).toBe(
       false,
     );
-    expect(buffer.take(1, 1000)).toHaveLength(1);
+    const claim = buffer.claim(1, 1000);
+    expect(claim.chunks).toHaveLength(1);
+    expect(claim.overflowed).toBe(true);
+    expect(claim.acknowledgeThrough).toBe(2);
     expect(buffer.totalBytes).toBe(0);
+    /* Claimed exactly once. */
+    expect(buffer.claim(1, 1000)).toEqual({
+      chunks: [],
+      exit: null,
+      overflowed: false,
+      acknowledgeThrough: null,
+    });
+  });
+
+  it("records an all-dropped session so its tab can unstall it", () => {
+    const buffer = new EarlyOutputBuffer();
+    const chunk = new Uint8Array(MAX_EARLY_OUTPUT_BYTES);
+    /* Two sessions fill the total bound; the third session's
+     * whole early window is dropped. Its claim must still
+     * carry the highest dropped sequence to acknowledge, or
+     * the backend window stalls permanently. */
+    expect(buffer.add(1, { seq: 1, data: chunk }, 1000)).toBe(true);
+    expect(buffer.add(2, { seq: 1, data: chunk }, 1000)).toBe(true);
+    for (let seq = 1; seq <= 8; seq += 1) {
+      expect(buffer.add(3, { seq, data: new Uint8Array(16) }, 1000)).toBe(
+        false,
+      );
+    }
+    const claim = buffer.claim(3, 1000);
+    expect(claim.chunks).toEqual([]);
+    expect(claim.overflowed).toBe(true);
+    expect(claim.acknowledgeThrough).toBe(8);
+  });
+
+  it("turns expired chunks into a recorded drop, not a stall", () => {
+    const buffer = new EarlyOutputBuffer();
+    buffer.add(2, { seq: 1, data: new Uint8Array(4) }, 1000);
+    buffer.add(2, { seq: 2, data: new Uint8Array(4) }, 1000);
+    const claim = buffer.claim(2, 1000 + 10001);
+    expect(claim.chunks).toEqual([]);
+    expect(claim.overflowed).toBe(true);
+    expect(claim.acknowledgeThrough).toBe(2);
+    expect(buffer.totalBytes).toBe(0);
+  });
+
+  it("retains an early exit past the chunk expiry", () => {
+    const buffer = new EarlyOutputBuffer();
     buffer.add(2, { seq: 1, data: new Uint8Array(4) }, 1000);
     buffer.addExit(2, 3, null, 1000);
-    expect(buffer.take(2, 1000 + 10001)).toEqual([]);
-    expect(buffer.takeExit(2, 1000 + 10001)).toBeNull();
+    const claim = buffer.claim(2, 1000 + 10001);
+    expect(claim.exit).toEqual({ code: 3, signal: null });
+    expect(claim.acknowledgeThrough).toBe(1);
+    const signal = new EarlyOutputBuffer();
+    signal.addExit(7, null, "Hangup", 0);
+    expect(signal.claim(7, 1).exit).toEqual({
+      code: null,
+      signal: "Hangup",
+    });
+    expect(signal.claim(7, 1).exit).toBeNull();
   });
 
-  it("records overflow instead of pretending the chunk was kept", () => {
+  it("does not evict a session holding output for tombstones", () => {
     const buffer = new EarlyOutputBuffer();
     const chunk = new Uint8Array(MAX_EARLY_OUTPUT_BYTES);
+    /* Session 1 holds kept output and an overflow record.
+     * A flood of all-dropped sessions past the session cap
+     * evicts tombstones, never session 1's record. */
     expect(buffer.add(1, { seq: 1, data: chunk }, 1000)).toBe(true);
     expect(buffer.add(1, { seq: 2, data: new Uint8Array(1) }, 1000)).toBe(
       false,
     );
-    expect(buffer.takeOverflow(1)).toBe(true);
-    /* Reported exactly once, and only for that session. */
-    expect(buffer.takeOverflow(1)).toBe(false);
-    expect(buffer.takeOverflow(2)).toBe(false);
-    buffer.add(3, { seq: 1, data: chunk }, 1000);
-    buffer.add(3, { seq: 2, data: new Uint8Array(1) }, 1000);
-    buffer.discard(3);
-    expect(buffer.takeOverflow(3)).toBe(false);
+    expect(buffer.add(2, { seq: 1, data: chunk }, 1000)).toBe(true);
+    for (let id = 3; id <= 90; id += 1) {
+      expect(buffer.add(id, { seq: 1, data: new Uint8Array(1) }, 1000)).toBe(
+        false,
+      );
+    }
+    const claim = buffer.claim(1, 1000);
+    expect(claim.chunks).toHaveLength(1);
+    expect(claim.overflowed).toBe(true);
+    expect(claim.acknowledgeThrough).toBe(2);
   });
 
-  it("keeps exits with their signal", () => {
+  it("discard clears the whole record", () => {
     const buffer = new EarlyOutputBuffer();
-    buffer.addExit(7, null, "Hangup", 0);
-    expect(buffer.takeExit(7, 1)).toEqual({ code: null, signal: "Hangup" });
-    expect(buffer.takeExit(7, 1)).toBeNull();
+    const chunk = new Uint8Array(MAX_EARLY_OUTPUT_BYTES);
+    buffer.add(3, { seq: 1, data: chunk }, 1000);
+    buffer.add(3, { seq: 2, data: new Uint8Array(1) }, 1000);
+    buffer.addExit(3, 0, null, 1000);
+    buffer.discard(3);
+    expect(buffer.claim(3, 1000)).toEqual({
+      chunks: [],
+      exit: null,
+      overflowed: false,
+      acknowledgeThrough: null,
+    });
+    expect(buffer.totalBytes).toBe(0);
   });
 });
 
