@@ -30,6 +30,7 @@ impl ByteSource for Vec<u8> {
 /// pages after a full-document scan. Faulting a 256 MiB log in
 /// to count its lines must not leave 256 MiB resident; pages
 /// re-fault from the file on demand for the visible window.
+#[cfg(unix)]
 const RELEASE_PAGES_BYTES: usize = 16 * 1024 * 1024;
 
 impl ByteSource for Mmap {
