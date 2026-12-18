@@ -986,8 +986,12 @@ mod tests {
             TailPoll::Appended { .. }
         ));
         assert_eq!(document.table().line_text(3).unwrap().unwrap(), "fouré");
-        /* A rewrite is not an append. */
-        fs::write(&path, "replaced entirely, longer than before\n").unwrap();
+        /* A rewrite is not an append. Replaced by rename,
+         * as editors save: truncating in place is refused
+         * on Windows while the file is memory-mapped. */
+        let replacement = path.with_file_name("replacement.txt");
+        fs::write(&replacement, "replaced entirely, longer than before\n").unwrap();
+        fs::rename(&replacement, &path).unwrap();
         assert_eq!(document.poll_external_append().unwrap(), TailPoll::Changed);
         /* Unsaved edits block following. */
         document.insert(0, "x").unwrap();
