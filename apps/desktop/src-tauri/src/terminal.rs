@@ -19,10 +19,18 @@
 //! back to `/bin/sh`) and PowerShell on Windows (falling back
 //! to an existing `COMSPEC`, then `cmd.exe`).
 //!
-//! Closing a session terminates its whole process group on
-//! Unix (`SIGHUP`, then `SIGKILL` after a grace period) and its
-//! job object on Windows, so grandchildren do not outlive the
-//! tab. The same cleanup runs when the application exits.
+//! Closing a session terminates its process tree as far as
+//! the platform lets it be identified: on Linux every process
+//! still in the shell's session (`SIGHUP`, then `SIGKILL`
+//! after a grace period), on other Unix platforms the shell's
+//! process group while the shell still runs, and on Windows
+//! its job object, which a session must join to start at all.
+//! A program that starts its own session with `setsid`
+//! escapes this cleanup on Unix, as it escapes every
+//! terminal's. The same cleanup runs when the application
+//! exits. The leader's start time is recorded at spawn and
+//! verified before signalling, so a pid reused after the
+//! shell exited long ago is never signalled by mistake.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -461,10 +469,10 @@ struct Session {
     input: SyncSender<Vec<u8>>,
     shared: Arc<SessionShared>,
     #[cfg(unix)]
-    pid: Option<u32>,
+    leader: Option<LeaderIdentity>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     #[cfg(windows)]
-    job: Option<JobHandle>,
+    job: JobHandle,
 }
 
 #[derive(Default)]
@@ -751,26 +759,71 @@ fn signal_process_group(pid: u32, signal: i32) {
     }
 }
 
+/// The shell leader's identity: its pid plus, on Linux, its
+/// start time from `/proc`. A pid alone is not an identity:
+/// after the shell exits and is reaped, the pid can be reused
+/// by an unrelated process, and signalling it would kill a
+/// stranger. The start time distinguishes the two.
 #[cfg(unix)]
-fn signal_pid(pid: i32, signal: i32) {
-    // SAFETY: an absent process only yields ESRCH.
-    unsafe {
-        libc::kill(pid, signal);
+#[derive(Clone, Copy)]
+struct LeaderIdentity {
+    pid: u32,
+    #[cfg(target_os = "linux")]
+    start_time: Option<u64>,
+}
+
+#[cfg(unix)]
+impl LeaderIdentity {
+    fn record(pid: u32) -> Self {
+        Self {
+            pid,
+            #[cfg(target_os = "linux")]
+            start_time: process_start_time(pid),
+        }
     }
 }
 
-/// Every process in the session led by `leader`. Job control
-/// puts each shell job in its own process group, so the
-/// leader's group alone does not cover grandchildren; the
-/// session does. Linux reads `/proc`; other Unix platforms
-/// fall back to the leader, whose group is signalled too.
+/// One process as `/proc` reports it: enough to decide
+/// whether it belongs to a session and whether it is the
+/// process a pid named when it was scanned.
 #[cfg(target_os = "linux")]
-fn session_pids(leader: u32) -> Vec<i32> {
-    let mut pids = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return pids;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ProcEntry {
+    pid: i32,
+    session: u32,
+    start_time: u64,
+}
+
+/// Parses `/proc/<pid>/stat`. Fields after the parenthesized
+/// command name: state, ppid, pgrp, session, then sixteen
+/// more fields before starttime (field 22 overall). The
+/// command name may contain spaces and parentheses, so split
+/// after the last closing parenthesis.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(pid: i32, stat: &str) -> Option<ProcEntry> {
+    let rest = stat.rsplit_once(')').map(|(_, rest)| rest)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    Some(ProcEntry {
+        pid,
+        session: fields.get(3)?.parse().ok()?,
+        start_time: fields.get(19)?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let pid = i32::try_from(pid).ok()?;
+    parse_proc_stat(pid, &stat).map(|entry| entry.start_time)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_entries() -> Vec<ProcEntry> {
+    let mut entries = Vec::new();
+    let Ok(directory) = std::fs::read_dir("/proc") else {
+        return entries;
     };
-    for entry in entries.flatten() {
+    for entry in directory.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Ok(pid) = name.parse::<i32>() else {
@@ -779,56 +832,184 @@ fn session_pids(leader: u32) -> Vec<i32> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        /* Fields after the parenthesized command name: state,
-         * ppid, pgrp, session. The command name may contain
-         * spaces and parentheses, so split after the last one. */
-        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
-            continue;
-        };
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields
-            .get(3)
-            .and_then(|session| session.parse::<u32>().ok())
-            == Some(leader)
-        {
-            pids.push(pid);
+        if let Some(parsed) = parse_proc_stat(pid, &stat) {
+            entries.push(parsed);
         }
     }
-    pids
+    entries
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn session_pids(leader: u32) -> Vec<i32> {
-    i32::try_from(leader).into_iter().collect()
+/// The processes that may be signalled for a session, from
+/// one `/proc` scan. Job control puts each shell job in its
+/// own process group, so the leader's group alone does not
+/// cover grandchildren; the session does.
+///
+/// When the leader pid now names a process with a different
+/// start time, the pid was reused after the shell exited:
+/// that process and anything started after it may belong to
+/// the stranger's session and are never signalled. Members
+/// started before the stranger cannot belong to its session
+/// (a session is joined only by fork), so they are the
+/// original session's and still end with the tab.
+#[cfg(target_os = "linux")]
+fn select_session_members(entries: &[ProcEntry], leader: LeaderIdentity) -> Vec<ProcEntry> {
+    let leader_entry = entries
+        .iter()
+        .find(|entry| entry.pid == i32::try_from(leader.pid).unwrap_or(-1));
+    let reused_since = match (leader_entry, leader.start_time) {
+        (Some(entry), Some(recorded)) if entry.start_time != recorded => Some(entry.start_time),
+        _ => None,
+    };
+    entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.session == leader.pid)
+        .filter(|entry| match reused_since {
+            Some(since) => entry.start_time < since,
+            None => true,
+        })
+        .collect()
 }
 
-/// Signals the leader's group and every process in its
-/// session, grandchildren in their own job groups included.
+/// Whether the leader in this scan is verifiably the shell
+/// that was spawned, so its process group may be signalled
+/// as a group.
+#[cfg(target_os = "linux")]
+fn leader_verified(entries: &[ProcEntry], leader: LeaderIdentity) -> bool {
+    match leader.start_time {
+        Some(recorded) => entries.iter().any(|entry| {
+            entry.pid == i32::try_from(leader.pid).unwrap_or(-1) && entry.start_time == recorded
+        }),
+        None => false,
+    }
+}
+
+/// Signals one scanned member. A pidfd pins the process
+/// across the verify-then-signal gap: the pidfd is opened
+/// first, identity is re-read, and the signal goes through
+/// the pidfd, so a member that exits and whose pid is reused
+/// in between is never signalled by mistake. Without pidfd
+/// support the identity is re-read immediately before
+/// `kill`, which narrows the same gap to the syscall.
+#[cfg(target_os = "linux")]
+fn signal_member(member: ProcEntry, signal: i32) {
+    // SAFETY: pidfd_open on a scanned pid; failure only means
+    // the process is gone or pidfd is unsupported.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, member.pid, 0) };
+    let still_same = std::fs::read_to_string(format!("/proc/{}/stat", member.pid))
+        .ok()
+        .and_then(|stat| parse_proc_stat(member.pid, &stat))
+        .is_some_and(|entry| entry == member);
+    if !still_same {
+        if pidfd >= 0 {
+            // SAFETY: the pidfd was just opened by this call.
+            unsafe {
+                libc::close(i32::try_from(pidfd).unwrap_or(-1));
+            }
+        }
+        return;
+    }
+    if pidfd >= 0 {
+        let fd = i32::try_from(pidfd).unwrap_or(-1);
+        // SAFETY: pidfd_send_signal on the pinned process.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+            libc::close(fd);
+        }
+    } else {
+        // SAFETY: identity was re-read immediately above; an
+        // absent process only yields ESRCH.
+        unsafe {
+            libc::kill(member.pid, signal);
+        }
+    }
+}
+
+/// Signals a session's processes. On Linux the scan is
+/// verified against the leader's recorded start time before
+/// `SIGHUP`, again before `SIGKILL`, and on every rescan, so
+/// a reused leader pid is never signalled. On other Unix
+/// platforms there is no portable start-time identity, so
+/// only the leader's process group is signalled, and only
+/// while the leader still runs: after it exits its pid may
+/// be reused, and grandchildren in their own job groups are
+/// not reachable there in any case.
 #[cfg(unix)]
-fn signal_session(leader: u32, signal: i32) {
-    signal_process_group(leader, signal);
-    for pid in session_pids(leader) {
-        signal_pid(pid, signal);
+fn signal_session(leader: LeaderIdentity, leader_exited: bool, signal: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = proc_entries();
+        if entries.is_empty() {
+            /* No procfs: fall back to the group while the
+             * leader runs, as on other Unix platforms. */
+            if !leader_exited {
+                signal_process_group(leader.pid, signal);
+            }
+            return;
+        }
+        if leader_verified(&entries, leader) {
+            signal_process_group(leader.pid, signal);
+        }
+        for member in select_session_members(&entries, leader) {
+            signal_member(member, signal);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !leader_exited {
+            signal_process_group(leader.pid, signal);
+        }
+    }
+}
+
+/// Whether anything signalled for this session still runs,
+/// so a grace period is worth waiting out.
+#[cfg(unix)]
+fn session_has_live_members(session: &Session) -> bool {
+    let Some(leader) = session.leader else {
+        return !session.shared.exited();
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let entries = proc_entries();
+        if entries.is_empty() {
+            return !session.shared.exited();
+        }
+        !select_session_members(&entries, leader).is_empty()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = leader;
+        !session.shared.exited()
     }
 }
 
 /// Terminates a removed session's process tree. The shell may
 /// already have exited while a grandchild still runs in its
-/// session or job; closing the tab ends the grandchild too.
+/// session or job; closing the tab ends the grandchild too,
+/// within the identification limits documented on
+/// `signal_session`.
 fn terminate_session(session: &Session) {
     session.shared.cancel();
     #[cfg(windows)]
-    if let Some(job) = &session.job {
-        job.terminate();
-    }
+    session.job.terminate();
     #[cfg(unix)]
-    if let Some(pid) = session.pid {
-        signal_session(pid, libc::SIGHUP);
+    if let Some(leader) = session.leader {
+        signal_session(leader, session.shared.exited(), libc::SIGHUP);
+        let shared = Arc::clone(&session.shared);
         std::thread::spawn(move || {
             std::thread::sleep(TERMINATE_GRACE);
-            /* Rescan: processes started during the grace period
-             * are in the same session and end too. */
-            signal_session(pid, libc::SIGKILL);
+            /* Rescan and re-verify: processes started during
+             * the grace period are in the same session and end
+             * too, and a leader pid reused in the meantime is
+             * not signalled. */
+            signal_session(leader, shared.exited(), libc::SIGKILL);
         });
         return;
     }
@@ -894,9 +1075,23 @@ impl TerminalManager {
         drop(pair.slave);
 
         #[cfg(unix)]
-        let pid = child.process_id();
+        let leader = child.process_id().map(LeaderIdentity::record);
         #[cfg(windows)]
-        let job = child.as_raw_handle().and_then(JobHandle::assign);
+        let job = match child.as_raw_handle().and_then(JobHandle::assign) {
+            Some(job) => job,
+            None => {
+                /* Without the job object the process tree
+                 * could not be terminated on close. Refuse
+                 * plainly instead of starting a session whose
+                 * cleanup would silently not happen. */
+                let mut killer = child.clone_killer();
+                let _ = killer.kill();
+                return Err(format!(
+                    "could not start shell {}: could not assign it to a process job",
+                    spec.program
+                ));
+            }
+        };
 
         let setup = pair
             .master
@@ -914,7 +1109,7 @@ impl TerminalManager {
             input: spawn_writer(writer),
             shared: Arc::clone(&shared),
             #[cfg(unix)]
-            pid,
+            leader,
             killer: Mutex::new(killer),
             #[cfg(windows)]
             job,
@@ -1050,7 +1245,9 @@ impl TerminalManager {
     }
 
     /// Closes every session. Used when the application exits so
-    /// no shell or grandchild outlives it.
+    /// no shell or grandchild outlives it, within the
+    /// identification limits documented at the top of this
+    /// module.
     pub fn close_all(&self) {
         let sessions: Vec<Session> = self.registry.lock().map_or_else(
             |_| Vec::new(),
@@ -1066,9 +1263,12 @@ impl TerminalManager {
         drop(sessions);
     }
 
-    /// Closes every session and waits briefly for process
-    /// groups that ignore `SIGHUP`, for application exit where
+    /// Closes every session and waits briefly for processes
+    /// that ignore `SIGHUP`, for application exit where
     /// detached escalation threads would die with the process.
+    /// When everything has already exited the grace period is
+    /// skipped entirely, and it ends early once the last
+    /// process is gone.
     pub fn close_all_for_exit(&self) {
         let sessions: Vec<Session> = self.registry.lock().map_or_else(
             |_| Vec::new(),
@@ -1084,20 +1284,27 @@ impl TerminalManager {
         for session in &sessions {
             session.shared.cancel();
             #[cfg(windows)]
-            if let Some(job) = &session.job {
-                job.terminate();
-            }
+            session.job.terminate();
             #[cfg(unix)]
-            if let Some(pid) = session.pid {
-                signal_session(pid, libc::SIGHUP);
+            if let Some(leader) = session.leader {
+                signal_session(leader, session.shared.exited(), libc::SIGHUP);
             }
         }
         #[cfg(unix)]
         {
-            std::thread::sleep(TERMINATE_GRACE);
+            let deadline = Instant::now() + TERMINATE_GRACE;
+            while sessions.iter().any(session_has_live_members) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
             for session in &sessions {
-                if let Some(pid) = session.pid {
-                    signal_session(pid, libc::SIGKILL);
+                if let Some(leader) = session.leader {
+                    /* Rescan and re-verify before SIGKILL, as
+                     * in terminate_session. */
+                    signal_session(leader, session.shared.exited(), libc::SIGKILL);
                 }
             }
         }
@@ -1744,6 +1951,143 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "grandchild {pid} survived close"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_parsing_survives_a_hostile_command_name() {
+        /* comm holds spaces and parentheses; session is field
+         * 6 overall, starttime field 22. */
+        let stat = "4242 (weird ) name (x) S 1 4242 4242 0 -1 4194304 \
+                    100 0 0 0 10 5 0 0 20 0 1 0 987654 1000000";
+        let entry = parse_proc_stat(4242, stat).unwrap();
+        assert_eq!(entry.session, 4242);
+        assert_eq!(entry.start_time, 987654);
+        assert!(parse_proc_stat(1, "not a stat").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_leader_pid_is_never_selected_for_signalling() {
+        let leader = LeaderIdentity {
+            pid: 100,
+            start_time: Some(1000),
+        };
+        let member = |pid: i32, session: u32, start_time: u64| ProcEntry {
+            pid,
+            session,
+            start_time,
+        };
+        /* Leader alive and verified: the whole session. */
+        let alive = vec![
+            member(100, 100, 1000),
+            member(101, 100, 1100),
+            member(200, 200, 1100),
+        ];
+        assert_eq!(select_session_members(&alive, leader).len(), 2);
+        assert!(leader_verified(&alive, leader));
+        /* Leader exited long ago, session members remain, pid
+         * not reused: the members still end with the tab. */
+        let orphaned = vec![member(101, 100, 1100), member(102, 100, 5000)];
+        assert_eq!(select_session_members(&orphaned, leader).len(), 2);
+        assert!(!leader_verified(&orphaned, leader));
+        /* Pid reused by a stranger who leads its own session
+         * with the same id: the stranger and anything started
+         * after it are never selected; original members
+         * started before the stranger still are. */
+        let reused = vec![
+            member(100, 100, 9000),
+            member(101, 100, 1100),
+            member(103, 100, 9500),
+        ];
+        assert_eq!(
+            select_session_members(&reused, leader),
+            vec![member(101, 100, 1100)]
+        );
+        assert!(!leader_verified(&reused, leader));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_records_the_leader_start_time() {
+        let manager = TerminalManager::default();
+        let (sink, _receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        let (pid, recorded) = {
+            let registry = manager.registry.lock().unwrap();
+            let session = registry.sessions.get(&info.id).unwrap();
+            let leader = session.leader.unwrap();
+            (leader.pid, leader.start_time)
+        };
+        assert!(recorded.is_some());
+        assert_eq!(recorded, process_start_time(pid));
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_all_for_exit_skips_the_grace_when_all_exited() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager.write(info.id, "exit 0\n").unwrap();
+        let (_output, exit) = wait_for_exit(&manager, &receiver, info.id);
+        assert_eq!(exit.code, Some(0));
+        let started = std::time::Instant::now();
+        manager.close_all_for_exit();
+        assert!(
+            started.elapsed() < TERMINATE_GRACE,
+            "grace was not skipped: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_all_for_exit_kills_a_hup_resistant_grandchild() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(
+                info.id,
+                "(trap '' HUP; sleep 60) & echo grand''child:$!; wait\n",
+            )
+            .unwrap();
+        let output = wait_for_output(&manager, &receiver, info.id, "grandchild:");
+        let pid: i32 = output
+            .split("grandchild:")
+            .nth(1)
+            .and_then(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .expect("grandchild pid in output");
+        manager.close_all_for_exit();
+        /* SIGKILL is sent before returning; reaping the
+         * grandchild is its new parent's work, so poll. */
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: signal 0 only probes existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {pid} survived close_all_for_exit"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
