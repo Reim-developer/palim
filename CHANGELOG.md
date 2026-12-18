@@ -199,30 +199,42 @@
   upstream distance, staged and unstaged changes with a
   bounded diff per file, and explicit stage, unstage, and
   commit actions -- nothing is staged or committed
-  implicitly. It runs on libgit2 in the Rust backend, which
-  never executes repository code: hooks and external filter
-  or diff drivers do not run, so commits skip hooks and Git
-  LFS pointers are not created. No network operations; the
-  browser preview reports Git as unavailable.
-- Database panel (the rail): open a SQLite database and
-  browse its tables and views one page at a time, or run one
-  read-only statement with bound parameters. The file is
-  opened read-only and never modified; writes, `ATTACH`,
-  extension loading, and write pragmas are rejected, cell
-  previews are truncated with their true lengths shown, and
-  a query that runs past its time budget is interrupted.
-  There is no write mode. The browser preview reports the
-  panel as unavailable.
-- WebAssembly plugin host foundation: a plugin is a binary
-  `.wasm` module plus a JSON manifest naming the
-  capabilities it requests. Plugins run in an interpreter
-  sandbox with bounded memory, stack, and per-call execution
-  budget, and receive nothing ambiently -- no filesystem,
-  network, environment, or WASI; the only host functions are
-  the capabilities the manifest requests and the user
-  explicitly grants (`log`, `clock`). There is no plugin
-  management interface yet; loading and calling are backend
-  commands.
+  implicitly. Branch create, switch, and delete, stash push,
+  pop, and drop, and fetch and push name their branch, entry,
+  or remote explicitly; credentials are per action and never
+  stored, pushes are never forced, and switching refuses to
+  overwrite uncommitted changes. It runs on libgit2 in the
+  Rust backend, which never executes repository code: hooks
+  and external filter or diff drivers do not run, so commits
+  skip hooks and Git LFS pointers are not created. SSH and
+  local remotes work in every build; HTTPS remotes need a
+  non-Windows build. The browser preview reports Git as
+  unavailable.
+- Database panel (the rail): open a SQLite database or
+  connect to PostgreSQL and browse tables and views one page
+  at a time, or run one read-only statement with bound
+  parameters. Read-only is the default; writable sessions are
+  explicit, writes run through a separate execute action
+  with explicit transactions, and opening a writable SQLite
+  file never creates one. `ATTACH`, extension loading, and
+  write pragmas are rejected, cell previews are truncated
+  with their true lengths shown, and a statement that runs
+  past its time budget is interrupted. PostgreSQL requires
+  verified TLS unless explicitly disabled; passwords are
+  never stored. The browser preview reports the panel as
+  unavailable.
+- WebAssembly plugins (the Plugins panel): a plugin is a
+  binary `.wasm` module plus a JSON manifest naming the
+  capabilities it requests. Inspecting a folder shows the
+  request before anything loads; grants default to none.
+  Plugins run in an interpreter sandbox with bounded memory,
+  stack, and per-call execution budget, and receive nothing
+  ambiently -- no filesystem, network, environment, or WASI;
+  the only host functions are the capabilities the manifest
+  requests and the user explicitly grants (`log`, `clock`).
+  Install, enable, disable, and uninstall are explicit, and
+  exports take scalar arguments or bounded UTF-8 text through
+  guest memory. Installations live only for the session.
 - Structural three-way merge in the `palim-core` library:
   two descendants of a common base merge at line or
   blank-line-separated block units, disjoint changes
@@ -232,8 +244,10 @@
   produced only on explicit request. Input size, unit count,
   and diff time are bounded; a diff that runs out of time
   degrades to a coarser replacement, which can only widen a
-  conflict. Core-library API only; there is no merge
-  interface in the editor yet.
+  conflict. The Review panel merges the open document
+  against named base and theirs files, resolves each
+  conflict by explicit choice, and applies only while the
+  document still holds the starting text.
 - Verified agent transactions in the `palim-core` library:
   a proposed set of edits, each carrying the exact text it
   expects to replace and optionally a whole-document
@@ -244,5 +258,7 @@
   run over later edits, and the multi-document form
   validates every document before touching any, with
   compensating rollback if a journal write fails partway.
-  Core-library API only; there is no agent-transaction
-  interface in the editor yet.
+  The Review panel previews proposals with their validation
+  outcome, applies only on explicit approval after
+  revalidation, and rolls applied transactions back through
+  the verified inverse.

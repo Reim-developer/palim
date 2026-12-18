@@ -54,42 +54,58 @@ unsaved state.
 - Git panel (Space g in Normal mode, or the rail): branch and
   upstream distance, staged and unstaged changes with a bounded
   diff per file, and explicit stage, unstage, and commit
-  actions -- nothing is staged or committed implicitly. It runs
-  on libgit2 in the Rust backend, which never executes
-  repository code: hooks and external filter or diff drivers do
-  not run, so commits skip hooks and Git LFS pointers are not
-  created. No network operations; the browser preview reports
-  Git as unavailable.
-- Database panel (the rail): open a SQLite database and
-  browse its tables and views one page at a time, or run one
-  read-only statement. The file is opened read-only and
-  never modified; writes, `ATTACH`, extension loading, and
-  write pragmas are rejected, parameters are bound, cell
-  previews are truncated with their true lengths shown, and
-  a query that runs past its time budget is interrupted.
-  There is no write mode. The browser preview reports the
-  panel as unavailable.
-- WebAssembly plugin host foundation: a plugin is a binary
-  `.wasm` module plus a JSON manifest naming the
-  capabilities it requests. Plugins run in an interpreter
-  sandbox with bounded memory, stack, and per-call execution
-  budget, and receive nothing ambiently -- no filesystem,
-  network, environment, or WASI; the only host functions are
-  the capabilities the manifest requests and the user
-  explicitly grants (`log`, `clock`). There is no plugin
-  management interface yet; loading and calling are backend
-  commands.
-- Structural three-way merge and verified agent transactions
-  in the `palim-core` Rust library: disjoint line or block
-  changes combine, overlapping changes return as explicit
-  conflicts carrying base, ours, and theirs verbatim (markers
-  only on explicit request), and an agent transaction is
-  validated in full -- expected text and an optional
-  whole-document hash -- before anything is applied as one
-  undo step, with a verified rollback that refuses to run
-  over later edits. These are core-library APIs only: there
-  is no merge or agent-transaction interface in the editor
-  yet. See the `merge_and_agent` example in `palim-core`.
+  actions -- nothing is staged or committed implicitly. Branch
+  create, switch, and delete, stash push, pop, and drop, and
+  fetch and push are explicit actions naming their branch,
+  entry, or remote; credentials are entered per action and
+  never stored, pushes are never forced, and switching refuses
+  to overwrite uncommitted changes. It runs on libgit2 in the
+  Rust backend, which never executes repository code: hooks
+  and external filter or diff drivers do not run, so commits
+  skip hooks and Git LFS pointers are not created. SSH and
+  local remotes work in every build; HTTPS remotes need a
+  non-Windows build. The browser preview reports Git as
+  unavailable.
+- Database panel (the rail): open a SQLite database or
+  connect to PostgreSQL and browse tables and views one page
+  at a time, or run one read-only statement. Read-only is the
+  default; a writable session is opened or connected
+  explicitly, writes run through a separate execute action
+  with explicit begin, commit, and rollback, and opening a
+  writable SQLite file never creates one. `ATTACH`, extension
+  loading, and write pragmas are rejected, parameters are
+  bound, cell previews are truncated with their true lengths
+  shown, and a statement that runs past its time budget is
+  interrupted. PostgreSQL requires verified TLS unless the
+  connection explicitly disables it, and passwords are never
+  stored. The browser preview reports the panel as
+  unavailable.
+- WebAssembly plugins (the Plugins panel): a plugin is a
+  binary `.wasm` module plus a JSON manifest naming the
+  capabilities it requests. Inspecting a folder shows the
+  request before anything loads; grants default to none and
+  are chosen explicitly at install time. Plugins run in an
+  interpreter sandbox with bounded memory, stack, and
+  per-call execution budget, and receive nothing ambiently --
+  no filesystem, network, environment, or WASI; the only
+  host functions are the capabilities the manifest requests
+  and the user explicitly grants (`log`, `clock`). Installed
+  plugins can be enabled, disabled, and uninstalled, and
+  exports take scalar arguments or bounded UTF-8 text passed
+  through guest memory. Installations and grants live only
+  for the session.
+- Review panel (the rail): structural three-way merge and
+  verified agent transactions over the open document. A merge
+  names its base and theirs files, shows each conflict with
+  base, ours, and theirs verbatim, and applies only the
+  resolutions chosen per conflict -- and only while the
+  document still holds the text the merge started from. An
+  agent proposal is previewed with its validation outcome,
+  approved or discarded explicitly, applied as one undo step
+  after revalidation, and rolled back through its verified
+  inverse, which refuses to run over later edits. The same
+  machinery is the `palim-core` library API; see the
+  `merge_and_agent` example.
 - Integrated terminal (Ctrl+`): real shell sessions in a
   resizable bottom panel with tabs, in the workspace folder
   when one is open. The shell is explicit and user-scoped:
