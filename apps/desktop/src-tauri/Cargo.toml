@@ -32,7 +32,12 @@ trash = "5.2.9"
 url = "2.5.9"
 
 # Git transports: SSH everywhere (WinCNG on Windows, vendored
-# libssh2 elsewhere), HTTPS via OpenSSL on non-Windows builds.
+# libssh2 elsewhere), HTTPS on non-Windows builds. libgit2
+# would use WinHTTP for HTTPS on Windows, but git2's https
+# feature also pulls openssl-sys, whose build probe fails on
+# a Windows machine without OpenSSL installed even though
+# the transport would not use it; enabling it would trade a
+# working SSH build for a build that needs OpenSSL present.
 # A Windows build therefore fetches and pushes over SSH and
 # local paths; HTTPS remotes fail with libgit2's protocol
 # error instead of downgrading.
