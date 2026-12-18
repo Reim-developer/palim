@@ -58,6 +58,7 @@ pub fn run() {
         .manage(EditorState::default())
         .manage(commands::database::DatabaseState::default())
         .manage(commands::plugin::PluginState::default())
+        .manage(commands::review::ReviewState::default())
         .invoke_handler(tauri::generate_handler![
             commands::documents::open_document,
             commands::documents::new_document,
@@ -138,6 +139,19 @@ pub fn run() {
             commands::plugin::plugin_list,
             commands::plugin::plugin_call,
             commands::plugin::plugin_unload,
+            commands::plugin::plugin_inspect,
+            commands::plugin::plugin_install,
+            commands::plugin::plugin_enable,
+            commands::plugin::plugin_disable,
+            commands::plugin::plugin_uninstall,
+            commands::plugin::plugin_call_text,
+            commands::review::merge_start,
+            commands::review::merge_apply,
+            commands::review::merge_discard,
+            commands::review::agent_propose,
+            commands::review::agent_apply,
+            commands::review::agent_discard,
+            commands::review::agent_rollback,
             commands::review::review_list
         ])
         .build(tauri::generate_context!())

@@ -1,10 +1,20 @@
-//! Plugin commands over `palim-plugin`.
+//! Plugin management commands over `palim-plugin`.
 //!
-//! Loading takes a plugin directory (holding `manifest.json`
-//! and the entry module it names) plus the capabilities the
-//! user explicitly grants. Nothing is granted by default,
-//! and the entry path must stay inside the directory after
-//! canonicalization, which is what stops symlink escapes.
+//! Installing takes a plugin directory (holding
+//! `manifest.json` and the entry module it names) plus the
+//! capabilities the user explicitly grants. Inspecting a
+//! directory reads only its manifest, so the panel can show
+//! what the plugin requests before the user grants
+//! anything. Nothing is granted by default, grants are not
+//! persisted anywhere, and the entry path must stay inside
+//! the directory after canonicalization, which is what
+//! stops symlink escapes.
+//!
+//! Disabling drops the instance and its memory while
+//! keeping the installation record; enabling reloads from
+//! the same directory with the same grants. Uninstalling
+//! removes the record entirely. None of this touches the
+//! plugin's files on disk.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -17,10 +27,10 @@ use palim_plugin::{
 use serde::Serialize;
 use tauri::State;
 
-/// Most plugins loaded at once.
-const MAX_LOADED_PLUGINS: usize = 32;
+/// Most plugins installed at once.
+const MAX_INSTALLED_PLUGINS: usize = 32;
 
-/// Loaded plugins, keyed by stable id. Cloning the state
+/// Installed plugins, keyed by stable id. Cloning the state
 /// is cheap, so a command can move its clone into
 /// `spawn_blocking`; each plugin has its own lock, so the
 /// registry lock is never held across a call and one slow
@@ -36,12 +46,15 @@ struct Registry {
     next_id: u64,
 }
 
-/// Manifest facts are immutable, so listing and duplicate
-/// checks never need the plugin's lock (which a long call
-/// may hold).
+/// One installed plugin. Manifest facts are immutable, so
+/// listing and duplicate checks never need the plugin's
+/// lock (which a long call may hold). A disabled plugin
+/// keeps its record and grants but no instance.
 struct Entry {
     summary: PluginSummary,
-    plugin: Arc<Mutex<Plugin>>,
+    directory: String,
+    granted: Vec<String>,
+    plugin: Option<Arc<Mutex<Plugin>>>,
 }
 
 async fn blocking<T, F>(work: F) -> Result<T, String>
@@ -55,30 +68,61 @@ where
 }
 
 impl PluginState {
-    fn plugin(&self, id: u64) -> Result<Arc<Mutex<Plugin>>, String> {
-        let registry = self
-            .plugins
+    fn registry(&self) -> Result<std::sync::MutexGuard<'_, Registry>, String> {
+        self.plugins
             .lock()
-            .map_err(|_| "plugin registry is unavailable".to_owned())?;
-        registry
+            .map_err(|_| "plugin registry is unavailable".to_owned())
+    }
+
+    fn plugin(&self, id: u64) -> Result<Arc<Mutex<Plugin>>, String> {
+        let registry = self.registry()?;
+        let entry = registry
             .by_id
             .get(&id)
-            .map(|entry| Arc::clone(&entry.plugin))
-            .ok_or_else(|| format!("plugin {id} is not loaded"))
+            .ok_or_else(|| format!("plugin {id} is not installed"))?;
+        entry
+            .plugin
+            .clone()
+            .ok_or_else(|| format!("plugin {} is disabled", entry.summary.name))
     }
 }
 
-/// What the frontend needs to show a loaded plugin.
+/// What the frontend needs to show an installed plugin.
 #[derive(Clone, Serialize)]
 pub struct PluginSummary {
     id: u64,
     name: String,
     version: String,
+    /// Directory the plugin was installed from.
+    directory: String,
+    /// Whether an instance is loaded.
+    enabled: bool,
+    /// Capabilities the manifest requests.
     capabilities: Vec<&'static str>,
+    /// Capabilities the user granted at install time.
+    granted: Vec<String>,
+    /// Exported function names from the loaded instance;
+    /// the last known list while disabled.
     exports: Vec<String>,
+    /// Exports following the text convention.
+    text_exports: Vec<String>,
 }
 
-/// Result of one plugin call, with any log output it wrote.
+/// A manifest read without loading the plugin, so the user
+/// sees what it requests before granting anything.
+#[derive(Serialize)]
+pub struct PluginManifestInfo {
+    name: String,
+    version: String,
+    entry: String,
+    /// Capabilities the manifest requests.
+    capabilities: Vec<&'static str>,
+    /// Every capability this host can grant, so the panel
+    /// offers exactly the vocabulary.
+    grantable: Vec<&'static str>,
+}
+
+/// Result of one scalar plugin call, with its log output.
 #[derive(Serialize)]
 pub struct PluginCallResult {
     values: Vec<PluginValue>,
@@ -86,13 +130,30 @@ pub struct PluginCallResult {
     dropped_log_messages: usize,
 }
 
-fn summary(id: u64, plugin: &Plugin) -> PluginSummary {
+/// Result of one text plugin call, with its log output.
+#[derive(Serialize)]
+pub struct PluginTextResult {
+    text: String,
+    log: Vec<String>,
+    dropped_log_messages: usize,
+}
+
+fn summary(id: u64, directory: &str, granted: &[String], plugin: &Plugin) -> PluginSummary {
     PluginSummary {
         id,
         name: plugin.manifest().name.clone(),
         version: plugin.manifest().version.clone(),
+        directory: directory.to_owned(),
+        enabled: true,
         capabilities: plugin.capabilities().names(),
+        granted: granted.to_vec(),
         exports: plugin.exports().to_vec(),
+        text_exports: plugin
+            .exports()
+            .iter()
+            .filter(|name| plugin.is_text_function(name))
+            .cloned()
+            .collect(),
     }
 }
 
@@ -111,18 +172,9 @@ fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn load_plugin(
-    state: &PluginState,
-    directory: &str,
-    granted: &[String],
-) -> Result<PluginSummary, String> {
-    let granted = CapabilitySet::granted(
-        granted
-            .iter()
-            .map(|name| Capability::parse(name))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?,
-    );
+/// Reads and validates the manifest in a plugin directory,
+/// returning the canonical directory with it. Loads nothing.
+fn read_manifest(directory: &str) -> Result<(PathBuf, Manifest), String> {
     let root = Path::new(directory)
         .canonicalize()
         .map_err(|_| format!("{directory} is not a directory"))?;
@@ -133,55 +185,103 @@ fn load_plugin(
     let manifest_text = String::from_utf8(manifest_bytes)
         .map_err(|_| "manifest.json is not valid UTF-8".to_owned())?;
     let manifest = Manifest::parse(&manifest_text).map_err(|error| error.to_string())?;
+    Ok((root, manifest))
+}
 
+fn instantiate(root: &Path, manifest: Manifest, granted: &[String]) -> Result<Plugin, String> {
+    let granted_set = CapabilitySet::granted(
+        granted
+            .iter()
+            .map(|name| Capability::parse(name))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?,
+    );
     let entry: PathBuf = root.join(&manifest.entry);
     let entry = entry
         .canonicalize()
         .map_err(|_| format!("entry module {} not found", manifest.entry))?;
-    if !entry.starts_with(&root) {
+    if !entry.starts_with(root) {
         return Err("entry module escapes the plugin directory".to_owned());
     }
     let wasm = read_capped(&entry, MAX_MODULE_BYTES)?;
+    Plugin::load(manifest, &wasm, &granted_set).map_err(|error| error.to_string())
+}
+
+fn install_plugin(
+    state: &PluginState,
+    directory: &str,
+    granted: &[String],
+) -> Result<PluginSummary, String> {
+    let (root, manifest) = read_manifest(directory)?;
     /* Compiling and instantiating runs unlocked: the
      * registry lock is taken only to publish the result,
      * where the duplicate and capacity checks are repeated
-     * against whatever loaded in the meantime. */
-    let plugin = Plugin::load(manifest, &wasm, &granted).map_err(|error| error.to_string())?;
-
-    let mut registry = state
-        .plugins
-        .lock()
-        .map_err(|_| "plugin registry is unavailable".to_owned())?;
+     * against whatever installed in the meantime. */
+    let plugin = instantiate(&root, manifest, granted)?;
+    let mut registry = state.registry()?;
     let duplicate = registry
         .by_id
         .values()
-        .any(|loaded| loaded.summary.name == plugin.manifest().name);
+        .any(|installed| installed.summary.name == plugin.manifest().name);
     if duplicate {
         return Err(format!(
-            "plugin {} is already loaded",
+            "plugin {} is already installed",
             plugin.manifest().name
         ));
     }
-    if registry.by_id.len() >= MAX_LOADED_PLUGINS {
+    if registry.by_id.len() >= MAX_INSTALLED_PLUGINS {
         return Err(format!(
-            "at most {MAX_LOADED_PLUGINS} plugins can be loaded at once"
+            "at most {MAX_INSTALLED_PLUGINS} plugins can be installed at once"
         ));
     }
     registry.next_id += 1;
     let id = registry.next_id;
-    let result = summary(id, &plugin);
+    let result = summary(id, directory, granted, &plugin);
     registry.by_id.insert(
         id,
         Entry {
             summary: result.clone(),
-            plugin: Arc::new(Mutex::new(plugin)),
+            directory: directory.to_owned(),
+            granted: granted.to_vec(),
+            plugin: Some(Arc::new(Mutex::new(plugin))),
         },
     );
     drop(registry);
     Ok(result)
 }
 
+/// Reads a plugin directory's manifest without loading it,
+/// so grants are chosen with the request in view.
+#[tauri::command]
+pub async fn plugin_inspect(directory: String) -> Result<PluginManifestInfo, String> {
+    blocking(move || {
+        let (_root, manifest) = read_manifest(&directory)?;
+        Ok(PluginManifestInfo {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            entry: manifest.entry.clone(),
+            capabilities: manifest.capabilities.names(),
+            grantable: Capability::ALL.iter().map(|c| c.as_str()).collect(),
+        })
+    })
+    .await
+}
+
+/// Installs a plugin directory with explicit capability
+/// grants and loads it.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+pub async fn plugin_install(
+    state: State<'_, PluginState>,
+    directory: String,
+    granted: Vec<String>,
+) -> Result<PluginSummary, String> {
+    let state = state.inner().clone();
+    blocking(move || install_plugin(&state, &directory, &granted)).await
+}
+
 /// Loads a plugin directory with explicit capability grants.
+/// Kept as the install alias older callers use.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 pub async fn plugin_load(
@@ -190,19 +290,16 @@ pub async fn plugin_load(
     granted: Vec<String>,
 ) -> Result<PluginSummary, String> {
     let state = state.inner().clone();
-    blocking(move || load_plugin(&state, &directory, &granted)).await
+    blocking(move || install_plugin(&state, &directory, &granted)).await
 }
 
-/// Lists loaded plugins.
+/// Lists installed plugins, enabled and disabled.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 pub async fn plugin_list(state: State<'_, PluginState>) -> Result<Vec<PluginSummary>, String> {
     let state = state.inner().clone();
     blocking(move || {
-        let registry = state
-            .plugins
-            .lock()
-            .map_err(|_| "plugin registry is unavailable".to_owned())?;
+        let registry = state.registry()?;
         Ok(registry
             .by_id
             .values()
@@ -212,8 +309,126 @@ pub async fn plugin_list(state: State<'_, PluginState>) -> Result<Vec<PluginSumm
     .await
 }
 
-/// Calls an exported plugin function. Only the plugin's
-/// own lock is held across the call, never the registry's.
+/// Enables an installed plugin by reloading it from its
+/// directory with the grants chosen at install time. A
+/// plugin whose files changed since install loads the new
+/// files; the manifest must still match the installed name.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+pub async fn plugin_enable(
+    state: State<'_, PluginState>,
+    id: u64,
+) -> Result<PluginSummary, String> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let (directory, granted, name) = {
+            let registry = state.registry()?;
+            let entry = registry
+                .by_id
+                .get(&id)
+                .ok_or_else(|| format!("plugin {id} is not installed"))?;
+            if entry.plugin.is_some() {
+                return Ok(entry.summary.clone());
+            }
+            (
+                entry.directory.clone(),
+                entry.granted.clone(),
+                entry.summary.name.clone(),
+            )
+        };
+        let (root, manifest) = read_manifest(&directory)?;
+        if manifest.name != name {
+            return Err(format!(
+                "directory now holds plugin {}, not {name}; uninstall and install again",
+                manifest.name
+            ));
+        }
+        let plugin = instantiate(&root, manifest, &granted)?;
+        let mut registry = state.registry()?;
+        let entry = registry
+            .by_id
+            .get_mut(&id)
+            .ok_or_else(|| format!("plugin {id} is not installed"))?;
+        entry.summary = summary(id, &directory, &granted, &plugin);
+        entry.plugin = Some(Arc::new(Mutex::new(plugin)));
+        Ok(entry.summary.clone())
+    })
+    .await
+}
+
+/// Disables an installed plugin, dropping its instance and
+/// memory. The record and grants stay for re-enabling.
+/// Waits for a call already running on it, on the blocking
+/// thread, so a disabled plugin is really gone when this
+/// returns.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+pub async fn plugin_disable(
+    state: State<'_, PluginState>,
+    id: u64,
+) -> Result<PluginSummary, String> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let plugin = {
+            let mut registry = state.registry()?;
+            let entry = registry
+                .by_id
+                .get_mut(&id)
+                .ok_or_else(|| format!("plugin {id} is not installed"))?;
+            entry.summary.enabled = false;
+            entry.plugin.take()
+        };
+        if let Some(plugin) = plugin {
+            let _guard = plugin
+                .lock()
+                .map_err(|_| "plugin is unavailable".to_owned())?;
+        }
+        let registry = state.registry()?;
+        registry
+            .by_id
+            .get(&id)
+            .map(|entry| entry.summary.clone())
+            .ok_or_else(|| format!("plugin {id} is not installed"))
+    })
+    .await
+}
+
+/// Uninstalls a plugin, removing its record and dropping
+/// its instance. Files on disk are untouched.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+pub async fn plugin_uninstall(state: State<'_, PluginState>, id: u64) -> Result<(), String> {
+    let state = state.inner().clone();
+    blocking(move || {
+        let plugin = {
+            let mut registry = state.registry()?;
+            registry
+                .by_id
+                .remove(&id)
+                .map(|entry| entry.plugin)
+                .ok_or_else(|| format!("plugin {id} is not installed"))?
+        };
+        if let Some(plugin) = plugin {
+            let _guard = plugin
+                .lock()
+                .map_err(|_| "plugin is unavailable".to_owned())?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Unloads a plugin. Kept as the uninstall alias older
+/// callers use.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+pub async fn plugin_unload(state: State<'_, PluginState>, id: u64) -> Result<(), String> {
+    plugin_uninstall(state, id).await
+}
+
+/// Calls an exported plugin function with scalar arguments.
+/// Only the plugin's own lock is held across the call, never
+/// the registry's.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 pub async fn plugin_call(
@@ -240,30 +455,30 @@ pub async fn plugin_call(
     .await
 }
 
-/// Unloads a plugin, dropping its instance and memory.
-/// Waits for a call already running on it, on the blocking
-/// thread, so an unloaded plugin is really gone when this
-/// returns.
+/// Calls a text-convention plugin function with bounded
+/// UTF-8 text through guest memory.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-pub async fn plugin_unload(state: State<'_, PluginState>, id: u64) -> Result<(), String> {
+pub async fn plugin_call_text(
+    state: State<'_, PluginState>,
+    id: u64,
+    function: String,
+    text: String,
+) -> Result<PluginTextResult, String> {
     let state = state.inner().clone();
     blocking(move || {
-        let plugin = {
-            let mut registry = state
-                .plugins
-                .lock()
-                .map_err(|_| "plugin registry is unavailable".to_owned())?;
-            registry
-                .by_id
-                .remove(&id)
-                .map(|entry| entry.plugin)
-                .ok_or_else(|| format!("plugin {id} is not loaded"))?
-        };
-        let _guard = plugin
+        let plugin = state.plugin(id)?;
+        let mut plugin = plugin
             .lock()
             .map_err(|_| "plugin is unavailable".to_owned())?;
-        Ok(())
+        let text = plugin
+            .call_text(&function, &text)
+            .map_err(|error| error.to_string())?;
+        Ok(PluginTextResult {
+            text,
+            log: plugin.take_log(),
+            dropped_log_messages: plugin.dropped_log_messages(),
+        })
     })
     .await
 }
