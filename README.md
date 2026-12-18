@@ -1,35 +1,55 @@
 # Palim
 
-Palim is a text editor. Edits are appended to a checksummed
-journal and flushed before they are applied in memory, so
-reopening a document after a crash restores unsaved changes.
+Palim is a text editor for Linux, macOS, and Windows. Edits
+are appended to a checksummed journal and flushed before
+they are applied in memory, so reopening a document after a
+crash restores unsaved changes.
+
+![Palim editing crates/palim-core/src/journal.rs](docs/screenshot.png)
 
 ## Features
 
-- Piece-table buffer over a memory-mapped file, with a sparse
-  line index, log filtering, and tail following for large
-  files.
+- Piece-table buffer over a memory-mapped file, with a
+  sparse line index, log filtering, and tail following for
+  large files.
 - Undo and redo, atomic save, multiple documents, split
-  editor groups, a workspace file tree, and a command
-  palette.
+  editor groups, a workspace file tree, workspace search,
+  and a command palette.
 - Insert and Normal modes with customizable key bindings.
 - JSONC user and workspace settings with diagnostics.
-- Tree-sitter outline and highlighting for Python, JavaScript,
-  and TypeScript.
+- Tree-sitter outline and highlighting for Python,
+  JavaScript, and TypeScript.
 - Language-server support through Pyright and vtsls, which
   are installed separately.
-- Image viewing with header, EXIF, and ICC information.
-- Workspace search, a Git panel, a database panel for SQLite
-  and PostgreSQL, WebAssembly plugins, a merge and agent
-  transaction review panel, and an integrated terminal.
 - Encoding detection and conversion for UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, and EUC-KR, plus
   LF/CRLF conversion.
+- Image viewing with header, EXIF, and ICC information.
+- A Git panel, a database panel for SQLite and PostgreSQL,
+  WebAssembly plugins, a merge and agent transaction
+  review panel, and an integrated terminal.
 
-Some panels are available in the desktop application and
-report as unavailable in the browser preview.
+## Install
 
-## Getting started
+Download the build for your platform from the
+[releases page](https://github.com/Reim-developer/palim/releases):
+
+- macOS: open the `.dmg` and drag Palim to Applications.
+- Windows: run the NSIS installer (`.exe`).
+- Linux: install the `.deb` package, or make the
+  `.AppImage` executable and run it.
+
+Builds are not signed with a developer certificate, so
+macOS Gatekeeper and Windows SmartScreen may warn on first
+launch. Verify downloads against `SHA256SUMS.txt` on the
+release page before installing.
+
+## Build from source
+
+You need Rust, Node.js, and pnpm. On Linux you also need
+the Tauri system libraries, including
+`libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`,
+`librsvg2-dev`, `libssl-dev`, and `libxdo-dev`.
 
 ```sh
 pnpm install
