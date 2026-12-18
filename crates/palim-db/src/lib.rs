@@ -20,6 +20,15 @@
 //! enforced by the server unless write access is explicitly
 //! requested, and the password held only in memory.
 
+//! # Example
+//!
+//! ```
+//! use palim_db::check_read_statement;
+//!
+//! assert!(check_read_statement("SELECT id FROM notes").is_ok());
+//! assert!(check_read_statement("DELETE FROM notes").is_err());
+//! ```
+
 mod error;
 mod guard;
 mod postgres;

@@ -16,6 +16,19 @@
 //! [`Plugin::call_text`], with an explicit guest allocator
 //! and a hard cap in each direction.
 
+//! # Example
+//!
+//! ```
+//! use palim_plugin::Manifest;
+//!
+//! let manifest = Manifest::parse(
+//!     r#"{"name":"demo","version":"0.1.0","api":1,"entry":"demo.wasm"}"#,
+//! )
+//! .unwrap();
+//! assert_eq!(manifest.name, "demo");
+//! assert!(manifest.capabilities.names().is_empty());
+//! ```
+
 mod capability;
 mod error;
 mod host;
