@@ -3,7 +3,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use memmap2::{Advice, Mmap};
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::Mmap;
 
 use crate::error::{Error, Result};
 use crate::source::{ByteSource, Original};
@@ -186,7 +188,10 @@ impl PieceTable {
         // by this process; external truncation is documented above.
         let map = unsafe { Mmap::map(&file)? };
         /* The editor reads windows, not the whole file: stop the
-         * kernel readahead from faulting a huge log into RAM. */
+         * kernel readahead from faulting a huge log into RAM.
+         * Advice is a Unix madvise concept; other platforms have
+         * no equivalent call here. */
+        #[cfg(unix)]
         let _ = map.advise(Advice::Random);
         let length = map.len();
         Ok(Self {
