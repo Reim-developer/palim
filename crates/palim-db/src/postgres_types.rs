@@ -140,7 +140,7 @@ impl<'a> postgres::types::FromSql<'a> for NumericBytes {
 /// values PostgreSQL stores, not malformed input.
 fn decode_numeric(raw: &[u8]) -> Option<Cell> {
     use std::fmt::Write as _;
-    if raw.len() < 8 || raw.len() % 2 != 0 {
+    if raw.len() < 8 || !raw.len().is_multiple_of(2) {
         return None;
     }
     let unsigned_at = |at: usize| u16::from_be_bytes([raw[at], raw[at + 1]]);
