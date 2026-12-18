@@ -2,9 +2,15 @@ name: Fuzz
 
 on:
   pull_request:
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/fuzz.yml"
   schedule:
     # Nightly at 03:17 UTC.
-    - cron: '17 3 * * *'
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -20,7 +26,7 @@ env:
 jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -37,6 +43,15 @@ jobs:
         with:
           workspaces: fuzz
 
+      - name: Restore fuzz corpus
+        id: corpus-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
@@ -47,6 +62,14 @@ jobs:
           cargo +nightly fuzz run ${{ matrix.target }} --
           -max_total_time=${{ github.event_name == 'pull_request' && '60' || '600' }}
           -timeout=10
+
+      - name: Save fuzz corpus
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: ${{ steps.corpus-cache.outputs.cache-primary-key }}
 
       - name: Upload fuzz artifacts on failure
         if: failure()
