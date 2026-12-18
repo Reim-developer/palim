@@ -150,6 +150,12 @@ pnpm typecheck
 pnpm test
 ```
 
+The live language-server tests run when Pyright and vtsls
+are installed and skip with a message when they are not.
+CI installs both and sets `PALIM_REQUIRE_LSP_SERVERS=1`,
+which turns a missing server into a test failure instead
+of a skip.
+
 The engine API is specified in [docs/api.md](docs/api.md).
 
 ## License

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::discovery::find_binary;
 use super::kind::ServerKind;
 use super::normalize::path_to_uri;
+use super::reader::DiagnosticsStore;
 use super::REQUEST_TIMEOUT;
 
 pub(super) struct Server {
@@ -19,7 +20,7 @@ pub(super) struct Server {
     pub(super) stdin: Mutex<ChildStdin>,
     pub(super) next_id: AtomicI64,
     pub(super) pending: Mutex<HashMap<i64, std::sync::mpsc::Sender<Result<Value, String>>>>,
-    pub(super) diagnostics: Mutex<HashMap<String, Vec<Value>>>,
+    pub(super) diagnostics: Mutex<DiagnosticsStore>,
     pub(super) diagnostics_version: AtomicU64,
     /// Synced document versions by URI, with a hash of the
     /// synced text so an unchanged re-sync neither bumps
@@ -313,7 +314,7 @@ pub(super) fn spawn_server(kind: ServerKind, root: &Path) -> Result<Arc<Server>,
         stdin: Mutex::new(stdin),
         next_id: AtomicI64::new(0),
         pending: Mutex::new(HashMap::new()),
-        diagnostics: Mutex::new(HashMap::new()),
+        diagnostics: Mutex::new(DiagnosticsStore::default()),
         diagnostics_version: AtomicU64::new(0),
         open_versions: Mutex::new(HashMap::new()),
         apply_slot: Mutex::new(ApplySlot::default()),

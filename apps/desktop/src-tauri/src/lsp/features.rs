@@ -146,23 +146,17 @@ impl LspManager {
             .diagnostics
             .lock()
             .ok()
-            .and_then(|stored| stored.get(&path_to_uri(&snapshot.path)).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|diagnostic| {
-                let Some(diagnostic_range) = diagnostic.get("range") else {
-                    return false;
-                };
-                let (Some(diagnostic_start), Some(diagnostic_end)) = (
-                    position_parts(diagnostic_range.get("start")),
-                    position_parts(diagnostic_range.get("end")),
-                ) else {
-                    return false;
-                };
-                diagnostic_start <= end && start <= diagnostic_end
+            .and_then(|stored| {
+                stored.get(&path_to_uri(&snapshot.path)).map(|stored| {
+                    stored
+                        .iter()
+                        .filter(|diagnostic| diagnostic.overlaps(start, end))
+                        .take(20)
+                        .map(super::normalize::StoredDiagnostic::to_value)
+                        .collect()
+                })
             })
-            .take(20)
-            .collect();
+            .unwrap_or_default();
         let result = server.request(
             "textDocument/codeAction",
             &json!({

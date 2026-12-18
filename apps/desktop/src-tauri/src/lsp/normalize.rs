@@ -57,44 +57,120 @@ pub(super) fn position_parts(value: Option<&Value>) -> Option<(usize, usize)> {
     Some((line, character))
 }
 
-pub(super) fn normalize_diagnostic(
-    diagnostic: &Value,
-    line_text: &dyn Fn(usize) -> String,
-) -> Option<LspDiagnostic> {
-    let range = diagnostic.get("range")?;
-    let (line, start) = position_parts(range.get("start"))?;
-    let (end_line, end) = position_parts(range.get("end"))?;
-    let severity = match diagnostic.get("severity").and_then(Value::as_u64) {
-        Some(1) => "error",
-        Some(2) => "warning",
-        _ => "info",
-    };
-    let mut message = diagnostic
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if let Some(code) = diagnostic.get("code") {
-        let code = match code {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
+/// One diagnostic as stored between publish and poll:
+/// extracted and capped at publish time, so storage is
+/// bounded by bytes the store can account, and polling
+/// converts positions without cloning the raw payload.
+pub(super) struct StoredDiagnostic {
+    line: usize,
+    start: usize,
+    end_line: usize,
+    end: usize,
+    severity: &'static str,
+    severity_code: u64,
+    message: String,
+    code: Option<String>,
+    source: Option<String>,
+}
+
+impl StoredDiagnostic {
+    /// Extracts the display fields from one raw diagnostic,
+    /// capping every string. `None` for a diagnostic with
+    /// no usable range.
+    pub(super) fn from_value(diagnostic: &Value) -> Option<Self> {
+        let range = diagnostic.get("range")?;
+        let (line, start) = position_parts(range.get("start"))?;
+        let (end_line, end) = position_parts(range.get("end"))?;
+        let severity_code = diagnostic
+            .get("severity")
+            .and_then(Value::as_u64)
+            .unwrap_or(3);
+        let severity = match severity_code {
+            1 => "error",
+            2 => "warning",
+            _ => "info",
         };
-        if !code.is_empty() {
-            message = format!("{message} ({code})");
+        let message = cap_display(
+            diagnostic
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            DISPLAY_TEXT_LIMIT,
+        );
+        let code = diagnostic.get("code").and_then(|code| match code {
+            Value::String(text) if !text.is_empty() => Some(cap_display(text, 200)),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        });
+        Some(Self {
+            line,
+            start,
+            end_line,
+            end,
+            severity,
+            severity_code,
+            message,
+            code,
+            source: diagnostic
+                .get("source")
+                .and_then(Value::as_str)
+                .map(|source| cap_display(source, 200)),
+        })
+    }
+
+    /// Bytes this diagnostic holds in the store.
+    pub(super) fn stored_bytes(&self) -> usize {
+        self.message.len()
+            + self.code.as_ref().map_or(0, String::len)
+            + self.source.as_ref().map_or(0, String::len)
+            + 64
+    }
+
+    /// Whether this diagnostic overlaps the UTF-16 range
+    /// `start..=end` given as `(line, character)` pairs.
+    pub(super) fn overlaps(&self, start: (usize, usize), end: (usize, usize)) -> bool {
+        (self.line, self.start) <= end && start <= (self.end_line, self.end)
+    }
+
+    /// The diagnostic as JSON for a code-action context:
+    /// the fields quick fixes key on, reconstructed from
+    /// the capped stored form.
+    pub(super) fn to_value(&self) -> Value {
+        let mut value = serde_json::json!({
+            "range": {
+                "start": { "line": self.line, "character": self.start },
+                "end": { "line": self.end_line, "character": self.end },
+            },
+            "severity": self.severity_code,
+            "message": self.message,
+        });
+        if let Some(code) = &self.code {
+            value["code"] = Value::String(code.clone());
+        }
+        if let Some(source) = &self.source {
+            value["source"] = Value::String(source.clone());
+        }
+        value
+    }
+
+    /// The display diagnostic, converting UTF-16 columns
+    /// against the caller's line text.
+    pub(super) fn to_diagnostic(&self, line_text: &dyn Fn(usize) -> String) -> LspDiagnostic {
+        LspDiagnostic {
+            line: self.line,
+            column: utf16_column_to_char(&line_text(self.line), self.start),
+            end_line: self.end_line,
+            end_column: utf16_column_to_char(&line_text(self.end_line), self.end),
+            severity: self.severity.to_owned(),
+            message: match &self.code {
+                Some(code) => {
+                    cap_display(&format!("{} ({code})", self.message), DISPLAY_TEXT_LIMIT)
+                }
+                None => self.message.clone(),
+            },
+            source: self.source.clone(),
         }
     }
-    Some(LspDiagnostic {
-        line,
-        column: utf16_column_to_char(&line_text(line), start),
-        end_line,
-        end_column: utf16_column_to_char(&line_text(end_line), end),
-        severity: severity.to_owned(),
-        message: cap_display(&message, DISPLAY_TEXT_LIMIT),
-        source: diagnostic
-            .get("source")
-            .and_then(Value::as_str)
-            .map(|source| cap_display(source, 200)),
-    })
 }
 
 pub(super) fn completion_kind(kind: Option<u64>) -> Option<String> {

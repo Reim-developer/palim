@@ -26,10 +26,19 @@ fn scratch_root(tag: &str) -> std::path::PathBuf {
     root
 }
 
+/// Whether the live gate must run: CI sets
+/// `PALIM_REQUIRE_LSP_SERVERS=1` after installing the
+/// servers, turning a missing server into a failure
+/// instead of a skip the summary never shows.
+fn require_servers() -> bool {
+    std::env::var_os("PALIM_REQUIRE_LSP_SERVERS").is_some_and(|value| value != "0")
+}
+
 /// Real Pyright round trip. Runs in the normal gate
 /// wherever the server is installed; skips with a message
 /// where it is not, so the gate never silently pretends
-/// the live path was exercised.
+/// the live path was exercised. With
+/// `PALIM_REQUIRE_LSP_SERVERS=1` the skip is a failure.
 #[test]
 #[allow(clippy::too_many_lines)] // One end-to-end scenario.
 fn real_pyright_answers() {
@@ -37,6 +46,10 @@ fn real_pyright_answers() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !server_available("PALIM_PYRIGHT_LANGSERVER", "pyright-langserver") {
+        assert!(
+            !require_servers(),
+            "PALIM_REQUIRE_LSP_SERVERS is set but pyright-langserver is not installed"
+        );
         eprintln!("skipping real_pyright_answers: pyright-langserver not found");
         return;
     }
@@ -136,6 +149,10 @@ fn real_pyright_answers() {
 #[allow(clippy::too_many_lines)] // One end-to-end scenario.
 fn real_vtsls_answers() {
     if !server_available("PALIM_VTSLS", "vtsls") {
+        assert!(
+            !require_servers(),
+            "PALIM_REQUIRE_LSP_SERVERS is set but vtsls is not installed"
+        );
         eprintln!("skipping real_vtsls_answers: vtsls not found");
         return;
     }

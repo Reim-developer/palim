@@ -1,6 +1,9 @@
 use super::kind::{language_of, ServerKind};
+use super::normalize::StoredDiagnostic;
 use super::normalize::*;
-use super::reader::{configuration_result, read_message, store_diagnostics};
+use super::reader::{
+    configuration_result, read_message, store_diagnostics, DiagnosticsStore, ReadOutcome,
+};
 use serde_json::{json, Value};
 use std::io::BufReader;
 use std::path::Path;
@@ -38,9 +41,11 @@ fn framed_messages_parse() {
     let mut input = framed.into_bytes();
     input.extend_from_slice(body);
     let mut reader = BufReader::new(&input[..]);
-    let message = read_message(&mut reader).unwrap();
+    let ReadOutcome::Message(message) = read_message(&mut reader) else {
+        panic!("expected a message");
+    };
     assert_eq!(message["id"], 1);
-    assert!(read_message(&mut reader).is_none());
+    assert!(matches!(read_message(&mut reader), ReadOutcome::Eof));
 }
 
 #[test]
@@ -55,7 +60,9 @@ fn diagnostics_and_completion_normalize() {
         "source": "Pyright",
         "code": "reportUndefinedVariable"
     });
-    let normalized = normalize_diagnostic(&diagnostic, &|_| "a\u{1F600}b".to_owned()).unwrap();
+    let normalized = StoredDiagnostic::from_value(&diagnostic)
+        .unwrap()
+        .to_diagnostic(&|_| "a\u{1F600}b".to_owned());
     assert_eq!(normalized.column, 2);
     assert_eq!(normalized.severity, "error");
     assert!(normalized.message.contains("reportUndefinedVariable"));
@@ -117,13 +124,22 @@ fn languages_map_to_servers() {
 fn framed_message_bounds_reject_hostile_headers() {
     /* An absurd Content-Length must not allocate. */
     let input = b"Content-Length: 18446744073709551615\r\n\r\n{}";
-    assert!(read_message(&mut BufReader::new(&input[..])).is_none());
+    assert!(matches!(
+        read_message(&mut BufReader::new(&input[..])),
+        ReadOutcome::Eof
+    ));
     /* Endless headers must not spin the reader forever. */
     let input = "X-Pad: y\r\n".repeat(10_000);
-    assert!(read_message(&mut BufReader::new(input.as_bytes())).is_none());
+    assert!(matches!(
+        read_message(&mut BufReader::new(input.as_bytes())),
+        ReadOutcome::Eof
+    ));
     /* An overlong header line is malformed, not buffered. */
     let input = format!("X-Pad: {}\r\n\r\n", "y".repeat(64 * 1024));
-    assert!(read_message(&mut BufReader::new(input.as_bytes())).is_none());
+    assert!(matches!(
+        read_message(&mut BufReader::new(input.as_bytes())),
+        ReadOutcome::Eof
+    ));
 }
 
 #[test]
@@ -174,29 +190,33 @@ fn configuration_result_is_capped() {
 
 #[test]
 fn diagnostics_map_caps_distinct_uris() {
-    let mut diagnostics = std::collections::HashMap::new();
-    let one = vec![json!({ "message": "x" })];
+    let mut diagnostics = DiagnosticsStore::default();
+    let one = vec![json!({
+        "range": { "start": { "line": 0, "character": 0 },
+                   "end": { "line": 0, "character": 1 } },
+        "message": "x"
+    })];
     for index in 0..1024 {
         store_diagnostics(&mut diagnostics, &format!("file:///tmp/f{index}.py"), &one);
     }
     assert_eq!(diagnostics.len(), 1024);
     /* A new URI past the cap is dropped... */
     store_diagnostics(&mut diagnostics, "file:///tmp/new.py", &one);
-    assert!(!diagnostics.contains_key("file:///tmp/new.py"));
+    assert!(!diagnostics.contains("file:///tmp/new.py"));
     /* ...but an update to a stored URI always lands, and
      * the per-file cap still applies. */
-    let many = vec![json!({ "message": "x" }); 600];
+    let many = vec![one[0].clone(); 600];
     store_diagnostics(&mut diagnostics, "file:///tmp/f0.py", &many);
-    assert_eq!(diagnostics["file:///tmp/f0.py"].len(), 500);
+    assert_eq!(diagnostics.get("file:///tmp/f0.py").unwrap().len(), 500);
     /* An empty publish clears the URI and frees its slot. */
     store_diagnostics(&mut diagnostics, "file:///tmp/f0.py", &[]);
-    assert!(!diagnostics.contains_key("file:///tmp/f0.py"));
+    assert!(!diagnostics.contains("file:///tmp/f0.py"));
     store_diagnostics(&mut diagnostics, "file:///tmp/new.py", &one);
-    assert!(diagnostics.contains_key("file:///tmp/new.py"));
+    assert!(diagnostics.contains("file:///tmp/new.py"));
     /* An overlong URI is never stored as a key. */
     let overlong = format!("file:///tmp/{}.py", "x".repeat(8192));
     store_diagnostics(&mut diagnostics, &overlong, &one);
-    assert!(!diagnostics.contains_key(&overlong));
+    assert!(!diagnostics.contains(&overlong));
 }
 
 #[cfg(unix)]
@@ -304,4 +324,45 @@ fn location_cache_caps_total_bytes_across_files() {
     let columns: Vec<usize> = locations.iter().map(|location| location.column).collect();
     assert_eq!(columns, [600_000, 1_200_000, 1_200_000]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn node_flooded_message_is_skipped_not_parsed() {
+    /* 200,000 tiny values in well under the byte cap: the
+     * node budget refuses the parse, and framing stays in
+     * sync for the message after it. */
+    let flood = format!("[{}]", "0,".repeat(200_000));
+    let good = "{\"id\": 7}";
+    let input = format!(
+        "Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}",
+        flood.len(),
+        flood,
+        good.len(),
+        good
+    );
+    let mut reader = BufReader::new(input.as_bytes());
+    assert!(matches!(read_message(&mut reader), ReadOutcome::Skipped));
+    let ReadOutcome::Message(message) = read_message(&mut reader) else {
+        panic!("expected the message after the flood");
+    };
+    assert_eq!(message["id"], 7);
+}
+
+#[test]
+fn diagnostics_store_is_byte_capped() {
+    let mut diagnostics = DiagnosticsStore::default();
+    let huge = vec![
+        json!({
+            "range": { "start": { "line": 0, "character": 0 },
+                       "end": { "line": 0, "character": 1 } },
+            "message": "x".repeat(100_000)
+        });
+        500
+    ];
+    store_diagnostics(&mut diagnostics, "file:///tmp/big.py", &huge);
+    let stored = diagnostics.get("file:///tmp/big.py").unwrap();
+    /* Messages cap at display length and the per-URI byte
+     * budget stops the publish far below 500 entries. */
+    assert!(stored.len() < 500, "stored {}", stored.len());
+    assert!(!stored.is_empty());
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::normalize::StoredDiagnostic;
 use super::server::Server;
 use super::{CONFIGURATION_ITEM_LIMIT, DIAGNOSTICS_URI_LIMIT};
 
@@ -72,30 +73,98 @@ pub(super) fn configuration_result(message: &Value) -> Value {
     Value::Array(vec![Value::Null; count])
 }
 
-/// Stores one diagnostics publish, bounded per file and
-/// across files: at most 500 diagnostics for one URI, at
-/// most `DIAGNOSTICS_URI_LIMIT` distinct URIs, and no URI
-/// longer than a path can be. Updates to a stored URI
-/// always land; a publish for a new URI past the cap is
-/// dropped. An empty publish clears the URI instead of
-/// storing an empty entry, which also frees its slot.
-pub(super) fn store_diagnostics(
-    diagnostics: &mut std::collections::HashMap<String, Vec<Value>>,
-    uri: &str,
-    items: &[Value],
-) {
-    const MAX_DIAGNOSTIC_URI_BYTES: usize = 8192;
+/// Stored diagnostics for one server, bounded by count and
+/// by bytes per file and in aggregate. A count cap alone
+/// does not bound memory: 500 diagnostics with 2,000-char
+/// messages across 1,024 URIs is a gigabyte of strings.
+/// Extraction caps each message at publish time; this store
+/// accounts the bytes and drops the tail of a publish that
+/// would pass a cap, so one hostile file cannot evict or
+/// outgrow the rest.
+#[derive(Default)]
+pub(super) struct DiagnosticsStore {
+    by_uri: std::collections::HashMap<String, Vec<StoredDiagnostic>>,
+    bytes: usize,
+}
+
+/// Most diagnostics stored for one URI.
+const DIAGNOSTICS_PER_URI_LIMIT: usize = 500;
+/// Most stored diagnostic bytes for one URI.
+const DIAGNOSTICS_PER_URI_BYTES: usize = 128 * 1024;
+/// Most stored diagnostic bytes across all URIs.
+const DIAGNOSTICS_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Longest URI stored as a key.
+const MAX_DIAGNOSTIC_URI_BYTES: usize = 8192;
+
+impl DiagnosticsStore {
+    pub(super) fn get(&self, uri: &str) -> Option<&[StoredDiagnostic]> {
+        self.by_uri.get(uri).map(Vec::as_slice)
+    }
+
+    pub(super) fn remove(&mut self, uri: &str) {
+        if let Some(removed) = self.by_uri.remove(uri) {
+            self.bytes -= removed
+                .iter()
+                .map(StoredDiagnostic::stored_bytes)
+                .sum::<usize>();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_uri.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, uri: &str) -> bool {
+        self.by_uri.contains_key(uri)
+    }
+}
+
+/// Stores one diagnostics publish. Updates to a stored URI
+/// always land (within the byte caps); a publish for a new
+/// URI past the URI cap is dropped. An empty publish clears
+/// the URI instead of storing an empty entry, which also
+/// frees its slot and its bytes.
+pub(super) fn store_diagnostics(store: &mut DiagnosticsStore, uri: &str, items: &[Value]) {
     if items.is_empty() {
-        diagnostics.remove(uri);
+        store.remove(uri);
         return;
     }
     if uri.len() > MAX_DIAGNOSTIC_URI_BYTES {
         return;
     }
-    if !diagnostics.contains_key(uri) && diagnostics.len() >= DIAGNOSTICS_URI_LIMIT {
+    if !store.by_uri.contains_key(uri) && store.by_uri.len() >= DIAGNOSTICS_URI_LIMIT {
         return;
     }
-    diagnostics.insert(uri.to_owned(), items.iter().take(500).cloned().collect());
+    /* The replaced entry's bytes free up before the caps
+     * are judged, so an update is never refused for the
+     * size of what it replaces. */
+    let replaced_bytes = store.by_uri.get(uri).map_or(0, |old| {
+        old.iter().map(StoredDiagnostic::stored_bytes).sum()
+    });
+    let aggregate_budget = DIAGNOSTICS_TOTAL_BYTES
+        .saturating_sub(store.bytes - replaced_bytes)
+        .min(DIAGNOSTICS_PER_URI_BYTES);
+    let mut stored = Vec::new();
+    let mut stored_bytes = 0_usize;
+    for item in items.iter().take(DIAGNOSTICS_PER_URI_LIMIT) {
+        let Some(diagnostic) = StoredDiagnostic::from_value(item) else {
+            continue;
+        };
+        let bytes = diagnostic.stored_bytes();
+        if stored_bytes + bytes > aggregate_budget {
+            break;
+        }
+        stored_bytes += bytes;
+        stored.push(diagnostic);
+    }
+    store.bytes = store.bytes - replaced_bytes + stored_bytes;
+    if stored.is_empty() {
+        store.by_uri.remove(uri);
+    } else {
+        store.by_uri.insert(uri.to_owned(), stored);
+    }
 }
 
 /// Reads framed messages until the server exits, dispatching
@@ -104,7 +173,15 @@ pub(super) fn store_diagnostics(
 /// protocol requires.
 pub(super) fn read_loop(server: &Arc<Server>, stdout: std::process::ChildStdout) {
     let mut reader = BufReader::new(stdout);
-    while let Some(message) = read_message(&mut reader) {
+    loop {
+        let message = match read_message(&mut reader) {
+            ReadOutcome::Message(message) => message,
+            /* An oversized or node-flooded message is
+             * skipped, not fatal: framing stays in sync
+             * because its body was read and discarded. */
+            ReadOutcome::Skipped => continue,
+            ReadOutcome::Eof => break,
+        };
         let id = message.get("id").and_then(Value::as_i64);
         let method = message.get("method").and_then(Value::as_str);
         match (id, method) {
@@ -182,35 +259,83 @@ pub(super) fn read_loop(server: &Arc<Server>, stdout: std::process::ChildStdout)
     }
 }
 
-/// One `Content-Length` framed message, or `None` at EOF or on a
-/// malformed header (the stream cannot resynchronize after one).
+/// Outcome of reading one framed message.
+pub(super) enum ReadOutcome {
+    /// A parsed message within every bound.
+    Message(Value),
+    /// A framed message past a bound; its body was read and
+    /// discarded, so the stream stays in sync.
+    Skipped,
+    /// EOF or a malformed header; the stream cannot
+    /// resynchronize after either.
+    Eof,
+}
+
 /// Largest framed message accepted. A language server is a
-/// subprocess, not a trusted peer: an unbounded `Content-Length`
-/// or header line must not allocate without limit.
-const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// subprocess, not a trusted peer: an unbounded
+/// `Content-Length` or header line must not allocate
+/// without limit. Eight mebibytes covers a large
+/// completion or edit payload whole.
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Most JSON values one message may carry, estimated by
+/// counting structural tokens outside strings before
+/// parsing. Byte size alone does not bound parsed memory:
+/// a 32 MiB body of tiny objects parses into gigabytes of
+/// `Value` nodes. The node budget is what bounds the
+/// parse; the byte cap bounds the body.
+const MAX_MESSAGE_NODES: usize = 100_000;
 const MAX_HEADER_LINE_BYTES: u64 = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 
-pub(super) fn read_message(reader: &mut impl BufRead) -> Option<Value> {
+/// Counts structural tokens (`{`, `[`, `,`, `:`, string
+/// starts) outside strings. Every JSON value contributes
+/// at least one, so this over-counts nodes, never
+/// under-counts them.
+fn structural_tokens(body: &[u8]) -> usize {
+    let mut count = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in body {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => {
+                    in_string = true;
+                    count += 1;
+                }
+                b'{' | b'[' | b',' | b':' => count += 1,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
+pub(super) fn read_message(reader: &mut impl BufRead) -> ReadOutcome {
     let mut length: Option<usize> = None;
     let mut headers = 0_usize;
     loop {
         headers += 1;
         if headers > MAX_HEADERS {
-            return None;
+            return ReadOutcome::Eof;
         }
         let mut line = String::new();
-        if reader
+        match reader
             .by_ref()
             .take(MAX_HEADER_LINE_BYTES)
             .read_line(&mut line)
-            .ok()?
-            == 0
         {
-            return None;
+            Ok(0) | Err(_) => return ReadOutcome::Eof,
+            Ok(_) => {}
         }
         if line.len() as u64 >= MAX_HEADER_LINE_BYTES && !line.ends_with('\n') {
-            return None;
+            return ReadOutcome::Eof;
         }
         let line = line.trim_end();
         if line.is_empty() {
@@ -222,8 +347,33 @@ pub(super) fn read_message(reader: &mut impl BufRead) -> Option<Value> {
             }
         }
     }
-    let length = length.filter(|length| *length <= MAX_MESSAGE_BYTES)?;
+    let Some(length) = length else {
+        return ReadOutcome::Eof;
+    };
+    if length > MAX_MESSAGE_BYTES {
+        /* Discard the body in bounded chunks so framing
+         * stays in sync without allocating it. A body that
+         * never arrives ends the stream at EOF. */
+        let mut remaining = length as u64;
+        let mut sink = [0_u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(sink.len() as u64) as usize;
+            match reader.read(&mut sink[..want]) {
+                Ok(0) | Err(_) => return ReadOutcome::Eof,
+                Ok(read) => remaining -= read as u64,
+            }
+        }
+        return ReadOutcome::Skipped;
+    }
     let mut body = vec![0_u8; length];
-    reader.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
+    if reader.read_exact(&mut body).is_err() {
+        return ReadOutcome::Eof;
+    }
+    if structural_tokens(&body) > MAX_MESSAGE_NODES {
+        return ReadOutcome::Skipped;
+    }
+    match serde_json::from_slice(&body) {
+        Ok(message) => ReadOutcome::Message(message),
+        Err(_) => ReadOutcome::Eof,
+    }
 }

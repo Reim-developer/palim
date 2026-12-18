@@ -6,9 +6,7 @@ use serde_json::{json, Value};
 
 use super::discovery::project_root;
 use super::kind::{language_of, ServerKind};
-use super::normalize::{
-    char_column_to_utf16, normalize_completion, normalize_diagnostic, normalize_hover, path_to_uri,
-};
+use super::normalize::{char_column_to_utf16, normalize_completion, normalize_hover, path_to_uri};
 use super::server::{spawn_server, Server};
 use super::types::{LspCompletion, LspDiagnostic, LspHover, LspStatus, Snapshot};
 use super::MAX_SYNC_BYTES;
@@ -253,15 +251,21 @@ impl LspManager {
         let Some(server) = server else {
             return Vec::new();
         };
-        let raw = server
+        /* Convert under the lock from the stored slice:
+         * polling clones nothing. */
+        server
             .diagnostics
             .lock()
             .ok()
-            .and_then(|diagnostics| diagnostics.get(&path_to_uri(path)).cloned())
-            .unwrap_or_default();
-        raw.iter()
-            .filter_map(|diagnostic| normalize_diagnostic(diagnostic, line_text))
-            .collect()
+            .and_then(|diagnostics| {
+                diagnostics.get(&path_to_uri(path)).map(|stored| {
+                    stored
+                        .iter()
+                        .map(|diagnostic| diagnostic.to_diagnostic(line_text))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     pub(super) fn position_request(
