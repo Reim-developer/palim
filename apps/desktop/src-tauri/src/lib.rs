@@ -15,6 +15,7 @@ mod terminal;
 mod webview;
 
 use state::EditorState;
+use tauri::Manager;
 use webview::{evict_network_process, trim_webview};
 
 /// Runs the Palim desktop application.
@@ -89,12 +90,24 @@ pub fn run() {
             commands::lsp::lsp_hover,
             commands::lsp::lsp_definition,
             commands::terminal::terminal_spawn,
+            commands::terminal::terminal_ack,
             commands::terminal::terminal_write,
             commands::terminal::terminal_resize,
             commands::terminal::terminal_close
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Palim");
+        .build(tauri::generate_context!())
+        .expect("failed to build Palim")
+        .run(|app_handle, event| {
+            /* No shell or grandchild outlives the application. */
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                if let Some(state) = app_handle.try_state::<EditorState>() {
+                    state.terminals.close_all_for_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

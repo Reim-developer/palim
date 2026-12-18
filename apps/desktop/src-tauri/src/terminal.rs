@@ -3,23 +3,34 @@
 //! `portable-pty` owns the platform pseudo-terminal (Unix PTY,
 //! Windows `ConPTY`); this module owns the session registry, shell
 //! and working-directory resolution, size and input bounds, and
-//! output delivery. Output crosses a bounded channel, so a
-//! program that produces output faster than the interface
-//! consumes it blocks on the pseudo-terminal instead of growing
-//! an unbounded queue in this process.
+//! output delivery. Input crosses a bounded writer queue and
+//! output crosses a bounded channel plus an acknowledgement
+//! window: the interface acknowledges each output chunk after
+//! the emulator has processed it, so a program that produces
+//! output faster than the interface consumes it blocks on the
+//! pseudo-terminal instead of growing an unbounded queue in
+//! either process. No registry lock is held across blocking
+//! input or output.
 //!
 //! The shell is explicit: a configured program and arguments run
-//! exactly as configured, with no implicit flags. Without a
-//! configuration the default is the user's shell from `SHELL` on
-//! Unix (falling back to `/bin/sh`) and PowerShell on Windows
-//! (falling back to `COMSPEC`, then `cmd.exe`).
+//! exactly as configured, with no implicit flags and no
+//! trimming. Without a configuration the default is the user's
+//! shell from `SHELL` on Unix when it still exists (falling
+//! back to `/bin/sh`) and PowerShell on Windows (falling back
+//! to an existing `COMSPEC`, then `cmd.exe`).
+//!
+//! Closing a session terminates its whole process group on
+//! Unix (`SIGHUP`, then `SIGKILL` after a grace period) and its
+//! job object on Windows, so grandchildren do not outlive the
+//! tab. The same cleanup runs when the application exits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
@@ -38,10 +49,17 @@ pub const MAX_ROWS: u16 = 500;
 pub const MAX_SESSIONS: usize = 16;
 /// Largest single output chunk delivered to the interface.
 pub const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
-/// Output chunks buffered between the reader and delivery. At
-/// most `OUTPUT_QUEUE_CHUNKS * OUTPUT_CHUNK_BYTES` bytes wait in
-/// this process; beyond that the producing program blocks.
+/// Output chunks buffered between the reader and delivery.
 pub const OUTPUT_QUEUE_CHUNKS: usize = 64;
+/// Output chunks sent to the interface before it must
+/// acknowledge processed chunks. At most this many chunks wait
+/// in the emulator queue, far below any queue limit there.
+pub const OUTPUT_WINDOW_CHUNKS: u64 = 8;
+/// Input chunks buffered for the writer thread. A write that
+/// finds the queue full is refused with a plain error; the
+/// interface retries while the session is alive, so a paste to
+/// a program that is not reading never blocks the interface.
+pub const INPUT_QUEUE_CHUNKS: usize = 16;
 /// Largest single input write. The interface chunks larger
 /// pastes; a larger write is refused rather than truncated.
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
@@ -49,10 +67,22 @@ pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 pub const MAX_SHELL_ARGS: usize = 32;
 /// Longest configured shell program or argument accepted.
 pub const MAX_SHELL_TEXT_BYTES: usize = 4_096;
-/// How long exit delivery waits for buffered output to drain
-/// before reporting the exit anyway. A background grandchild
-/// holding the pseudo-terminal open must not hide the exit.
-const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long exit delivery waits, after the process ends, for
+/// output that was already buffered to be read and
+/// acknowledged before reporting the exit. Output arriving
+/// later (a grandchild still writing) is still delivered,
+/// after the exit.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+/// Quiet period required before the exit is reported while a
+/// grandchild holds the pseudo-terminal open.
+const EXIT_IDLE: Duration = Duration::from_millis(100);
+/// Longest exit delivery waits on a grandchild that keeps
+/// writing; the exit is then reported and later output still
+/// follows it.
+const EXIT_MAX_WAIT: Duration = Duration::from_secs(2);
+/// Grace between `SIGHUP` and `SIGKILL` for a process group.
+#[cfg(unix)]
+const TERMINATE_GRACE: Duration = Duration::from_millis(300);
 
 /// Clamps a requested terminal size into the supported range.
 /// Zero and oversized requests clamp instead of failing, so a
@@ -63,16 +93,6 @@ pub fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
         cols.clamp(MIN_COLS, MAX_COLS),
         rows.clamp(MIN_ROWS, MAX_ROWS),
     )
-}
-
-/// Splits `data` into chunks of at most `max` bytes. A `max` of
-/// zero yields no chunks rather than looping forever.
-#[must_use]
-pub fn split_chunks(data: &[u8], max: usize) -> Vec<&[u8]> {
-    if max == 0 {
-        return Vec::new();
-    }
-    data.chunks(max).collect()
 }
 
 /// A resolved shell program, its arguments, and the short label
@@ -123,18 +143,28 @@ pub fn default_shell(
     comspec_env: Option<&str>,
     on_path: impl Fn(&str) -> bool,
 ) -> ShellSpec {
+    /* An environment value that no longer names an existing
+     * program is stale, not a configuration: fall back instead
+     * of failing every terminal until the environment is fixed.
+     * A configured shell is explicit and never falls back. */
+    let existing = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|program| !program.is_empty() && on_path(program))
+            .map(str::to_owned)
+    };
     let program = if windows {
         if on_path("pwsh.exe") {
             "pwsh.exe".to_owned()
         } else if on_path("powershell.exe") {
             "powershell.exe".to_owned()
-        } else if let Some(comspec) = comspec_env.filter(|value| !value.trim().is_empty()) {
-            comspec.trim().to_owned()
+        } else if let Some(comspec) = existing(comspec_env) {
+            comspec
         } else {
             "cmd.exe".to_owned()
         }
-    } else if let Some(shell) = shell_env.filter(|value| !value.trim().is_empty()) {
-        shell.trim().to_owned()
+    } else if let Some(shell) = existing(shell_env) {
+        shell
     } else {
         "/bin/sh".to_owned()
     };
@@ -147,6 +177,10 @@ pub fn default_shell(
 }
 
 fn on_path(program: &str) -> bool {
+    let candidate = PathBuf::from(program);
+    if candidate.is_absolute() || program.contains('/') || program.contains('\\') {
+        return candidate.is_file();
+    }
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
@@ -154,10 +188,12 @@ fn on_path(program: &str) -> bool {
 }
 
 /// Resolves the shell to run. A configured program (the
-/// `terminal.shell` setting) runs with exactly the configured
-/// arguments; an empty or absent program selects the platform
-/// default and the configured arguments still apply, so
-/// `terminal.args` alone can request a login shell.
+/// `terminal.shell` setting) runs exactly as written, with
+/// exactly the configured arguments; surrounding whitespace is
+/// an error, never trimmed away. An empty or absent program
+/// selects the platform default and the configured arguments
+/// still apply, so `terminal.args` alone can request a login
+/// shell.
 pub fn resolve_shell(
     configured_program: Option<&str>,
     configured_args: &[String],
@@ -170,12 +206,15 @@ pub fn resolve_shell(
     for arg in configured_args {
         validate_shell_text("shell argument", arg)?;
     }
-    let configured = configured_program
-        .map(str::trim)
-        .filter(|program| !program.is_empty());
+    let configured = configured_program.filter(|program| !program.is_empty());
     let mut spec = match configured {
         Some(program) => {
             validate_shell_text("shell", program)?;
+            if program.trim() != program {
+                return Err(
+                    "terminal shell must not have leading or trailing whitespace".to_owned(),
+                );
+            }
             ShellSpec {
                 program: program.to_owned(),
                 args: Vec::new(),
@@ -202,7 +241,7 @@ pub fn resolve_cwd(
     home: Option<PathBuf>,
     current: PathBuf,
 ) -> Result<PathBuf, String> {
-    if let Some(requested) = requested.map(str::trim).filter(|path| !path.is_empty()) {
+    if let Some(requested) = requested.filter(|path| !path.is_empty()) {
         let path = PathBuf::from(requested);
         if !path.is_dir() {
             return Err(format!("terminal folder does not exist: {requested}"));
@@ -240,38 +279,168 @@ pub struct SessionInfo {
     pub cwd: String,
 }
 
-/// One asynchronous session event, delivered in output order.
+/// How a session process ended. `code` is `None` and `signal`
+/// names the signal when the process died by signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitInfo {
+    pub code: Option<u32>,
+    pub signal: Option<String>,
+}
+
+/// One asynchronous session event. Output chunks carry a
+/// sequence number starting at 1; the interface acknowledges a
+/// chunk with [`TerminalManager::acknowledge`] after the
+/// emulator has processed it, and at most
+/// [`OUTPUT_WINDOW_CHUNKS`] unacknowledged chunks are sent.
 /// `Exit` follows the output that was buffered when the process
 /// ended; output arriving after `Exit` (a grandchild still
 /// writing) is still delivered and must still be shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
-    Output { id: u64, data: Vec<u8> },
-    Exit { id: u64, code: Option<u32> },
+    Output { id: u64, seq: u64, data: Vec<u8> },
+    Exit { id: u64, exit: ExitInfo },
 }
 
 /// Receives session events on delivery threads.
 pub type EventSink = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
 
-/// Whether a session process is still running. The exit code
-/// is `None` when the process died by signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExitState {
-    Running,
-    Exited(Option<u32>),
+/// State shared between the registry and a session's threads.
+/// Acknowledgements and cancellation are atomics so neither
+/// side ever waits on the registry lock.
+struct SessionShared {
+    acknowledged_seq: AtomicU64,
+    cancelled: AtomicBool,
+    exit: Mutex<Option<ExitInfo>>,
+}
+
+impl SessionShared {
+    const fn new() -> Self {
+        Self {
+            acknowledged_seq: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            exit: Mutex::new(None),
+        }
+    }
+
+    fn exited(&self) -> bool {
+        self.exit.lock().is_ok_and(|exit| exit.is_some())
+    }
+}
+
+/// A Windows job object holding the session process tree.
+/// `KILL_ON_JOB_CLOSE` also covers application exit: when this
+/// process dies, the operating system closes the handle and
+/// terminates every process in the job.
+#[cfg(windows)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle may be used from any thread; the wrapper
+// owns it exclusively and closes it exactly once on drop.
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+#[cfg(windows)]
+unsafe impl Sync for JobHandle {}
+
+#[cfg(windows)]
+impl JobHandle {
+    fn assign(process: std::os::windows::io::RawHandle) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // SAFETY: every handle is checked before use, the limit
+        // structure is fully initialized, and a failed step
+        // closes the job handle before returning.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let length = u32::try_from(std::mem::size_of_val(&limits)).ok()?;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                length,
+            ) == 0
+            {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, process.cast()) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: the handle is owned by this wrapper and stays
+        // open for the duration of the call.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this wrapper and is
+        // closed exactly once, here.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 struct Session {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    exit_state: ExitState,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    input: SyncSender<Vec<u8>>,
+    shared: Arc<SessionShared>,
+    #[cfg(unix)]
+    pid: Option<u32>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
 }
 
 #[derive(Default)]
 struct Registry {
     sessions: BTreeMap<u64, Session>,
+    /// Slots reserved by spawns in progress. The cap counts
+    /// sessions plus reservations, so concurrent spawns cannot
+    /// race past it.
+    reservations: usize,
     next_id: u64,
+}
+
+/// Releases a spawn reservation unless it was converted into a
+/// session, so every failure path frees the slot.
+struct ReservationGuard {
+    registry: Arc<Mutex<Registry>>,
+    armed: bool,
+}
+
+impl ReservationGuard {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut registry) = self.registry.lock() {
+                registry.reservations = registry.reservations.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// Every live and exited-but-unclosed terminal session. Ids are
@@ -282,26 +451,32 @@ pub struct TerminalManager {
     registry: Arc<Mutex<Registry>>,
 }
 
+enum ReaderEvent {
+    Chunk(Vec<u8>),
+    End,
+}
+
 /// Streams one session's output to `sink` and reports its exit.
 ///
-/// Reader -> bounded channel -> delivery. The reader blocks when
-/// the channel is full, which fills the pseudo-terminal buffer
-/// and blocks the producing program: backpressure instead of an
-/// unbounded queue.
+/// Reader -> bounded channel -> delivery -> interface, with an
+/// acknowledgement window on the last hop. The reader blocks
+/// when the channel is full and delivery blocks when the window
+/// is unacknowledged; both fill the pseudo-terminal buffer and
+/// block the producing program: backpressure instead of an
+/// unbounded queue in either process. The exit is reported
+/// only after buffered output has been delivered and
+/// acknowledged; output a grandchild writes afterwards is
+/// still delivered, after the exit.
 fn stream_session(
     id: u64,
     reader: Box<dyn Read + Send>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
-    registry: Arc<Mutex<Registry>>,
+    shared: Arc<SessionShared>,
     sink: EventSink,
 ) {
-    // Reader -> bounded channel -> delivery. The reader blocks
-    // when the channel is full, which fills the pseudo-terminal
-    // buffer and blocks the producing program: backpressure
-    // instead of an unbounded queue.
-    let (chunk_sender, chunk_receiver): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) =
+    let (chunk_sender, chunk_receiver): (SyncSender<ReaderEvent>, Receiver<ReaderEvent>) =
         sync_channel(OUTPUT_QUEUE_CHUNKS);
-    let (drained_sender, drained_receiver) = sync_channel::<()>(1);
+    let (exit_sender, exit_receiver) = channel::<ExitInfo>();
 
     std::thread::spawn(move || {
         let mut reader = reader;
@@ -310,43 +485,268 @@ fn stream_session(
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    for chunk in split_chunks(&buffer[..count], OUTPUT_CHUNK_BYTES) {
-                        if chunk_sender.send(chunk.to_vec()).is_err() {
-                            return;
-                        }
+                    if chunk_sender
+                        .send(ReaderEvent::Chunk(buffer[..count].to_vec()))
+                        .is_err()
+                    {
+                        return;
                     }
                 }
             }
         }
+        let _ = chunk_sender.send(ReaderEvent::End);
     });
 
-    let output_sink = Arc::clone(&sink);
+    let waiter_shared = Arc::clone(&shared);
     std::thread::spawn(move || {
-        while let Ok(data) = chunk_receiver.recv() {
-            output_sink(TerminalEvent::Output { id, data });
+        let exit = child.wait().map_or(
+            ExitInfo {
+                code: None,
+                signal: None,
+            },
+            |status| {
+                status.signal().map_or_else(
+                    || ExitInfo {
+                        code: Some(status.exit_code()),
+                        signal: None,
+                    },
+                    |signal| ExitInfo {
+                        code: None,
+                        signal: Some(signal.to_owned()),
+                    },
+                )
+            },
+        );
+        if let Ok(mut slot) = waiter_shared.exit.lock() {
+            *slot = Some(exit.clone());
         }
-        let _ = drained_sender.send(());
+        let _ = exit_sender.send(exit);
     });
 
     std::thread::spawn(move || {
-        let code = child.wait().ok().and_then(|status| {
-            if status.signal().is_some() {
-                None
-            } else {
-                Some(status.exit_code())
+        deliver_session(id, &chunk_receiver, &exit_receiver, &shared, &sink);
+    });
+}
+
+/// Delivery half of [`stream_session`]: sends output within
+/// the acknowledgement window and reports the exit after
+/// buffered output, as documented there.
+fn deliver_session(
+    id: u64,
+    chunk_receiver: &Receiver<ReaderEvent>,
+    exit_receiver: &Receiver<ExitInfo>,
+    shared: &Arc<SessionShared>,
+    sink: &EventSink,
+) {
+    let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut next_seq: u64 = 1;
+    let mut sent_seq: u64 = 0;
+    let mut reader_ended = false;
+    let mut exit: Option<ExitInfo> = None;
+    let mut exit_at: Option<Instant> = None;
+    let mut exit_sent = false;
+    let mut last_chunk_at = Instant::now();
+    loop {
+        if shared.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut progressed = false;
+        if exit.is_none() {
+            match exit_receiver.try_recv() {
+                Ok(info) => {
+                    exit = Some(info);
+                    exit_at = Some(Instant::now());
+                    progressed = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    exit = Some(ExitInfo {
+                        code: None,
+                        signal: None,
+                    });
+                    exit_at = Some(Instant::now());
+                }
+                Err(TryRecvError::Empty) => {}
             }
+        }
+        let acknowledged = shared
+            .acknowledged_seq
+            .load(Ordering::Acquire)
+            .min(sent_seq);
+        let unacknowledged = sent_seq - acknowledged;
+        /* Pull from the reader only while the window has
+         * room, so pending output here stays bounded by the
+         * window and the rest waits in the bounded channel
+         * and the pseudo-terminal buffer. */
+        while !reader_ended && (pending.len() as u64) + unacknowledged < OUTPUT_WINDOW_CHUNKS {
+            match chunk_receiver.try_recv() {
+                Ok(ReaderEvent::Chunk(data)) => {
+                    pending.push_back(data);
+                    last_chunk_at = Instant::now();
+                    progressed = true;
+                }
+                Ok(ReaderEvent::End) | Err(TryRecvError::Disconnected) => {
+                    reader_ended = true;
+                    progressed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        let mut unacknowledged_now = unacknowledged;
+        while unacknowledged_now < OUTPUT_WINDOW_CHUNKS {
+            let Some(data) = pending.pop_front() else {
+                break;
+            };
+            let seq = next_seq;
+            next_seq += 1;
+            sent_seq = seq;
+            unacknowledged_now += 1;
+            progressed = true;
+            sink(TerminalEvent::Output { id, seq, data });
+        }
+        let drained = pending.is_empty() && unacknowledged_now == 0;
+        if !exit_sent && drained {
+            if let (Some(info), Some(since)) = (&exit, exit_at) {
+                let now = Instant::now();
+                let grace_done = now >= since + EXIT_GRACE && now >= last_chunk_at + EXIT_IDLE;
+                let waited_long_enough = now >= since + EXIT_MAX_WAIT;
+                if reader_ended || grace_done || waited_long_enough {
+                    sink(TerminalEvent::Exit {
+                        id,
+                        exit: info.clone(),
+                    });
+                    exit_sent = true;
+                    progressed = true;
+                }
+            }
+        }
+        if exit_sent && reader_ended && drained {
+            return;
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Owns the pseudo-terminal writer on its own thread. Writes
+/// may block while the program is not reading; that block
+/// holds no lock and stalls only this session's input queue.
+fn spawn_writer(mut writer: Box<dyn Write + Send>) -> SyncSender<Vec<u8>> {
+    let (sender, receiver): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) =
+        sync_channel(INPUT_QUEUE_CHUNKS);
+    std::thread::spawn(move || {
+        while let Ok(data) = receiver.recv() {
+            if writer
+                .write_all(&data)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    sender
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: i32) {
+    // The child is a session leader (portable-pty calls
+    // setsid), so its process group id is its pid and a
+    // negative pid signals that group. A group that no longer
+    // exists is not an error.
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: kill with a negative pid targets a process
+        // group; an absent group only yields ESRCH.
+        unsafe {
+            libc::kill(-pid, signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: i32, signal: i32) {
+    // SAFETY: an absent process only yields ESRCH.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+/// Every process in the session led by `leader`. Job control
+/// puts each shell job in its own process group, so the
+/// leader's group alone does not cover grandchildren; the
+/// session does. Linux reads `/proc`; other Unix platforms
+/// fall back to the leader, whose group is signalled too.
+#[cfg(target_os = "linux")]
+fn session_pids(leader: u32) -> Vec<i32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        /* Fields after the parenthesized command name: state,
+         * ppid, pgrp, session. The command name may contain
+         * spaces and parentheses, so split after the last one. */
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields
+            .get(3)
+            .and_then(|session| session.parse::<u32>().ok())
+            == Some(leader)
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_pids(leader: u32) -> Vec<i32> {
+    i32::try_from(leader).into_iter().collect()
+}
+
+/// Signals the leader's group and every process in its
+/// session, grandchildren in their own job groups included.
+#[cfg(unix)]
+fn signal_session(leader: u32, signal: i32) {
+    signal_process_group(leader, signal);
+    for pid in session_pids(leader) {
+        signal_pid(pid, signal);
+    }
+}
+
+/// Terminates a removed session's process tree. The shell may
+/// already have exited while a grandchild still runs in its
+/// session or job; closing the tab ends the grandchild too.
+fn terminate_session(session: &Session) {
+    session.shared.cancelled.store(true, Ordering::Release);
+    #[cfg(windows)]
+    if let Some(job) = &session.job {
+        job.terminate();
+    }
+    #[cfg(unix)]
+    if let Some(pid) = session.pid {
+        signal_session(pid, libc::SIGHUP);
+        std::thread::spawn(move || {
+            std::thread::sleep(TERMINATE_GRACE);
+            /* Rescan: processes started during the grace period
+             * are in the same session and end too. */
+            signal_session(pid, libc::SIGKILL);
         });
-        // Let buffered output land before the exit is reported,
-        // but never wait long on a grandchild holding the
-        // pseudo-terminal open.
-        let _ = drained_receiver.recv_timeout(EXIT_DRAIN_TIMEOUT);
-        if let Ok(mut registry) = registry.lock() {
-            if let Some(session) = registry.sessions.get_mut(&id) {
-                session.exit_state = ExitState::Exited(code);
-            }
-        }
-        sink(TerminalEvent::Exit { id, code });
-    });
+        return;
+    }
+    if let Ok(mut killer) = session.killer.lock() {
+        let _ = killer.kill();
+    }
 }
 
 impl TerminalManager {
@@ -358,19 +758,29 @@ impl TerminalManager {
 
     /// Starts a session and streams its output to `sink`.
     pub fn spawn(&self, request: &SpawnRequest, sink: EventSink) -> Result<SessionInfo, String> {
-        let spec = resolve_shell(request.shell.as_deref(), &request.args)?;
-        let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let cwd = resolve_cwd(request.cwd.as_deref(), home_directory(), current)?;
-        let (cols, rows) = clamp_size(request.cols, request.rows);
-
-        {
-            let registry = self.lock()?;
-            if registry.sessions.len() >= MAX_SESSIONS {
+        /* Reserve the slot before any work that can block or
+         * fail, so concurrent spawns cannot race past the cap
+         * and every failure path releases the reservation. */
+        let mut reservation = {
+            let mut registry = self.lock()?;
+            if registry.sessions.len() + registry.reservations >= MAX_SESSIONS {
                 return Err(format!(
                     "at most {MAX_SESSIONS} terminals can be open; close one first"
                 ));
             }
-        }
+            registry.reservations += 1;
+            let guard = ReservationGuard {
+                registry: Arc::clone(&self.registry),
+                armed: true,
+            };
+            drop(registry);
+            guard
+        };
+
+        let spec = resolve_shell(request.shell.as_deref(), &request.args)?;
+        let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = resolve_cwd(request.cwd.as_deref(), home_directory(), current)?;
+        let (cols, rows) = clamp_size(request.cols, request.rows);
 
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -395,18 +805,47 @@ impl TerminalManager {
         // would delay end-of-file on the master forever.
         drop(pair.slave);
 
-        let reader = pair
+        #[cfg(unix)]
+        let pid = child.process_id();
+        #[cfg(windows)]
+        let job = child.as_raw_handle().and_then(JobHandle::assign);
+
+        let setup = pair
             .master
             .try_clone_reader()
-            .map_err(|_| "could not read from the terminal".to_owned())?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|_| "could not write to the terminal".to_owned())?;
+            .and_then(|reader| pair.master.take_writer().map(|writer| (reader, writer)));
+        let Ok((reader, writer)) = setup else {
+            let mut killer = child.clone_killer();
+            let _ = killer.kill();
+            return Err("could not open the terminal".to_owned());
+        };
         let killer = child.clone_killer();
+        let shared = Arc::new(SessionShared::new());
+        let session = Session {
+            master: Arc::new(Mutex::new(pair.master)),
+            input: spawn_writer(writer),
+            shared: Arc::clone(&shared),
+            #[cfg(unix)]
+            pid,
+            killer: Mutex::new(killer),
+            #[cfg(windows)]
+            job,
+        };
 
         let info = {
             let mut registry = self.lock()?;
+            /* Recheck under the lock: the reservation makes this
+             * unreachable, and the session is refused rather
+             * than exceeding the cap if it ever happens. */
+            if registry.sessions.len() >= MAX_SESSIONS {
+                drop(registry);
+                terminate_session(&session);
+                return Err(format!(
+                    "at most {MAX_SESSIONS} terminals can be open; close one first"
+                ));
+            }
+            registry.reservations = registry.reservations.saturating_sub(1);
+            reservation.disarm();
             registry.next_id += 1;
             let id = registry.next_id;
             let info = SessionInfo {
@@ -414,73 +853,93 @@ impl TerminalManager {
                 label: spec.label.clone(),
                 cwd: cwd.display().to_string(),
             };
-            registry.sessions.insert(
-                id,
-                Session {
-                    master: pair.master,
-                    writer,
-                    killer,
-                    exit_state: ExitState::Running,
-                },
-            );
+            registry.sessions.insert(id, session);
             info
         };
-        stream_session(info.id, reader, child, Arc::clone(&self.registry), sink);
+        stream_session(info.id, reader, child, shared, sink);
         Ok(info)
     }
 
-    /// Writes input to a running session. Writing to an exited
-    /// or unknown session is an error, never a silent drop.
+    /// Queues input for a running session. The write itself
+    /// happens on the session's writer thread; this call never
+    /// blocks on the pseudo-terminal and never holds the
+    /// registry lock across input. A full queue is a plain
+    /// error the caller may retry. Writing to an exited or
+    /// unknown session is an error, never a silent drop.
     pub fn write(&self, id: u64, data: &str) -> Result<(), String> {
         if data.len() > MAX_INPUT_BYTES {
             return Err("terminal input is too large".to_owned());
         }
-        let mut registry = self.lock()?;
-        let session = registry
-            .sessions
-            .get_mut(&id)
-            .ok_or_else(|| "terminal session is not open".to_owned())?;
-        if matches!(session.exit_state, ExitState::Exited(_)) {
+        let (input, shared) = {
+            let registry = self.lock()?;
+            let session = registry
+                .sessions
+                .get(&id)
+                .ok_or_else(|| "terminal session is not open".to_owned())?;
+            let handles = (session.input.clone(), Arc::clone(&session.shared));
+            drop(registry);
+            handles
+        };
+        if shared.exited() {
             return Err("terminal has exited".to_owned());
         }
-        let result = session
-            .writer
-            .write_all(data.as_bytes())
-            .and_then(|()| session.writer.flush())
-            .map_err(|_| "could not write to the terminal".to_owned());
-        drop(registry);
-        result
+        match input.try_send(data.as_bytes().to_vec()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("terminal input queue is full".to_owned()),
+            Err(TrySendError::Disconnected(_)) => Err("could not write to the terminal".to_owned()),
+        }
     }
 
     /// Resizes a session, clamping the requested size. Resizing
     /// an exited session is a no-op so panel layout after exit
-    /// never errors; an unknown session is an error.
+    /// never errors; an unknown session is an error. The
+    /// registry lock is released before the resize.
     pub fn resize(&self, id: u64, cols: u16, rows: u16) -> Result<(), String> {
         let (cols, rows) = clamp_size(cols, rows);
-        let registry = self.lock()?;
-        let session = registry
-            .sessions
-            .get(&id)
-            .ok_or_else(|| "terminal session is not open".to_owned())?;
-        if matches!(session.exit_state, ExitState::Exited(_)) {
+        let (master, shared) = {
+            let registry = self.lock()?;
+            let session = registry
+                .sessions
+                .get(&id)
+                .ok_or_else(|| "terminal session is not open".to_owned())?;
+            let handles = (Arc::clone(&session.master), Arc::clone(&session.shared));
+            drop(registry);
+            handles
+        };
+        if shared.exited() {
             return Ok(());
         }
-        let result = session
-            .master
+        let master = master
+            .lock()
+            .map_err(|_| "terminal state is unavailable".to_owned())?;
+        master
             .resize(PtySize {
                 rows,
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|_| "could not resize the terminal".to_owned());
-        drop(registry);
-        result
+            .map_err(|_| "could not resize the terminal".to_owned())
     }
 
-    /// Closes a session, killing its process when still running.
-    /// Closing an unknown session, including closing twice, is
-    /// an error.
+    /// Acknowledges output chunks up to `seq` as processed by
+    /// the interface, opening the delivery window. An
+    /// acknowledgement for a closed session is a no-op: it
+    /// races legitimately with closing the tab.
+    pub fn acknowledge(&self, id: u64, seq: u64) {
+        if let Ok(registry) = self.registry.lock() {
+            if let Some(session) = registry.sessions.get(&id) {
+                session
+                    .shared
+                    .acknowledged_seq
+                    .fetch_max(seq, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Closes a session, terminating its process group or job
+    /// when anything still runs in it. Closing an unknown
+    /// session, including closing twice, is an error.
     pub fn close(&self, id: u64) -> Result<(), String> {
         let session = {
             let mut registry = self.lock()?;
@@ -489,15 +948,73 @@ impl TerminalManager {
                 .remove(&id)
                 .ok_or_else(|| "terminal session is not open".to_owned())?
         };
-        let mut session = session;
-        if matches!(session.exit_state, ExitState::Running) {
-            let _ = session.killer.kill();
-        }
-        // Dropping the master and writer closes the
-        // pseudo-terminal; the reader then ends and the waiter
-        // reports an exit the interface ignores for a closed id.
+        terminate_session(&session);
+        // Dropping the master and the input sender closes the
+        // pseudo-terminal; the reader then ends and delivery
+        // stops at the cancellation flag.
         drop(session);
         Ok(())
+    }
+
+    /// Closes every session. Used when the application exits so
+    /// no shell or grandchild outlives it.
+    pub fn close_all(&self) {
+        let sessions: Vec<Session> = self.registry.lock().map_or_else(
+            |_| Vec::new(),
+            |mut registry| {
+                std::mem::take(&mut registry.sessions)
+                    .into_values()
+                    .collect()
+            },
+        );
+        for session in &sessions {
+            terminate_session(session);
+        }
+        drop(sessions);
+    }
+
+    /// Closes every session and waits briefly for process
+    /// groups that ignore `SIGHUP`, for application exit where
+    /// detached escalation threads would die with the process.
+    pub fn close_all_for_exit(&self) {
+        let sessions: Vec<Session> = self.registry.lock().map_or_else(
+            |_| Vec::new(),
+            |mut registry| {
+                std::mem::take(&mut registry.sessions)
+                    .into_values()
+                    .collect()
+            },
+        );
+        if sessions.is_empty() {
+            return;
+        }
+        for session in &sessions {
+            session.shared.cancelled.store(true, Ordering::Release);
+            #[cfg(windows)]
+            if let Some(job) = &session.job {
+                job.terminate();
+            }
+            #[cfg(unix)]
+            if let Some(pid) = session.pid {
+                signal_session(pid, libc::SIGHUP);
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::thread::sleep(TERMINATE_GRACE);
+            for session in &sessions {
+                if let Some(pid) = session.pid {
+                    signal_session(pid, libc::SIGKILL);
+                }
+            }
+        }
+        drop(sessions);
+    }
+}
+
+impl Drop for TerminalManager {
+    fn drop(&mut self) {
+        self.close_all();
     }
 }
 
@@ -515,23 +1032,69 @@ mod tests {
         (sink, receiver)
     }
 
-    fn wait_for_exit(receiver: &Receiver<TerminalEvent>, id: u64) -> (String, Option<u32>) {
+    fn wait_for_exit(
+        manager: &TerminalManager,
+        receiver: &Receiver<TerminalEvent>,
+        id: u64,
+    ) -> (String, ExitInfo) {
         let mut output = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for exit");
             match receiver.recv_timeout(remaining) {
-                Ok(TerminalEvent::Output { id: event_id, data }) if event_id == id => {
+                Ok(TerminalEvent::Output {
+                    id: event_id,
+                    seq,
+                    data,
+                }) if event_id == id => {
+                    manager.acknowledge(id, seq);
                     output.extend_from_slice(&data);
                 }
-                Ok(TerminalEvent::Exit { id: event_id, code }) if event_id == id => {
-                    return (String::from_utf8_lossy(&output).into_owned(), code);
+                Ok(TerminalEvent::Exit { id: event_id, exit }) if event_id == id => {
+                    return (String::from_utf8_lossy(&output).into_owned(), exit);
+                }
+                Ok(TerminalEvent::Output {
+                    id: event_id, seq, ..
+                }) => {
+                    manager.acknowledge(event_id, seq);
                 }
                 Ok(_) => {}
                 Err(error) => panic!("event channel failed: {error}"),
             }
         }
+    }
+
+    fn wait_for_output(
+        manager: &TerminalManager,
+        receiver: &Receiver<TerminalEvent>,
+        id: u64,
+        needle: &str,
+    ) -> String {
+        let mut output = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !output.contains(needle) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {needle}: {output}"
+            );
+            match receiver.recv_timeout(remaining) {
+                Ok(TerminalEvent::Output {
+                    id: event_id,
+                    seq,
+                    data,
+                }) => {
+                    manager.acknowledge(event_id, seq);
+                    if event_id == id {
+                        output.push_str(&String::from_utf8_lossy(&data));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
+        output
     }
 
     fn sh_request(cwd: &Path) -> SpawnRequest {
@@ -552,17 +1115,6 @@ mod tests {
     }
 
     #[test]
-    fn chunks_are_bounded_and_lossless() {
-        let data = vec![b'x'; OUTPUT_CHUNK_BYTES * 3 + 5];
-        let chunks = split_chunks(&data, OUTPUT_CHUNK_BYTES);
-        assert_eq!(chunks.len(), 4);
-        assert!(chunks.iter().all(|chunk| chunk.len() <= OUTPUT_CHUNK_BYTES));
-        assert_eq!(chunks.concat(), data);
-        assert_eq!(split_chunks(&data, 0).len(), 0);
-        assert_eq!(split_chunks(&[], 16).len(), 0);
-    }
-
-    #[test]
     fn shell_label_strips_directories_and_exe() {
         assert_eq!(shell_label("/bin/zsh"), "zsh");
         assert_eq!(shell_label("C:\\Windows\\powershell.exe"), "powershell");
@@ -572,25 +1124,37 @@ mod tests {
 
     #[test]
     fn default_shell_follows_platform_order() {
-        let unix = default_shell(false, Some("/usr/bin/fish"), None, |_| false);
+        let unix = default_shell(false, Some("/usr/bin/fish"), None, |name| {
+            name == "/usr/bin/fish"
+        });
         assert_eq!(unix.program, "/usr/bin/fish");
         let unix_fallback = default_shell(false, Some("  "), None, |_| false);
         assert_eq!(unix_fallback.program, "/bin/sh");
+        /* A stale SHELL that no longer exists falls back. */
+        let stale = default_shell(false, Some("/gone/fish"), None, |_| false);
+        assert_eq!(stale.program, "/bin/sh");
         let windows = default_shell(true, None, Some("C:\\cmd.exe"), |name| {
             name == "powershell.exe"
         });
         assert_eq!(windows.program, "powershell.exe");
-        let windows_comspec = default_shell(true, None, Some("C:\\cmd.exe"), |_| false);
+        let windows_comspec = default_shell(true, None, Some("C:\\cmd.exe"), |name| {
+            name == "C:\\cmd.exe"
+        });
         assert_eq!(windows_comspec.program, "C:\\cmd.exe");
+        let stale_comspec = default_shell(true, None, Some("C:\\gone.exe"), |_| false);
+        assert_eq!(stale_comspec.program, "cmd.exe");
         let windows_fallback = default_shell(true, None, None, |_| false);
         assert_eq!(windows_fallback.program, "cmd.exe");
     }
 
     #[test]
     fn configured_shell_and_args_are_exact_and_validated() {
-        let spec = resolve_shell(Some(" /bin/bash "), &["-l".to_owned()]).unwrap();
+        let spec = resolve_shell(Some("/bin/bash"), &[" -l ".to_owned()]).unwrap();
         assert_eq!(spec.program, "/bin/bash");
-        assert_eq!(spec.args, vec!["-l".to_owned()]);
+        /* Arguments are exact, spaces included. */
+        assert_eq!(spec.args, vec![" -l ".to_owned()]);
+        /* The program is never trimmed silently. */
+        assert!(resolve_shell(Some(" /bin/bash "), &[]).is_err());
         assert!(resolve_shell(Some("/bin/sh\0"), &[]).is_err());
         let many = vec!["x".to_owned(); MAX_SHELL_ARGS + 1];
         assert!(resolve_shell(Some("/bin/sh"), &many).is_err());
@@ -609,9 +1173,11 @@ mod tests {
             home
         );
         assert_eq!(
-            resolve_cwd(Some("  "), None, PathBuf::from("/tmp")).unwrap(),
+            resolve_cwd(Some(""), None, PathBuf::from("/tmp")).unwrap(),
             PathBuf::from("/tmp")
         );
+        /* A whitespace folder name is exact, not trimmed away. */
+        assert!(resolve_cwd(Some("  "), None, PathBuf::from("/tmp")).is_err());
     }
 
     #[cfg(unix)]
@@ -627,9 +1193,10 @@ mod tests {
             .write(info.id, "printf 'palim-terminal-ok\\n'\n")
             .unwrap();
         manager.write(info.id, "exit 3\n").unwrap();
-        let (output, code) = wait_for_exit(&receiver, info.id);
+        let (output, exit) = wait_for_exit(&manager, &receiver, info.id);
         assert!(output.contains("palim-terminal-ok"), "output: {output}");
-        assert_eq!(code, Some(3));
+        assert_eq!(exit.code, Some(3));
+        assert_eq!(exit.signal, None);
         // Writing after exit and resizing after exit are defined:
         // write errors, resize is a no-op.
         assert!(manager.write(info.id, "echo late\n").is_err());
@@ -653,8 +1220,8 @@ mod tests {
         let info = manager.spawn(&sh_request(&directory), sink).unwrap();
         manager.write(info.id, "pwd\n").unwrap();
         manager.write(info.id, "exit\n").unwrap();
-        let (output, code) = wait_for_exit(&receiver, info.id);
-        assert_eq!(code, Some(0));
+        let (output, exit) = wait_for_exit(&manager, &receiver, info.id);
+        assert_eq!(exit.code, Some(0));
         let expected = directory.canonicalize().unwrap().display().to_string();
         assert!(output.contains(&expected), "output: {output}");
         manager.close(info.id).unwrap();
@@ -686,7 +1253,11 @@ mod tests {
             .unwrap();
         manager.write(info.id, "sleep 60\n").unwrap();
         manager.close(info.id).unwrap();
-        let (_output, _code) = wait_for_exit(&receiver, info.id);
+        /* The session is gone at once; delivery is cancelled
+         * rather than reporting an exit to a closed tab. */
+        assert!(manager.write(info.id, "echo late\n").is_err());
+        assert!(manager.close(info.id).is_err());
+        let _ = receiver;
     }
 
     #[cfg(unix)]
@@ -715,7 +1286,8 @@ mod tests {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "timed out in burst");
             match receiver.recv_timeout(remaining) {
-                Ok(TerminalEvent::Output { id, data }) if id == info.id => {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    manager.acknowledge(id, seq);
                     assert!(data.len() <= OUTPUT_CHUNK_BYTES);
                     total += data.len();
                     chunks += 1;
@@ -744,6 +1316,277 @@ mod tests {
             .unwrap();
         let huge = "x".repeat(MAX_INPUT_BYTES + 1);
         assert!(manager.write(info.id, &huge).is_err());
+        manager.close(info.id).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn signal_exit_names_the_signal() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(info.id, "exec /bin/sh -c 'kill -TERM $$'\n")
+            .unwrap();
+        let (_output, exit) = wait_for_exit(&manager, &receiver, info.id);
+        assert_eq!(exit.code, None);
+        assert!(exit.signal.is_some(), "exit: {exit:?}");
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_to_a_non_reading_program_stays_responsive() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), Arc::clone(&sink))
+            .unwrap();
+        manager
+            .write(info.id, "stty raw -echo\nsleep 60\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        /* Paste far more than the pseudo-terminal and the
+         * bounded writer queue can hold. Every call returns;
+         * the queue eventually refuses plainly instead of
+         * blocking the caller or growing without bound. */
+        let chunk = "x".repeat(MAX_INPUT_BYTES);
+        let started = std::time::Instant::now();
+        let mut refused = false;
+        for _ in 0..64 {
+            match manager.write(info.id, &chunk) {
+                Ok(()) => {}
+                Err(error) => {
+                    assert!(error.contains("queue is full"), "error: {error}");
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused, "writer queue never filled");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "paste blocked for {:?}",
+            started.elapsed()
+        );
+        /* Resize, spawn, and close all stay responsive while
+         * the writer thread is blocked on the full terminal. */
+        manager.resize(info.id, 100, 40).unwrap();
+        let second = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(second.id, "printf 'second-ok\\n'\nexit\n")
+            .unwrap();
+        let (output, _exit) = wait_for_exit(&manager, &receiver, second.id);
+        assert!(output.contains("second-ok"), "output: {output}");
+        manager.close(second.id).unwrap();
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unacknowledged_output_pauses_and_exit_follows_it() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(
+                info.id,
+                "head -c 262144 /dev/zero | tr '\\0' 'y'; printf '\\nslow-done\\n'\nexit 9\n",
+            )
+            .unwrap();
+        /* Receive exactly one window without acknowledging:
+         * delivery must pause there, with no further chunk and
+         * no exit overtaking the buffered output. */
+        let mut window_chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+        while (window_chunks.len() as u64) < OUTPUT_WINDOW_CHUNKS {
+            match receiver.recv_timeout(Duration::from_secs(15)) {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    window_chunks.push((seq, data));
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(300)).is_err(),
+            "delivery continued past the unacknowledged window"
+        );
+        /* Acknowledge and drain: every byte arrives, and the
+         * exit follows the final output. */
+        let mut total: usize = window_chunks.iter().map(|(_, data)| data.len()).sum();
+        let mut saw_done = false;
+        for (seq, data) in &window_chunks {
+            manager.acknowledge(info.id, *seq);
+            if String::from_utf8_lossy(data).contains("slow-done") {
+                saw_done = true;
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out draining slow output");
+            match receiver.recv_timeout(remaining) {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    manager.acknowledge(id, seq);
+                    total += data.len();
+                    if String::from_utf8_lossy(&data).contains("slow-done") {
+                        saw_done = true;
+                    }
+                }
+                Ok(TerminalEvent::Exit { id, exit }) if id == info.id => {
+                    assert!(saw_done, "exit overtook buffered output");
+                    assert_eq!(exit.code, Some(9));
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
+        assert!(total >= 262_144, "total: {total}");
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grandchild_output_after_shell_exit_is_delivered() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(
+                info.id,
+                "(sleep 1; printf 'late-grand''child\\n') & exit 5\n",
+            )
+            .unwrap();
+        let mut order: Vec<&str> = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while order.len() < 2 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out: {order:?}");
+            match receiver.recv_timeout(remaining) {
+                Ok(TerminalEvent::Output { id, seq, data }) if id == info.id => {
+                    manager.acknowledge(id, seq);
+                    if String::from_utf8_lossy(&data).contains("late-grandchild")
+                        && !order.contains(&"output")
+                    {
+                        order.push("output");
+                    }
+                }
+                Ok(TerminalEvent::Exit { id, exit }) if id == info.id => {
+                    assert_eq!(exit.code, Some(5));
+                    if !order.contains(&"exit") {
+                        order.push("exit");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event channel failed: {error}"),
+            }
+        }
+        assert_eq!(order, vec!["exit", "output"]);
+        manager.close(info.id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_terminates_a_hup_resistant_grandchild() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager
+            .write(
+                info.id,
+                "(trap '' HUP; sleep 60) & echo grand''child:$!; wait\n",
+            )
+            .unwrap();
+        let output = wait_for_output(&manager, &receiver, info.id, "grandchild:");
+        let pid: i32 = output
+            .split("grandchild:")
+            .nth(1)
+            .and_then(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .expect("grandchild pid in output");
+        manager.close(info.id).unwrap();
+        /* SIGHUP is trapped, so SIGKILL after the grace period
+         * must end the grandchild. */
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: signal 0 only probes existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {pid} survived close"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_spawns_cannot_race_past_the_cap() {
+        let manager = Arc::new(TerminalManager::default());
+        let (sink, _receiver) = collect_sink();
+        let mut handles = Vec::new();
+        for _ in 0..MAX_SESSIONS * 2 {
+            let manager = Arc::clone(&manager);
+            let sink = Arc::clone(&sink);
+            handles.push(std::thread::spawn(move || {
+                let request = SpawnRequest {
+                    shell: Some("/bin/sh".to_owned()),
+                    args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+                    cwd: Some(std::env::temp_dir().display().to_string()),
+                    cols: 80,
+                    rows: 24,
+                };
+                manager.spawn(&request, sink).map(|info| info.id)
+            }));
+        }
+        let mut opened = Vec::new();
+        let mut refused = 0_usize;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(id) => opened.push(id),
+                Err(_) => refused += 1,
+            }
+        }
+        assert_eq!(opened.len(), MAX_SESSIONS);
+        assert_eq!(refused, MAX_SESSIONS);
+        for id in opened {
+            manager.close(id).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_spawns_release_their_reservation() {
+        let manager = TerminalManager::default();
+        let (sink, receiver) = collect_sink();
+        let mut request = sh_request(&std::env::temp_dir());
+        request.shell = Some("/palim-no-such-shell-xyz".to_owned());
+        for _ in 0..MAX_SESSIONS + 4 {
+            assert!(manager.spawn(&request, Arc::clone(&sink)).is_err());
+        }
+        let info = manager
+            .spawn(&sh_request(&std::env::temp_dir()), sink)
+            .unwrap();
+        manager.write(info.id, "exit\n").unwrap();
+        let (_output, _exit) = wait_for_exit(&manager, &receiver, info.id);
         manager.close(info.id).unwrap();
     }
 }

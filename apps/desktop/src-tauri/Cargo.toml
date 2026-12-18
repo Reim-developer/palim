@@ -33,6 +33,18 @@ url = "2.5.9"
 # WebView settings the editor never exercises (see trim_webview).
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "3", features = ["v2_40"] }
-# Evicting the WebKit network process after page load (see
-# evict_network_process); no other signal is ever sent.
+
+# Process-group signals for terminal cleanup, and evicting the
+# WebKit network process after page load (see
+# evict_network_process).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Job objects terminate a terminal process tree on Windows,
+# including when the application itself exits.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
