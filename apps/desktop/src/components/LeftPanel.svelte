@@ -8,6 +8,8 @@
   import type { ContextMenuItem } from "@/components/ContextMenu.svelte";
   import Icon from "@/components/Icon.svelte";
   import GitPanel from "@/components/GitPanel.svelte";
+  import PluginsPanel from "@/components/PluginsPanel.svelte";
+  import ReviewPanel from "@/components/ReviewPanel.svelte";
   import DatabasePanel from "@/components/DatabasePanel.svelte";
   import SearchPanel from "@/components/SearchPanel.svelte";
   import SettingsPanel from "@/components/SettingsPanel.svelte";
@@ -26,6 +28,8 @@
     search: "Search",
     git: "Git",
     database: "Database",
+    review: "Review",
+    plugins: "Plugins",
     layers: "Layers",
     settings: "Settings",
   };
@@ -882,6 +886,14 @@
 
   <section class="panel-body" hidden={editor.panel !== "database"}>
     <DatabasePanel />
+  </section>
+
+  <section class="panel-body" hidden={editor.panel !== "review"}>
+    <ReviewPanel />
+  </section>
+
+  <section class="panel-body" hidden={editor.panel !== "plugins"}>
+    <PluginsPanel />
   </section>
 
   <section class="panel-body" hidden={editor.panel !== "layers"}>

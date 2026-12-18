@@ -1193,3 +1193,74 @@ kbd {
 .database-grid th { color: var(--ink); background: var(--sheet); }
 .database-grid td { color: var(--ink-soft); }
 .database-grid td.null { color: var(--ink-faint); font-style: italic; }
+
+/* git branches, stash, remotes; review and plugins panels */
+.git-form {
+  display: flex; flex-direction: column; gap: 6px; padding: 4px 8px 10px;
+}
+.git-form-row { display: flex; gap: 6px; align-items: center; }
+.git-form-row .field-input { flex: 1; }
+.git-field {
+  display: flex; flex-direction: column; gap: 3px;
+  font-size: 11.5px; color: var(--ink-muted);
+}
+.git-check {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--ink-soft); cursor: pointer;
+}
+.git-branch-row { cursor: default; }
+.git-text-action {
+  flex: none; height: 22px; padding: 0 7px; margin-right: 4px;
+  border-radius: 6px; color: var(--ink-faint); font-size: 11.5px;
+  opacity: 0;
+}
+.git-row:hover .git-text-action, .git-row:focus-within .git-text-action {
+  opacity: 1;
+}
+.git-text-action:hover:not(:disabled) {
+  background: var(--sheet-raised); color: var(--ink);
+}
+.git-text-action.danger { color: var(--red); opacity: 1; }
+.git-commit-btn.danger { color: var(--red); }
+.database-connect { display: flex; flex-direction: column; gap: 6px; }
+.database-notice {
+  margin: 0; color: var(--green); font-size: 12.5px; line-height: 1.5;
+}
+.review-panel { display: flex; flex-direction: column; gap: 8px; }
+.review-card {
+  display: flex; flex-direction: column; gap: 6px;
+  border: 1px solid var(--line-soft); border-radius: 10px;
+  padding: 8px; margin: 0 2px;
+}
+.review-card-head {
+  display: flex; align-items: center; gap: 8px;
+  color: var(--ink); font-size: 12.5px; font-weight: 600;
+}
+.review-card-head .database-readonly { margin-left: auto; }
+.review-stable, .review-side {
+  margin: 0; padding: 6px 8px; border-radius: 8px;
+  background: var(--desk); font-family: var(--mono);
+  font-size: 11.5px; line-height: 1.55; white-space: pre-wrap;
+  overflow-wrap: anywhere; color: var(--ink-soft);
+  max-height: 180px; overflow-y: auto;
+}
+.review-conflict {
+  border: 1px solid var(--line-soft); border-radius: 8px;
+  margin: 0; padding: 8px; display: flex;
+  flex-direction: column; gap: 5px;
+}
+.review-conflict legend {
+  font-size: 11.5px; color: var(--yellow); padding: 0 4px;
+}
+.review-choice {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--ink-soft); cursor: pointer;
+  text-transform: capitalize;
+}
+.review-custom {
+  height: auto; padding: 8px 10px; resize: vertical;
+  font-family: var(--mono); line-height: 1.5;
+}
+.review-edit { display: flex; flex-direction: column; gap: 4px; }
+.review-expected { background: rgba(224, 108, 92, .10); }
+.review-replacement { background: rgba(154, 184, 106, .10); }

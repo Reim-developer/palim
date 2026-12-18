@@ -68,6 +68,22 @@
   </button>
   <button
     class="rail-btn"
+    class:active={editor.leftOpen && editor.panel === "review"}
+    title="Review: merge and agent transactions"
+    onclick={() => toggle("review")}
+  >
+    <Icon name="merge" /><span>Review</span>
+  </button>
+  <button
+    class="rail-btn"
+    class:active={editor.leftOpen && editor.panel === "plugins"}
+    title="Plugins"
+    onclick={() => toggle("plugins")}
+  >
+    <Icon name="plugin" /><span>Plugins</span>
+  </button>
+  <button
+    class="rail-btn"
     class:active={editor.rightOpen}
     title="Outline ({keyBindings.hintFor('panelOutline')})"
     onclick={() => editor.toggleOutline()}

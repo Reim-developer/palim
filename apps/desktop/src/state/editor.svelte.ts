@@ -66,6 +66,8 @@ export type PanelId =
   | "search"
   | "git"
   | "database"
+  | "review"
+  | "plugins"
   | "layers"
   | "settings";
 export type Mode = "insert" | "normal";
@@ -597,6 +599,18 @@ export class EditorStore {
         void this.#enqueue(() => this.#refresh("scroll"));
       }
     }
+  }
+
+  /** Applies stats from an edit made outside the editor
+   * surface (merge review, agent transaction) to every pane
+   * showing that document. */
+  acceptExternalStats(raw: Stats): void {
+    void this.#enqueue(async () => {
+      const pane =
+        this.groups.find((group) => group.pane.stats?.id === raw.id)?.pane ??
+        this.pane;
+      await this.#applyStats(raw, {}, pane);
+    });
   }
 
   showPanel(panel: PanelId): void {

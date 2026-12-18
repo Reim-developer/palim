@@ -35,7 +35,9 @@
     | "split-down"
     | "terminal"
     | "database"
-    | "git";
+    | "git"
+    | "merge"
+    | "plugin";
 
   let { name, class: className = "" }: { name: IconName; class?: string } =
     $props();
@@ -123,6 +125,13 @@
       <ellipse cx="8" cy="3.2" rx="5.2" ry="1.9" />
       <path d="M2.8 3.2v9.6c0 1 2.3 1.9 5.2 1.9s5.2-.9 5.2-1.9V3.2" />
       <path d="M2.8 8c0 1 2.3 1.9 5.2 1.9s5.2-.9 5.2-1.9" />
+    {:else if name === "merge"}
+      <circle cx="4.5" cy="3.5" r="1.8" /><circle cx="4.5" cy="12.5" r="1.8" />
+      <circle cx="11.5" cy="12.5" r="1.8" />
+      <path d="M4.5 5.3v5.4M11.5 10.7V8.5a2 2 0 0 0-2-2H6.3" />
+    {:else if name === "plugin"}
+      <path d="M6 1.8v3M10 1.8v3M4.5 4.8h7v3a3.5 3.5 0 0 1-7 0Z" />
+      <path d="M8 11.3v2.9" />
     {:else if name === "file"}
       <path d="M4 1.5h5.5L12.5 4.5v10h-8.5Z M9.5 1.5v3h3" />
     {/if}
