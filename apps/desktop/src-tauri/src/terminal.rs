@@ -864,10 +864,7 @@ fn select_session_members(entries: &[ProcEntry], leader: LeaderIdentity) -> Vec<
         .iter()
         .copied()
         .filter(|entry| entry.session == leader.pid)
-        .filter(|entry| match reused_since {
-            Some(since) => entry.start_time < since,
-            None => true,
-        })
+        .filter(|entry| reused_since.is_none_or(|since| entry.start_time < since))
         .collect()
 }
 
@@ -876,12 +873,11 @@ fn select_session_members(entries: &[ProcEntry], leader: LeaderIdentity) -> Vec<
 /// as a group.
 #[cfg(target_os = "linux")]
 fn leader_verified(entries: &[ProcEntry], leader: LeaderIdentity) -> bool {
-    match leader.start_time {
-        Some(recorded) => entries.iter().any(|entry| {
+    leader.start_time.is_some_and(|recorded| {
+        entries.iter().any(|entry| {
             entry.pid == i32::try_from(leader.pid).unwrap_or(-1) && entry.start_time == recorded
-        }),
-        None => false,
-    }
+        })
+    })
 }
 
 /// Signals one scanned member. A pidfd pins the process
@@ -1850,7 +1846,7 @@ mod tests {
                 Err(_) => break,
             }
         }
-        assert!(!window_chunks.is_empty());
+        assert_ne!(window_chunks.len(), 0);
         for (seq, _) in &window_chunks {
             manager.acknowledge(info.id, *seq);
         }
@@ -1965,7 +1961,7 @@ mod tests {
                     100 0 0 0 10 5 0 0 20 0 1 0 987654 1000000";
         let entry = parse_proc_stat(4242, stat).unwrap();
         assert_eq!(entry.session, 4242);
-        assert_eq!(entry.start_time, 987654);
+        assert_eq!(entry.start_time, 987_654);
         assert!(parse_proc_stat(1, "not a stat").is_none());
     }
 
@@ -2018,12 +2014,16 @@ mod tests {
         let info = manager
             .spawn(&sh_request(&std::env::temp_dir()), sink)
             .unwrap();
-        let (pid, recorded) = {
-            let registry = manager.registry.lock().unwrap();
-            let session = registry.sessions.get(&info.id).unwrap();
-            let leader = session.leader.unwrap();
-            (leader.pid, leader.start_time)
-        };
+        let leader = manager
+            .registry
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&info.id)
+            .unwrap()
+            .leader
+            .unwrap();
+        let (pid, recorded) = (leader.pid, leader.start_time);
         assert!(recorded.is_some());
         assert_eq!(recorded, process_start_time(pid));
         manager.close(info.id).unwrap();
