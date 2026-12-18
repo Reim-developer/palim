@@ -163,9 +163,14 @@
   the View menu, command palette, and rail. Sessions start in
   the workspace folder, keep scrollback and output while the
   panel is hidden, and show their exit state once with a
-  restart action. `terminal.shell`, `terminal.args`, and
-  `terminal.scrollback` settings are validated with
-  diagnostics; the shell runs exactly as configured. Output
-  delivery is bounded with backpressure. Where no desktop
+  restart action. `terminal.shell` and `terminal.args` are
+  user settings only, validated with diagnostics, and run
+  exactly as configured; a workspace value is ignored.
+  `terminal.scrollback` is bounded per session and in total.
+  Input and output delivery are bounded with end-to-end
+  acknowledgement flow control, closing a tab or exiting the
+  application terminates the whole process tree, signal exits
+  name the signal, and only http, https, and mailto links
+  open. Where no desktop
   backend exists, the panel states that the terminal is
   available in the desktop app and never simulates a shell.

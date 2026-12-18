@@ -137,25 +137,39 @@ The settings shape is one object with an `editor` object
 (`shell`, `args`, `scrollback`), and a `keyBindings` array of
 `{ "command", "keys", "scope"? }` entries. Configuration is
 declarative JSONC only; no settings file is executed.
+`terminal.shell` and `terminal.args` name a program to
+execute, so only user settings may set them: a workspace
+value is ignored with a diagnostic, and a shell and its
+arguments never compose across layers.
 
 ## Integrated terminal
 
 The desktop application runs real shell sessions over a
 pseudo-terminal (Unix PTY, Windows ConPTY). The interface
 commands are `terminal_spawn`, `terminal_write`,
-`terminal_resize`, and `terminal_close`; output and exit are
-delivered as events in bounded chunks, with backpressure: a
-program that produces output faster than the interface
-consumes it blocks instead of growing an unbounded queue.
+`terminal_resize`, `terminal_ack`, and `terminal_close`;
+output and exit are delivered as events. Flow control is
+end to end: input crosses a bounded writer queue, output
+crosses a bounded queue in chunks of at most 16 KiB with at
+most eight unacknowledged chunks in flight, and the
+interface acknowledges a chunk only after the emulator has
+processed it. A program that produces output faster than
+the interface consumes it, or that does not read input,
+blocks on the pseudo-terminal instead of growing an
+unbounded queue in either process, and the interface stays
+responsive.
 
 | Aspect | Specification |
 | --- | --- |
-| Shell | `terminal.shell` and `terminal.args` run exactly as configured, with no implicit flags; a login shell is requested explicitly, for example `"args": ["-l"]`. Empty `shell` selects the user's shell from `SHELL` on Unix (falling back to `/bin/sh`) and PowerShell on Windows (falling back to `COMSPEC`, then `cmd.exe`) |
+| Shell | `terminal.shell` and `terminal.args` are user settings only and run exactly as written, with no implicit flags and no trimming; a login shell is requested explicitly, for example `"args": ["-l"]`. Each value is at most 4096 UTF-8 bytes and there are at most 32 arguments. Empty `shell` selects the user's shell from `SHELL` on Unix when it still exists (falling back to `/bin/sh`) and PowerShell on Windows (falling back to an existing `COMSPEC`, then `cmd.exe`) |
 | Working directory | The workspace root when one is open, else the home directory. An explicit directory that does not exist is an error, never a silent fallback |
 | Environment | The inherited environment plus `TERM=xterm-256color` and `COLORTERM=truecolor` |
-| Sessions | At most 16, exited ones included until closed. Ids are stable and never reused. Writing to an exited or unknown session is an error; resizing an exited session is a no-op; closing twice is an error |
-| Size | Columns clamp to 2-1000 and rows to 1-500; zero and oversized requests clamp instead of failing |
-| Input | At most 64 KiB per write; larger pastes are chunked by the interface and a larger write is refused, never truncated |
-| Output | Chunks of at most 16 KiB through a bounded queue of 64 chunks. The exit event follows buffered output; the exit code is absent when the process died by signal |
-| Scrollback | `terminal.scrollback` lines per session, 0-100000, default 5000 |
-| Keys | Ctrl+` toggles the panel and Ctrl+Alt+` starts a session; both are rebindable commands (`toggleTerminal`, `newTerminal`). Inside the terminal, keys belong to the shell except those two commands. Ctrl+Shift+C copies the selection, Ctrl+Shift+V pastes, Ctrl+C interrupts |
+| Sessions | At most 16, exited ones included until closed; the interface refuses a seventeenth tab plainly and the backend reserves slots so concurrent spawns cannot race past the cap. Ids are stable and never reused. Writing to an exited or unknown session is an error; resizing an exited session is a no-op; closing twice is an error |
+| Close | Closing a tab, and exiting the application, terminates the whole process tree: the session on Unix (`SIGHUP`, then `SIGKILL` after a grace period, grandchildren in their own job groups included) and the job object on Windows |
+| Size | Columns clamp to 2-1000 and rows to 1-500; zero and oversized requests clamp instead of failing. Input and resizes during spawn are queued in order and the size is resynchronized before queued input is released |
+| Input | At most 64 KiB per write; larger pastes are chunked by the interface and a larger write is refused, never truncated. A full writer queue is a plain error the interface retries while the session is alive; queued input is bounded and a paste beyond the bound is refused with a message |
+| Output | The exit event follows output that was buffered when the process ended; output a grandchild writes afterwards is still delivered, after the exit. The exit code is absent when the process died by signal, and the signal is named |
+| Scrollback | `terminal.scrollback` lines per session, 0-100000, default 5000, within a total of 100000 lines across all sessions |
+| Keys | Ctrl+` toggles the panel and Ctrl+Alt+` starts a session; both are rebindable commands (`toggleTerminal`, `newTerminal`) and work as a chord or a sequence in either binding scope, without reaching the shell. Inside the terminal, other keys belong to the shell; panel chrome keeps its own keys and global commands. Ctrl+Shift+C copies the selection and does nothing without one, Ctrl+Shift+V pastes, Ctrl+C interrupts |
+| Links | Only `http`, `https`, and `mailto` links open, including OSC 8 hyperlinks; other schemes are blocked with a message, and a link that cannot be opened says so |
+| Panel | The separator is focusable and resizes with the arrow, PageUp, PageDown, Home, and End keys; tabs support arrow, Home, End, and Delete keys; the panel reclamps to the viewport and focus returns to the editor or the neighboring session when a tab or the panel closes |
