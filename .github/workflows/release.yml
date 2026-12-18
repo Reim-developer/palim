@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -14,22 +14,74 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Verify release tag and versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package versions
+        id: verify
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", tag):
+              raise SystemExit(f"Release tag {tag!r} is not a vX.Y.Z version tag")
+          version = tag[1:]
+          versions = {
+              "Cargo.toml": tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"],
+              "package.json": json.loads(pathlib.Path("package.json").read_text())["version"],
+              "apps/desktop/package.json": json.loads(pathlib.Path("apps/desktop/package.json").read_text())["version"],
+              "apps/desktop/src-tauri/tauri.conf.json": json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text())["version"],
+          }
+          mismatches = {path: found for path, found in versions.items() if found != version}
+          if mismatches:
+              raise SystemExit(f"Tag {tag} does not match package versions: {mismatches}")
+          print(f"Verified {tag} against: {versions}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"tag={tag}\nversion={version}\n")
+          PY
+
   build:
-    name: Build (${{ matrix.platform }})
-    runs-on: ${{ matrix.platform }}
+    name: Build (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-latest
+          - label: Linux
+            os: ubuntu-24.04
             args: --bundles appimage,deb
-          - platform: windows-latest
+          - label: Windows
+            os: windows-2025
             args: --bundles nsis
+          - label: macOS
+            os: macos-15
+            args: --bundles dmg
     steps:
       - uses: actions/checkout@v4
 
@@ -69,14 +121,46 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # The repository only carries PNG/ICO icons. Generate the .icns
+      # bundle icon from icon.png and ad-hoc sign the app so the DMG
+      # contains a launchable Apple Silicon build.
+      - name: Prepare macOS bundle icon and signing
+        if: runner.os == 'macOS'
+        run: |
+          iconset="$(mktemp -d)/Palim.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" apps/desktop/src-tauri/icons/icon.png --out "$iconset/icon_${size}x${size}.png" > /dev/null
+            retina=$((size * 2))
+            sips -z "$retina" "$retina" apps/desktop/src-tauri/icons/icon.png --out "$iconset/icon_${size}x${size}@2x.png" > /dev/null
+          done
+          iconutil -c icns "$iconset" -o apps/desktop/src-tauri/icons/icon.icns
+          python3 - <<'PY'
+          import json
+          import pathlib
+
+          path = pathlib.Path("apps/desktop/src-tauri/tauri.conf.json")
+          config = json.loads(path.read_text())
+          bundle = config.setdefault("bundle", {})
+          icons = bundle.setdefault("icon", [])
+          if "icons/icon.icns" not in icons:
+              icons.append("icons/icon.icns")
+          targets = bundle.setdefault("targets", [])
+          for target in ("app", "dmg"):
+              if target not in targets:
+                  targets.append(target)
+          bundle.setdefault("macOS", {})["signingIdentity"] = "-"
+          path.write_text(json.dumps(config, indent=2) + "\n")
+          PY
+
       - name: Build and upload draft release assets
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: Palim ${{ inputs.tag || github.ref_name }}
+          tagName: ${{ needs.verify.outputs.tag }}
+          releaseName: Palim ${{ needs.verify.outputs.tag }}
           releaseBody: |
             See CHANGELOG.md for the changes in this release.
 
@@ -86,20 +170,79 @@ jobs:
           args: ${{ matrix.args }}
 
   checksums:
-    name: Publish SHA256SUMS
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Verify draft artifacts and publish SHA256SUMS
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ inputs.tag || github.ref_name }}
+      TAG: ${{ needs.verify.outputs.tag }}
     steps:
-      - name: Download draft release assets
-        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets
-
-      - name: Generate and upload checksums
+      # Draft releases are not reliably addressable by tag, so resolve
+      # the draft release ID through the API first.
+      - name: Resolve draft release
+        id: draft
         run: |
-          cd assets
-          sha256sum -- * > ../SHA256SUMS.txt
-          cd ..
-          gh release upload "$TAG" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft == true and .tag_name == \"$TAG\") | .id" | head -n 1)"
+          if [ -z "$release_id" ]; then
+            echo "::error::No draft release found for $TAG"
+            exit 1
+          fi
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "Draft release ID: $release_id"
+
+      - name: Download draft release assets
+        run: |
+          mkdir -p assets
+          gh api "repos/$GITHUB_REPOSITORY/releases/${{ steps.draft.outputs.release_id }}/assets?per_page=100" --jq '.[] | [.id, .name] | @tsv' > assets.tsv
+          while IFS=$'\t' read -r asset_id asset_name; do
+            echo "Downloading $asset_name"
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "assets/$asset_name"
+          done < assets.tsv
+          ls -lh assets
+
+      - name: Verify artifacts and generate checksums
+        run: |
+          rm -f assets/SHA256SUMS.txt
+          for pattern in '*.AppImage' '*.deb' '*.exe' '*.dmg'; do
+            if ! compgen -G "assets/$pattern" > /dev/null; then
+              echo "::error::Missing expected draft artifact matching $pattern"
+              ls -lh assets
+              exit 1
+            fi
+          done
+          (cd assets && sha256sum -- * > ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums to draft release
+        run: |
+          existing_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/${{ steps.draft.outputs.release_id }}/assets?per_page=100" --jq '.[] | select(.name == "SHA256SUMS.txt") | .id' | head -n 1)"
+          if [ -n "$existing_id" ]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id"
+          fi
+          gh api --method POST -H "Content-Type: text/plain" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/${{ steps.draft.outputs.release_id }}/assets?name=SHA256SUMS.txt" --input SHA256SUMS.txt > /dev/null
+
+      - name: Verify draft release remains unpublished
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/${{ steps.draft.outputs.release_id }}" > release.json
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          release = json.loads(pathlib.Path("release.json").read_text())
+          if not release["draft"]:
+              raise SystemExit("Release is not a draft")
+          if release["tag_name"] != os.environ["TAG"]:
+              raise SystemExit(f"Unexpected tag {release['tag_name']!r}")
+          assets = sorted(release["assets"], key=lambda asset: asset["name"])
+          names = [asset["name"] for asset in assets]
+          for suffix in (".AppImage", ".deb", ".exe", ".dmg"):
+              if not any(name.endswith(suffix) for name in names):
+                  raise SystemExit(f"Missing {suffix} asset in {names}")
+          if "SHA256SUMS.txt" not in names:
+              raise SystemExit(f"Missing SHA256SUMS.txt in {names}")
+          print(f"Draft release {release['tag_name']} verified with assets:")
+          for asset in assets:
+              print(f"- {asset['name']} ({asset['size']} bytes)")
+          PY
