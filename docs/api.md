@@ -133,6 +133,29 @@ core owns paths and durable replacement:
 | `SettingsScope::label()`, `from_label(label)` | `"user"` and `"workspace"` labels for the frontend |
 
 The settings shape is one object with an `editor` object
-(`tabSize` 1-16, `insertSpaces`) and a `keyBindings` array of
+(`tabSize` 1-16, `insertSpaces`), a `terminal` object
+(`shell`, `args`, `scrollback`), and a `keyBindings` array of
 `{ "command", "keys", "scope"? }` entries. Configuration is
 declarative JSONC only; no settings file is executed.
+
+## Integrated terminal
+
+The desktop application runs real shell sessions over a
+pseudo-terminal (Unix PTY, Windows ConPTY). The interface
+commands are `terminal_spawn`, `terminal_write`,
+`terminal_resize`, and `terminal_close`; output and exit are
+delivered as events in bounded chunks, with backpressure: a
+program that produces output faster than the interface
+consumes it blocks instead of growing an unbounded queue.
+
+| Aspect | Specification |
+| --- | --- |
+| Shell | `terminal.shell` and `terminal.args` run exactly as configured, with no implicit flags; a login shell is requested explicitly, for example `"args": ["-l"]`. Empty `shell` selects the user's shell from `SHELL` on Unix (falling back to `/bin/sh`) and PowerShell on Windows (falling back to `COMSPEC`, then `cmd.exe`) |
+| Working directory | The workspace root when one is open, else the home directory. An explicit directory that does not exist is an error, never a silent fallback |
+| Environment | The inherited environment plus `TERM=xterm-256color` and `COLORTERM=truecolor` |
+| Sessions | At most 16, exited ones included until closed. Ids are stable and never reused. Writing to an exited or unknown session is an error; resizing an exited session is a no-op; closing twice is an error |
+| Size | Columns clamp to 2-1000 and rows to 1-500; zero and oversized requests clamp instead of failing |
+| Input | At most 64 KiB per write; larger pastes are chunked by the interface and a larger write is refused, never truncated |
+| Output | Chunks of at most 16 KiB through a bounded queue of 64 chunks. The exit event follows buffered output; the exit code is absent when the process died by signal |
+| Scrollback | `terminal.scrollback` lines per session, 0-100000, default 5000 |
+| Keys | Ctrl+` toggles the panel and Ctrl+Alt+` starts a session; both are rebindable commands (`toggleTerminal`, `newTerminal`). Inside the terminal, keys belong to the shell except those two commands. Ctrl+Shift+C copies the selection, Ctrl+Shift+V pastes, Ctrl+C interrupts |

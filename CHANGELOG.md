@@ -157,3 +157,15 @@
   folder is copied in with its empty subfolders. Where the
   browser cannot report the folder name, no name is shown
   and entries are created at the top level of the tree.
+- Integrated terminal: real shell sessions over a
+  pseudo-terminal in a resizable bottom panel with tabs
+  (Ctrl+` toggles, Ctrl+Alt+` starts another session), also in
+  the View menu, command palette, and rail. Sessions start in
+  the workspace folder, keep scrollback and output while the
+  panel is hidden, and show their exit state once with a
+  restart action. `terminal.shell`, `terminal.args`, and
+  `terminal.scrollback` settings are validated with
+  diagnostics; the shell runs exactly as configured. Output
+  delivery is bounded with backpressure. Where no desktop
+  backend exists, the panel states that the terminal is
+  available in the desktop app and never simulates a shell.

@@ -50,6 +50,15 @@ unsaved state.
   file, and a scope selector for subfolders (also Find in
   Folder from the tree). Unsaved edits are searched from
   memory.
+- Integrated terminal (Ctrl+`): real shell sessions in a
+  resizable bottom panel with tabs, in the workspace folder
+  when one is open. The shell is explicit: `terminal.shell`
+  and `terminal.args` in settings run exactly as written, with
+  no implicit flags; empty selects the user's shell on Unix
+  and PowerShell on Windows. Scrollback is bounded by
+  `terminal.scrollback` (default 5000 lines). Ctrl+Shift+C
+  copies the selection and Ctrl+Shift+V pastes; Ctrl+C stays
+  with the shell.
 - Encoding detection and conversion: UTF-8/16/32,
   Windows-1252/1258, Shift_JIS, GBK, Big5, EUC-KR, plus
   LF/CRLF conversion.
