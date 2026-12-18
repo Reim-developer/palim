@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::guard;
 use crate::viewer::{DEFAULT_QUERY_BUDGET, MAX_PARAMS};
-use crate::{DbError, Page, Param, Result, Schema, Viewer};
+use crate::{ColumnInfo, DbError, Page, Param, Result, Schema, Viewer};
 
 /// What one executed write statement did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -92,6 +92,16 @@ impl Writable {
     /// As [`Viewer::schema`].
     pub fn schema(&self) -> Result<Schema> {
         self.session.schema()
+    }
+
+    /// Columns of one table or view, as in
+    /// [`Viewer::columns`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Viewer::columns`].
+    pub fn columns(&self, table: &str) -> Result<Vec<ColumnInfo>> {
+        self.session.columns(table)
     }
 
     /// One page of a read-only statement, as in
