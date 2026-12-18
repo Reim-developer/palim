@@ -33,7 +33,7 @@ jobs:
       matrix:
         target: [encoding, merge, plugin, sql_guard]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install nightly Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
