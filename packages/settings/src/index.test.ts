@@ -368,7 +368,7 @@ describe("terminal settings", () => {
 
   it("measures shell text in bytes and never trims the program", () => {
     const wide = parseSettings(
-      JSON.stringify({ terminal: { shell: "é".repeat(3000) } }),
+      JSON.stringify({ terminal: { shell: "\u00e9".repeat(3000) } }),
     );
     expect(wide.terminal).toEqual({});
     expect(wide.diagnostics[0]?.message).toContain('"shell" is too long');
