@@ -117,6 +117,17 @@ pub fn run() {
             commands::git::git_stage,
             commands::git::git_unstage,
             commands::git::git_commit,
+            commands::git::git_branches,
+            commands::git::git_create_branch,
+            commands::git::git_switch_branch,
+            commands::git::git_delete_branch,
+            commands::git::git_stash_list,
+            commands::git::git_stash_push,
+            commands::git::git_stash_pop,
+            commands::git::git_stash_drop,
+            commands::git::git_remotes,
+            commands::git::git_fetch,
+            commands::git::git_push,
             commands::database::db_open,
             commands::database::db_schema,
             commands::database::db_columns,
@@ -126,7 +137,8 @@ pub fn run() {
             commands::plugin::plugin_load,
             commands::plugin::plugin_list,
             commands::plugin::plugin_call,
-            commands::plugin::plugin_unload
+            commands::plugin::plugin_unload,
+            commands::review::review_list
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Palim")

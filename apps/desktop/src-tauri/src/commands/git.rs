@@ -46,3 +46,108 @@ pub async fn git_unstage(root: String, paths: Vec<String>) -> Result<GitAction, 
 pub async fn git_commit(root: String, message: String) -> Result<GitCommit, String> {
     blocking(move || git::commit(&PathBuf::from(root), &message)).await
 }
+
+/// Local and remote-tracking branches.
+#[tauri::command]
+pub async fn git_branches(root: String) -> Result<git::GitBranches, String> {
+    blocking(move || git::branches(&PathBuf::from(root))).await
+}
+
+/// Creates a branch at HEAD; `checkout` switches to it only
+/// when explicitly requested.
+#[tauri::command]
+pub async fn git_create_branch(
+    root: String,
+    name: String,
+    checkout: bool,
+) -> Result<git::GitBranch, String> {
+    blocking(move || git::create_branch(&PathBuf::from(root), &name, checkout)).await
+}
+
+/// Switches to a local branch with a safe checkout.
+#[tauri::command]
+pub async fn git_switch_branch(root: String, name: String) -> Result<(), String> {
+    blocking(move || git::switch_branch(&PathBuf::from(root), &name)).await
+}
+
+/// Deletes a local branch that is not current.
+#[tauri::command]
+pub async fn git_delete_branch(root: String, name: String) -> Result<(), String> {
+    blocking(move || git::delete_branch(&PathBuf::from(root), &name)).await
+}
+
+/// Stash entries, newest first.
+#[tauri::command]
+pub async fn git_stash_list(root: String) -> Result<Vec<git::GitStashEntry>, String> {
+    blocking(move || git::stash_list(&PathBuf::from(root))).await
+}
+
+/// Stashes local changes with explicit options.
+#[tauri::command]
+pub async fn git_stash_push(
+    root: String,
+    message: String,
+    include_untracked: bool,
+    keep_index: bool,
+) -> Result<git::GitStashEntry, String> {
+    blocking(move || {
+        git::stash_push(
+            &PathBuf::from(root),
+            &message,
+            include_untracked,
+            keep_index,
+        )
+    })
+    .await
+}
+
+/// Applies and drops one stash entry on success.
+#[tauri::command]
+pub async fn git_stash_pop(root: String, index: usize) -> Result<(), String> {
+    blocking(move || git::stash_pop(&PathBuf::from(root), index)).await
+}
+
+/// Drops one stash entry without applying it.
+#[tauri::command]
+pub async fn git_stash_drop(root: String, index: usize) -> Result<(), String> {
+    blocking(move || git::stash_drop(&PathBuf::from(root), index)).await
+}
+
+/// Configured remotes, URLs redacted.
+#[tauri::command]
+pub async fn git_remotes(root: String) -> Result<Vec<git::GitRemote>, String> {
+    blocking(move || git::remotes(&PathBuf::from(root))).await
+}
+
+/// Fetches from one named remote. Credentials are for this
+/// call only and are never stored.
+#[tauri::command]
+pub async fn git_fetch(
+    root: String,
+    remote: String,
+    prune: bool,
+    credentials: git::GitCredentials,
+) -> Result<git::GitTransfer, String> {
+    blocking(move || git::fetch(&PathBuf::from(root), &remote, prune, &credentials)).await
+}
+
+/// Pushes one branch to one named remote, never forced.
+#[tauri::command]
+pub async fn git_push(
+    root: String,
+    remote: String,
+    branch: Option<String>,
+    set_upstream: bool,
+    credentials: git::GitCredentials,
+) -> Result<git::GitTransfer, String> {
+    blocking(move || {
+        git::push(
+            &PathBuf::from(root),
+            &remote,
+            branch.as_deref(),
+            set_upstream,
+            &credentials,
+        )
+    })
+    .await
+}

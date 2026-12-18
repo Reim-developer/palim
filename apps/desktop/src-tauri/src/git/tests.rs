@@ -12,12 +12,12 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// A real repository in a fresh temporary directory, with a
 /// local identity so commits work without global config.
-struct Repo {
-    root: PathBuf,
+pub(super) struct Repo {
+    pub(super) root: PathBuf,
 }
 
 impl Repo {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let unique = NEXT.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!(
             "palim-git-test-{}-{name}-{unique}",
@@ -36,24 +36,24 @@ impl Repo {
         Self { root }
     }
 
-    fn write(&self, relative: &str, text: &str) {
+    pub(super) fn write(&self, relative: &str, text: &str) {
         let path = self.root.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
 
-    fn write_bytes(&self, relative: &str, bytes: &[u8]) {
+    pub(super) fn write_bytes(&self, relative: &str, bytes: &[u8]) {
         let path = self.root.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
 
-    fn stage(&self, paths: &[&str]) {
+    pub(super) fn stage(&self, paths: &[&str]) {
         let owned: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
         stage(&self.root, &owned).unwrap();
     }
 
-    fn commit_all(&self, message: &str) {
+    pub(super) fn commit_all(&self, message: &str) {
         commit(&self.root, message).unwrap();
     }
 

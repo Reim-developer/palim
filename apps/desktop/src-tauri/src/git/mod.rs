@@ -2,9 +2,10 @@
 //!
 //! Library choice: `gix` (gitoxide) is pure Rust, but its status
 //! and commit-creation surfaces are still maturing; `git2` covers
-//! status, diff, index, and commit in one mature library. The
-//! dependency is built without network features (no https, ssh,
-//! or credential helpers): this panel never talks to a remote.
+//! status, diff, index, commit, branches, stash, and remotes in
+//! one mature library. Fetch and push are explicit commands
+//! naming the remote, with credentials supplied per action and
+//! never stored; nothing talks to a remote on its own.
 //! libgit2 also never runs repository code -- hooks, external
 //! diff drivers, textconv, and clean/smudge filter drivers from
 //! repository config are not executed -- so opening a hostile
@@ -22,14 +23,22 @@
 //! bites is reported instead of silently hiding data.
 
 mod actions;
+mod branches;
 mod diff;
+mod remote;
+mod stash;
 mod status;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_more;
 
 pub use actions::{commit, stage, unstage, GitAction};
+pub use branches::{branches, create_branch, delete_branch, switch_branch, GitBranch, GitBranches};
 pub use diff::{diff, GitDiff};
+pub use remote::{fetch, push, remotes, GitCredentials, GitRemote, GitTransfer};
+pub use stash::{stash_drop, stash_list, stash_pop, stash_push, GitStashEntry};
 pub use status::{status, GitStatus};
 
 use std::path::{Component, Path, PathBuf};

@@ -17,7 +17,6 @@ tauri-build = "2"
 base64 = "0.23.1"
 fs-err = "3.3.2"
 fs_extra = "1.3.0"
-git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
 ignore = "0.4"
 memchr = "2"
 palim-core = { path = "../../../crates/palim-core" }
@@ -31,6 +30,14 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "=2.5.5"
 trash = "5.2.9"
 url = "2.5.9"
+
+# Git transports: SSH everywhere (WinCNG on Windows, vendored
+# libssh2 elsewhere), HTTPS via OpenSSL on non-Windows builds.
+# A Windows build therefore fetches and pushes over SSH and
+# local paths; HTTPS remotes fail with libgit2's protocol
+# error instead of downgrading.
+[target.'cfg(not(windows))'.dependencies]
+git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
 
 # Same webkit2gtk Tauri itself links on Linux; used only to trim
 # WebView settings the editor never exercises (see trim_webview).
@@ -46,6 +53,7 @@ libc = "0.2"
 # Job objects terminate a terminal process tree on Windows,
 # including when the application itself exits.
 [target.'cfg(windows)'.dependencies]
+git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "ssh"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
