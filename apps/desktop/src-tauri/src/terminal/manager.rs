@@ -35,6 +35,7 @@ impl TerminalManager {
     /// escalation is registered before `SIGHUP` is sent, so
     /// `close_all_for_exit` can finish it when the
     /// application quits within the grace period.
+    #[cfg_attr(windows, allow(clippy::unused_self))]
     pub(super) fn terminate(&self, session: &Session) {
         session.shared.cancel();
         #[cfg(windows)]
@@ -84,6 +85,7 @@ impl TerminalManager {
     }
 
     /// Starts a session and streams its output to `sink`.
+    #[cfg_attr(windows, allow(clippy::manual_let_else, clippy::single_match_else))]
     pub fn spawn(&self, request: &SpawnRequest, sink: EventSink) -> Result<SessionInfo, String> {
         /* Reserve the slot before any work that can block or
          * fail, so concurrent spawns cannot race past the cap
