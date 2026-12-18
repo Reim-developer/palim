@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/palim-core", "apps/desktop/src-tauri"]
+members = ["crates/palim-core", "crates/palim-plugin", "crates/palim-db", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

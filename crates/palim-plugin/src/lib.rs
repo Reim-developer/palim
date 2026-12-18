@@ -1,0 +1,30 @@
+#![deny(clippy::pedantic, clippy::all, clippy::nursery, clippy::perf)]
+//! Capability-sandboxed WebAssembly plugin host for Palim.
+//!
+//! A plugin is a binary WebAssembly module plus a JSON
+//! [`Manifest`]. It runs in wasmi, a pure-Rust interpreter
+//! with fuel metering and store resource limits, and it
+//! receives nothing ambiently: no filesystem, no network, no
+//! environment, no WASI. The only host functions that exist
+//! are the capabilities the manifest requests *and* the
+//! caller explicitly grants; every import is audited by name
+//! and signature before instantiation. Memory, table size,
+//! stack, module size, and per-call fuel are all bounded,
+//! and a manifest may only tighten those bounds within hard
+//! ceilings.
+
+mod capability;
+mod error;
+mod host;
+mod manifest;
+mod policy;
+
+pub use capability::{Capability, CapabilitySet};
+pub use error::{PluginError, Result};
+pub use host::{Plugin, PluginValue, HOST_MODULE};
+pub use manifest::{Manifest, SUPPORTED_API};
+pub use policy::{
+    LimitOverrides, Limits, DEFAULT_FUEL_PER_CALL, DEFAULT_MEMORY_BYTES, MAX_FUEL_PER_CALL,
+    MAX_LOG_BYTES, MAX_LOG_MESSAGES, MAX_LOG_MESSAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_BYTES,
+    MAX_MODULE_BYTES,
+};
