@@ -197,7 +197,11 @@ interface EarlyEntry {
  * and entries expire: output for a session whose tab never
  * appears is dropped, never held for the life of the panel.
  * Unacknowledged chunks pause the backend window, so the
- * per-session bound cannot be exceeded by a live session. */
+ * per-session bound cannot be exceeded by a live session.
+ * A chunk that does not fit is never acknowledged: the
+ * backend window stalls instead of advancing past dropped
+ * output, and the overflow is recorded so the tab can say
+ * plainly that early output was lost. */
 export class EarlyOutputBuffer {
   #entries = new Map<number, EarlyEntry>();
   #exits = new Map<
@@ -205,6 +209,7 @@ export class EarlyOutputBuffer {
     { code: number | null; signal: string | null; expiresAt: number }
   >();
   #totalBytes = 0;
+  #overflowed = new Set<number>();
 
   get size(): number {
     return this.#entries.size;
@@ -229,6 +234,11 @@ export class EarlyOutputBuffer {
       entry.bytes + chunk.data.length > MAX_EARLY_OUTPUT_BYTES ||
       this.#totalBytes + chunk.data.length > MAX_EARLY_TOTAL_BYTES
     ) {
+      if (this.#overflowed.size >= MAX_TERMINAL_TABS) {
+        const oldest = this.#overflowed.values().next().value;
+        if (oldest !== undefined) this.#overflowed.delete(oldest);
+      }
+      this.#overflowed.add(sessionId);
       return false;
     }
     entry.chunks.push(chunk);
@@ -266,6 +276,15 @@ export class EarlyOutputBuffer {
     return entry.chunks;
   }
 
+  /** Whether output for this session overflowed the early
+   * buffer and was dropped unacknowledged. Read once, when
+   * the tab appears, so the loss is reported exactly once. */
+  takeOverflow(sessionId: number): boolean {
+    const overflowed = this.#overflowed.has(sessionId);
+    this.#overflowed.delete(sessionId);
+    return overflowed;
+  }
+
   takeExit(
     sessionId: number,
     now: number = Date.now(),
@@ -284,6 +303,7 @@ export class EarlyOutputBuffer {
       this.#totalBytes -= entry.bytes;
     }
     this.#exits.delete(sessionId);
+    this.#overflowed.delete(sessionId);
   }
 
   #prune(now: number): void {

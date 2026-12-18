@@ -35,7 +35,10 @@ import { settings } from "@/state/settings.svelte";
  * bounded window of chunks, the view acknowledges each chunk
  * after the emulator processes it, and only then does the
  * window advance. Output that arrives before the spawn command
- * returns the session id waits in a bounded, expiring buffer.
+ * returns the session id waits in a bounded, expiring buffer;
+ * output that overflows that buffer is not acknowledged, so
+ * delivery stalls in a bounded way instead of dropping the
+ * whole stream, and the tab reports the loss once.
  * Input typed while a shell starts is queued in order behind
  * the size resync; input to a program that is not reading
  * retries against the bounded backend queue without blocking
@@ -358,6 +361,11 @@ export class TerminalStore {
           data: chunk.data,
         });
       }
+      if (this.#early.takeOverflow(result.id)) {
+        editor.notify(
+          "Some early terminal output could not be kept and was dropped",
+        );
+      }
       this.#pumpOutput(key);
       const earlyExit = this.#early.takeExit(result.id);
       if (earlyExit) {
@@ -555,12 +563,13 @@ export class TerminalStore {
   #onOutput(sessionId: number, seq: number, data: Uint8Array): void {
     const tab = this.tabs.find((entry) => entry.sessionId === sessionId);
     if (!tab) {
-      if (!this.#early.add(sessionId, { seq, data })) {
-        /* Beyond the bounded early buffer: acknowledge so the
-         * backend window cannot stall on a session whose tab
-         * never appeared. */
-        this.#acknowledge(sessionId, seq);
-      }
+      /* Beyond the bounded early buffer the chunk is dropped
+       * unacknowledged on purpose: acknowledging it would
+       * advance the backend window past dropped output and
+       * lose the rest of the stream the same way. The window
+       * stalls, bounded, until the tab appears and drains
+       * what was kept; the overflow is then reported once. */
+      this.#early.add(sessionId, { seq, data });
       return;
     }
     const runtime = this.#runtimeFor(tab.key, tab.generation);

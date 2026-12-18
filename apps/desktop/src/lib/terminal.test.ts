@@ -163,6 +163,23 @@ describe("EarlyOutputBuffer", () => {
     expect(buffer.takeExit(2, 1000 + 10001)).toBeNull();
   });
 
+  it("records overflow instead of pretending the chunk was kept", () => {
+    const buffer = new EarlyOutputBuffer();
+    const chunk = new Uint8Array(MAX_EARLY_OUTPUT_BYTES);
+    expect(buffer.add(1, { seq: 1, data: chunk }, 1000)).toBe(true);
+    expect(buffer.add(1, { seq: 2, data: new Uint8Array(1) }, 1000)).toBe(
+      false,
+    );
+    expect(buffer.takeOverflow(1)).toBe(true);
+    /* Reported exactly once, and only for that session. */
+    expect(buffer.takeOverflow(1)).toBe(false);
+    expect(buffer.takeOverflow(2)).toBe(false);
+    buffer.add(3, { seq: 1, data: chunk }, 1000);
+    buffer.add(3, { seq: 2, data: new Uint8Array(1) }, 1000);
+    buffer.discard(3);
+    expect(buffer.takeOverflow(3)).toBe(false);
+  });
+
   it("keeps exits with their signal", () => {
     const buffer = new EarlyOutputBuffer();
     buffer.addExit(7, null, "Hangup", 0);
