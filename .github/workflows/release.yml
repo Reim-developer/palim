@@ -75,13 +75,13 @@ jobs:
         include:
           - label: Linux
             os: ubuntu-24.04
-            args: --bundles appimage,deb
+            args: --ignore-version-mismatches --bundles appimage,deb
           - label: Windows
             os: windows-2025
-            args: --bundles nsis
+            args: --ignore-version-mismatches --bundles nsis
           - label: macOS
             os: macos-15
-            args: --bundles dmg
+            args: --ignore-version-mismatches --bundles dmg
     steps:
       - uses: actions/checkout@v4
 
