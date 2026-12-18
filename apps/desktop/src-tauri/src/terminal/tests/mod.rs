@@ -56,6 +56,7 @@ pub(super) fn wait_for_exit(
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn wait_for_output(
     manager: &TerminalManager,
     receiver: &Receiver<TerminalEvent>,
