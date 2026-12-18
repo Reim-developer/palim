@@ -27,6 +27,35 @@
                 }
             }
         },
+        "terminal": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "shell": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "default": "",
+                    "description": "Shell program to run, exactly as written. Empty selects the platform default: the user shell on Unix, PowerShell on Windows."
+                },
+                "args": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                        "type": "string",
+                        "maxLength": 4096
+                    },
+                    "default": [],
+                    "description": "Arguments passed to the shell, exactly as written. No flags are added implicitly; request a login shell explicitly, for example [\"-l\"]."
+                },
+                "scrollback": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100000,
+                    "default": 5000,
+                    "description": "Lines of terminal scrollback kept per session."
+                }
+            }
+        },
         "keyBindings": {
             "type": "array",
             "description": "Key binding overrides. Later entries win; unlisted commands keep their default keys.",
@@ -75,6 +104,8 @@
                             "focusGroup3",
                             "closeGroup",
                             "settings",
+                            "toggleTerminal",
+                            "newTerminal",
                             "panelFiles",
                             "panelSearch",
                             "panelLayers",

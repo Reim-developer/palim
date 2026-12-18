@@ -48,6 +48,19 @@ export interface EditorSettings {
   insertSpaces: boolean;
 }
 
+export interface TerminalSettings {
+  /** Shell program to run, exactly as written. Empty selects
+   * the platform default: the user's shell on Unix,
+   * PowerShell on Windows. */
+  shell: string;
+  /** Arguments passed to the shell, exactly as written. No
+   * flags are added implicitly; a login shell is requested
+   * explicitly, for example ["-l"]. */
+  args: string[];
+  /** Lines of terminal scrollback kept per session. */
+  scrollback: number;
+}
+
 export interface SettingsKeyBinding {
   command: CommandId;
   keys: string;
@@ -56,6 +69,7 @@ export interface SettingsKeyBinding {
 
 export interface ParsedSettings {
   editor: Partial<EditorSettings>;
+  terminal: Partial<TerminalSettings>;
   keyBindings: SettingsKeyBinding[];
   diagnostics: Diagnostic[];
   /** False when the text is not parseable JSONC at all. Callers
@@ -73,6 +87,8 @@ export interface SettingsLayer {
 export interface EffectiveSettings {
   editor: EditorSettings;
   editorSources: Record<keyof EditorSettings, string>;
+  terminal: TerminalSettings;
+  terminalSources: Record<keyof TerminalSettings, string>;
   keyBindings: KeyBinding[];
   bindingSources: Partial<Record<CommandId, string>>;
 }
@@ -82,6 +98,21 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   insertSpaces: true,
 };
 
+export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
+  shell: "",
+  args: [],
+  scrollback: 5000,
+};
+
+/** Bounds the terminal settings validation enforces. The shell
+ * argument bounds match the desktop backend, which refuses
+ * more rather than truncating. */
+export const TERMINAL_LIMITS = {
+  maxArgs: 32,
+  maxTextLength: 4096,
+  maxScrollback: 100000,
+} as const;
+
 export const SETTINGS_TEMPLATE = `{
     // Palim settings (JSONC: comments and trailing commas allowed).
     // Workspace settings override user settings.
@@ -89,14 +120,20 @@ export const SETTINGS_TEMPLATE = `{
         "tabSize": 4,
         "insertSpaces": true,
     },
+    "terminal": {
+        // "shell": "/bin/zsh",
+        // "args": ["-l"],
+        "scrollback": 5000,
+    },
     "keyBindings": [
         // { "command": "palette", "keys": "ctrl+k" },
     ],
 }
 `;
 
-const ROOT_FIELDS = ["$schema", "editor", "keyBindings"] as const;
+const ROOT_FIELDS = ["$schema", "editor", "terminal", "keyBindings"] as const;
 const EDITOR_FIELDS = ["tabSize", "insertSpaces"] as const;
+const TERMINAL_FIELDS = ["shell", "args", "scrollback"] as const;
 const BINDING_FIELDS = ["command", "keys", "scope"] as const;
 const SCOPES = ["global", "normal"] as const;
 
@@ -207,6 +244,156 @@ function validateEditor(
     }
   }
   return editor;
+}
+
+/** Why a configured shell program or argument is unusable, or
+ * null when it is usable. Existence is checked when the
+ * terminal starts, where the error can name the path. */
+function shellTextProblem(what: string, value: string): string | null {
+  if (value.length > TERMINAL_LIMITS.maxTextLength) {
+    return `"${what}" is too long`;
+  }
+  if (value.includes("\0")) {
+    return `"${what}" must not contain a null character`;
+  }
+  return null;
+}
+
+function validateTerminal(
+  text: string,
+  node: JsonNode,
+  diagnostics: Diagnostic[],
+): Partial<TerminalSettings> {
+  const terminal: Partial<TerminalSettings> = {};
+  if (node.kind !== "object" || !node.properties) {
+    diagnostics.push(
+      makeDiagnostic(
+        text,
+        "error",
+        `"terminal" must be an object, not ${kindName(node)}`,
+        node.start,
+        node.end,
+      ),
+    );
+    return terminal;
+  }
+  for (const property of node.properties) {
+    const value = property.value;
+    switch (property.key) {
+      case "shell": {
+        if (value.kind !== "string") {
+          diagnostics.push(
+            makeDiagnostic(
+              text,
+              "error",
+              '"shell" must be a string path, or "" for the default shell',
+              value.start,
+              value.end,
+            ),
+          );
+          break;
+        }
+        const problem = shellTextProblem("shell", value.value as string);
+        if (problem) {
+          diagnostics.push(
+            makeDiagnostic(text, "error", problem, value.start, value.end),
+          );
+        } else {
+          terminal.shell = value.value as string;
+        }
+        break;
+      }
+      case "args": {
+        if (value.kind !== "array" || !value.items) {
+          diagnostics.push(
+            makeDiagnostic(
+              text,
+              "error",
+              '"args" must be an array of strings',
+              value.start,
+              value.end,
+            ),
+          );
+          break;
+        }
+        if (value.items.length > TERMINAL_LIMITS.maxArgs) {
+          diagnostics.push(
+            makeDiagnostic(
+              text,
+              "error",
+              `"args" takes at most ${TERMINAL_LIMITS.maxArgs} arguments`,
+              value.start,
+              value.end,
+            ),
+          );
+          break;
+        }
+        const args: string[] = [];
+        let usable = true;
+        for (const item of value.items) {
+          if (item.kind !== "string") {
+            diagnostics.push(
+              makeDiagnostic(
+                text,
+                "error",
+                "Each shell argument must be a string",
+                item.start,
+                item.end,
+              ),
+            );
+            usable = false;
+            continue;
+          }
+          const problem = shellTextProblem("args", item.value as string);
+          if (problem) {
+            diagnostics.push(
+              makeDiagnostic(text, "error", problem, item.start, item.end),
+            );
+            usable = false;
+            continue;
+          }
+          args.push(item.value as string);
+        }
+        if (usable) terminal.args = args;
+        break;
+      }
+      case "scrollback": {
+        if (
+          value.kind !== "number" ||
+          !Number.isInteger(value.value) ||
+          (value.value as number) < 0 ||
+          (value.value as number) > TERMINAL_LIMITS.maxScrollback
+        ) {
+          diagnostics.push(
+            makeDiagnostic(
+              text,
+              "error",
+              `"scrollback" must be an integer from 0 to ${TERMINAL_LIMITS.maxScrollback}`,
+              value.start,
+              value.end,
+            ),
+          );
+        } else {
+          terminal.scrollback = value.value as number;
+        }
+        break;
+      }
+      default: {
+        const suggestion = suggest(property.key, TERMINAL_FIELDS);
+        diagnostics.push(
+          makeDiagnostic(
+            text,
+            "error",
+            typoMessage("terminal setting", property.key, suggestion),
+            property.keyStart,
+            property.keyEnd,
+            suggestion,
+          ),
+        );
+      }
+    }
+  }
+  return terminal;
 }
 
 function validateKeyBindings(
@@ -398,6 +585,7 @@ export function parseSettings(text: string): ParsedSettings {
   if (!root) {
     return {
       editor: {},
+      terminal: {},
       keyBindings: [],
       diagnostics,
       validSyntax: diagnostics.length === 0,
@@ -413,9 +601,10 @@ export function parseSettings(text: string): ParsedSettings {
         root.end,
       ),
     );
-    return { editor: {}, keyBindings: [], diagnostics, validSyntax: true };
+    return { editor: {}, terminal: {}, keyBindings: [], diagnostics, validSyntax: true };
   }
   let editor: Partial<EditorSettings> = {};
+  let terminal: Partial<TerminalSettings> = {};
   let keyBindings: SettingsKeyBinding[] = [];
   for (const property of root.properties) {
     switch (property.key) {
@@ -436,6 +625,9 @@ export function parseSettings(text: string): ParsedSettings {
       case "editor":
         editor = validateEditor(text, property.value, diagnostics);
         break;
+      case "terminal":
+        terminal = validateTerminal(text, property.value, diagnostics);
+        break;
       case "keyBindings":
         keyBindings = validateKeyBindings(text, property.value, diagnostics);
         break;
@@ -455,7 +647,7 @@ export function parseSettings(text: string): ParsedSettings {
     }
   }
   diagnostics.sort((a, b) => a.start - b.start);
-  return { editor, keyBindings, diagnostics, validSyntax: true };
+  return { editor, terminal, keyBindings, diagnostics, validSyntax: true };
 }
 
 /* ---------------------------------------------------------------- */
@@ -476,6 +668,15 @@ export function mergeSettings(layers: readonly SettingsLayer[]): EffectiveSettin
     tabSize: "default",
     insertSpaces: "default",
   };
+  const terminal: TerminalSettings = {
+    ...DEFAULT_TERMINAL_SETTINGS,
+    args: [...DEFAULT_TERMINAL_SETTINGS.args],
+  };
+  const terminalSources: Record<keyof TerminalSettings, string> = {
+    shell: "default",
+    args: "default",
+    scrollback: "default",
+  };
   const byCommand = new Map<CommandId, KeyBinding>(
     DEFAULT_BINDINGS.map((binding) => [binding.command, { ...binding }]),
   );
@@ -490,6 +691,18 @@ export function mergeSettings(layers: readonly SettingsLayer[]): EffectiveSettin
     if (layer.settings.editor.insertSpaces !== undefined) {
       editor.insertSpaces = layer.settings.editor.insertSpaces;
       editorSources.insertSpaces = layer.source;
+    }
+    if (layer.settings.terminal.shell !== undefined) {
+      terminal.shell = layer.settings.terminal.shell;
+      terminalSources.shell = layer.source;
+    }
+    if (layer.settings.terminal.args !== undefined) {
+      terminal.args = [...layer.settings.terminal.args];
+      terminalSources.args = layer.source;
+    }
+    if (layer.settings.terminal.scrollback !== undefined) {
+      terminal.scrollback = layer.settings.terminal.scrollback;
+      terminalSources.scrollback = layer.source;
     }
     for (const entry of layer.settings.keyBindings) {
       const current = byCommand.get(entry.command);
@@ -506,6 +719,8 @@ export function mergeSettings(layers: readonly SettingsLayer[]): EffectiveSettin
   return {
     editor,
     editorSources,
+    terminal,
+    terminalSources,
     keyBindings: DEFAULT_BINDINGS.map(
       (binding) => byCommand.get(binding.command) ?? { ...binding },
     ),
@@ -617,6 +832,22 @@ export function setEditorSettingInText<K extends keyof EditorSettings>(
   return modifyText(text, ["editor", key], value);
 }
 
+/** Sets one `terminal.*` value in settings text, preserving comments. */
+export function setTerminalSettingInText<K extends keyof TerminalSettings>(
+  text: string,
+  key: K,
+  value: TerminalSettings[K],
+): string {
+  const root = parseForUpdate(text);
+  const terminalProperty = findProperty(root, "terminal");
+  if (terminalProperty && terminalProperty.value.kind !== "object") {
+    throw new Error(
+      '"terminal" is not an object; fix the file before using the Settings UI.',
+    );
+  }
+  return modifyText(text, ["terminal", key], value);
+}
+
 /* ---------------------------------------------------------------- */
 /* Paths                                                             */
 /* ---------------------------------------------------------------- */
@@ -659,6 +890,34 @@ export const SETTINGS_SCHEMA = {
           type: "boolean",
           default: DEFAULT_EDITOR_SETTINGS.insertSpaces,
           description: "Insert spaces instead of a tab character.",
+        },
+      },
+    },
+    terminal: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        shell: {
+          type: "string",
+          maxLength: TERMINAL_LIMITS.maxTextLength,
+          default: DEFAULT_TERMINAL_SETTINGS.shell,
+          description:
+            "Shell program to run, exactly as written. Empty selects the platform default: the user shell on Unix, PowerShell on Windows.",
+        },
+        args: {
+          type: "array",
+          maxItems: TERMINAL_LIMITS.maxArgs,
+          items: { type: "string", maxLength: TERMINAL_LIMITS.maxTextLength },
+          default: [],
+          description:
+            'Arguments passed to the shell, exactly as written. No flags are added implicitly; request a login shell explicitly, for example ["-l"].',
+        },
+        scrollback: {
+          type: "integer",
+          minimum: 0,
+          maximum: TERMINAL_LIMITS.maxScrollback,
+          default: DEFAULT_TERMINAL_SETTINGS.scrollback,
+          description: "Lines of terminal scrollback kept per session.",
         },
       },
     },

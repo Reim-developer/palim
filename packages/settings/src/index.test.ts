@@ -15,6 +15,7 @@ import {
   parseSettings,
   setEditorSettingInText,
   setKeyBindingInText,
+  setTerminalSettingInText,
 } from "./index";
 
 describe("parseSettings", () => {
@@ -256,5 +257,100 @@ describe("schema", () => {
     expect(isSettingsPath("C:\\work\\app\\.palim\\settings.json")).toBe(true);
     expect(isSettingsPath("/home/anh/settings.json")).toBe(false);
     expect(isSettingsPath("/home/anh/.palim/keybindings.json")).toBe(false);
+  });
+});
+
+describe("terminal settings", () => {
+  it("parses shell, args, and scrollback exactly as written", () => {
+    const parsed = parseSettings(`{
+      "terminal": { "shell": "/bin/zsh", "args": ["-l"], "scrollback": 2000 },
+    }`);
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.terminal).toEqual({
+      shell: "/bin/zsh",
+      args: ["-l"],
+      scrollback: 2000,
+    });
+  });
+
+  it("defaults to the platform shell with 5000 lines of scrollback", () => {
+    const effective = mergeSettings([]);
+    expect(effective.terminal).toEqual({ shell: "", args: [], scrollback: 5000 });
+    expect(effective.terminalSources).toEqual({
+      shell: "default",
+      args: "default",
+      scrollback: "default",
+    });
+  });
+
+  it("merges terminal layers with provenance", () => {
+    const user = parseSettings(
+      '{ "terminal": { "shell": "/bin/bash", "scrollback": 100 } }',
+    );
+    const workspace = parseSettings('{ "terminal": { "args": ["-l"] } }');
+    const effective = mergeSettings([
+      { source: "user", settings: user },
+      { source: "workspace", settings: workspace },
+    ]);
+    expect(effective.terminal).toEqual({
+      shell: "/bin/bash",
+      args: ["-l"],
+      scrollback: 100,
+    });
+    expect(effective.terminalSources).toEqual({
+      shell: "user",
+      args: "workspace",
+      scrollback: "user",
+    });
+  });
+
+  it("rejects unusable terminal values and keeps valid siblings", () => {
+    const parsed = parseSettings(`{
+      "terminal": {
+        "shell": 42,
+        "args": ["-l", 7],
+        "scrollback": 100001,
+        "shel": "/bin/zsh",
+      },
+      "editor": { "tabSize": 2 },
+    }`);
+    expect(parsed.terminal).toEqual({});
+    expect(parsed.editor).toEqual({ tabSize: 2 });
+    const messages = parsed.diagnostics.map((d) => d.message).join("\n");
+    expect(messages).toContain('"shell" must be a string');
+    expect(messages).toContain("Each shell argument must be a string");
+    expect(messages).toContain('"scrollback" must be an integer from 0 to 100000');
+    expect(messages).toContain('Did you mean "shell"');
+  });
+
+  it("rejects too many shell arguments and negative scrollback", () => {
+    const many = Array.from({ length: 33 }, () => '"x"').join(", ");
+    const parsed = parseSettings(
+      `{ "terminal": { "args": [${many}], "scrollback": -1 } }`,
+    );
+    expect(parsed.terminal).toEqual({});
+    expect(parsed.diagnostics.length).toBe(2);
+  });
+
+  it("accepts terminal key binding commands", () => {
+    const parsed = parseSettings(`{
+      "keyBindings": [
+        { "command": "toggleTerminal", "keys": "ctrl+\`" },
+        { "command": "newTerminal", "keys": "ctrl+alt+\`" },
+      ],
+    }`);
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.keyBindings).toEqual([
+      { command: "toggleTerminal", keys: "ctrl+`" },
+      { command: "newTerminal", keys: "ctrl+alt+`" },
+    ]);
+  });
+
+  it("sets terminal values in text, preserving comments", () => {
+    const next = setTerminalSettingInText(SETTINGS_TEMPLATE, "shell", "/bin/fish");
+    expect(next).toContain("// Palim settings");
+    expect(parseSettings(next).terminal.shell).toBe("/bin/fish");
+    const created = setTerminalSettingInText('{ "editor": { "tabSize": 2 } }', "scrollback", 0);
+    expect(parseSettings(created).terminal.scrollback).toBe(0);
   });
 });

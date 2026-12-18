@@ -25,6 +25,8 @@ export type {
 } from "./jsonc";
 export {
   DEFAULT_EDITOR_SETTINGS,
+  DEFAULT_TERMINAL_SETTINGS,
+  TERMINAL_LIMITS,
   SETTINGS_SCHEMA,
   SETTINGS_TEMPLATE,
   clearKeyBindingsInText,
@@ -32,6 +34,7 @@ export {
   mergeSettings,
   parseSettings,
   setEditorSettingInText,
+  setTerminalSettingInText,
   setKeyBindingInText,
   suggest,
 } from "./settings";
@@ -42,4 +45,5 @@ export type {
   SettingsKeyBinding,
   SettingsLayer,
   SettingsScope,
+  TerminalSettings,
 } from "./settings";

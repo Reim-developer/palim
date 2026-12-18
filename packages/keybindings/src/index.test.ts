@@ -260,3 +260,18 @@ describe("validateKeys", () => {
     expect(validateKeys("a b c d")).toContain("at most three");
   });
 });
+
+describe("terminal bindings", () => {
+  it("binds toggle and new terminal to backtick chords", () => {
+    const toggle = DEFAULT_BINDINGS.find((b) => b.command === "toggleTerminal");
+    const create = DEFAULT_BINDINGS.find((b) => b.command === "newTerminal");
+    expect(toggle).toMatchObject({ keys: "ctrl+`", scope: "global" });
+    expect(create).toMatchObject({ keys: "ctrl+alt+`", scope: "global" });
+    expect(validateKeys("ctrl+`")).toBeNull();
+    expect(eventToKeys(event({ key: "`", ctrlKey: true }))).toBe("ctrl+`");
+    expect(eventToKeys(event({ key: "`", ctrlKey: true, altKey: true }))).toBe(
+      "ctrl+alt+`",
+    );
+    expect(formatKeys("ctrl+`")).toBe("Ctrl+`");
+  });
+});

@@ -58,6 +58,8 @@ export type CommandId =
   | "focusGroup3"
   | "closeGroup"
   | "settings"
+  | "toggleTerminal"
+  | "newTerminal"
   | "panelFiles"
   | "panelSearch"
   | "panelLayers"
@@ -139,6 +141,8 @@ export const COMMAND_IDS: readonly CommandId[] = [
   "focusGroup3",
   "closeGroup",
   "settings",
+  "toggleTerminal",
+  "newTerminal",
   "panelFiles",
   "panelSearch",
   "panelLayers",
@@ -198,6 +202,8 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
   { command: "focusGroup3", label: "Focus editor group 3", keys: "ctrl+3", scope: "global" },
   { command: "closeGroup", label: "Close editor group", keys: "ctrl+alt+w", scope: "global" },
   { command: "settings", label: "Settings", keys: "ctrl+,", scope: "global" },
+  { command: "toggleTerminal", label: "Toggle terminal", keys: "ctrl+`", scope: "global" },
+  { command: "newTerminal", label: "New terminal", keys: "ctrl+alt+`", scope: "global" },
   { command: "normalMode", label: "Normal mode", keys: "escape", scope: "global" },
   { command: "panelFiles", label: "Files panel", keys: "space e", scope: "normal" },
   { command: "panelSearch", label: "Search panel", keys: "space s", scope: "normal" },
