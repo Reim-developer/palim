@@ -8,10 +8,8 @@ use palim_core::Document;
 
 #[test]
 fn rename_keeps_dirty_state_and_recovery() {
-    let directory =
-        std::env::temp_dir().join(format!("palim-regression-005-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir_all(&directory).unwrap();
+    let _temp_guard_7 = tempfile::tempdir().unwrap();
+    let directory = _temp_guard_7.path().to_path_buf();
     let old = directory.join("old.txt");
     let new = directory.join("new.txt");
     fs::write(&old, "hello").unwrap();
@@ -35,5 +33,4 @@ fn rename_keeps_dirty_state_and_recovery() {
     assert_eq!(document.table().text().unwrap(), "hello world");
     assert!(document.is_dirty());
     assert!(document.recovery().transactions > 0);
-    let _ = fs::remove_dir_all(&directory);
 }

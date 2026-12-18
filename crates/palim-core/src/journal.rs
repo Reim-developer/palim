@@ -401,13 +401,15 @@ impl Journal {
 mod tests {
     use super::*;
 
-    fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("palim-journal-test-{}-{name}", std::process::id()))
+    fn temp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let path = guard.path().join(name);
+        (guard, path)
     }
 
     #[test]
     fn append_and_replay_round_trip() {
-        let path = temp_path("round-trip");
+        let (_temp_guard_115, path) = temp_path("round-trip");
         let _ = std::fs::remove_file(&path);
         let base = BaseFingerprint::of_text(0, b"", b"", "UTF-8");
         let mut journal = Journal::open(&path, &base).unwrap();
@@ -432,7 +434,7 @@ mod tests {
 
     #[test]
     fn torn_tail_is_ignored() {
-        let path = temp_path("torn");
+        let (_temp_guard_116, path) = temp_path("torn");
         let _ = std::fs::remove_file(&path);
         let base = BaseFingerprint::of_text(0, b"", b"", "UTF-8");
         let mut journal = Journal::open(&path, &base).unwrap();

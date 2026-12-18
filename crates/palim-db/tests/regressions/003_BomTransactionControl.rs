@@ -12,11 +12,9 @@ use std::path::PathBuf;
 
 use palim_db::{check_read_statement, check_write_statement, Writable};
 
-fn fixture(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-regression-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let directory = guard.path().to_path_buf();
     let path = directory.join("fixture.db");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -26,12 +24,12 @@ fn fixture(name: &str) -> PathBuf {
         )
         .unwrap();
     drop(connection);
-    path
+    (guard, path)
 }
 
 #[test]
 fn bom_cannot_smuggle_transaction_control() {
-    let path = fixture("bom");
+    let (_temp_guard_129, path) = fixture("bom");
     let mut session = Writable::open(&path).unwrap();
     for sql in [
         "\u{feff}BEGIN IMMEDIATE",
@@ -59,7 +57,7 @@ fn bom_cannot_smuggle_transaction_control() {
 
 #[test]
 fn trigger_bodies_hold_semicolons_but_nothing_more() {
-    let path = fixture("trigger");
+    let (_temp_guard_130, path) = fixture("trigger");
     let mut session = Writable::open(&path).unwrap();
     session
         .execute(

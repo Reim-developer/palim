@@ -6,11 +6,9 @@ use std::path::PathBuf;
 
 use palim_db::{DbError, Param, Viewer, Writable};
 
-fn fixture(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-write-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let directory = guard.path().to_path_buf();
     let path = directory.join("fixture.db");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -20,7 +18,7 @@ fn fixture(name: &str) -> PathBuf {
         )
         .unwrap();
     drop(connection);
-    path
+    (guard, path)
 }
 
 fn bodies(session: &Writable) -> Vec<String> {
@@ -38,7 +36,7 @@ fn bodies(session: &Writable) -> Vec<String> {
 
 #[test]
 fn autocommit_write_is_durable_and_reported() {
-    let path = fixture("autocommit");
+    let (_temp_guard_123, path) = fixture("autocommit");
     let mut session = Writable::open(&path).unwrap();
     let outcome = session
         .execute(
@@ -58,7 +56,7 @@ fn autocommit_write_is_durable_and_reported() {
 
 #[test]
 fn explicit_transaction_commits_and_rolls_back() {
-    let path = fixture("transaction");
+    let (_temp_guard_124, path) = fixture("transaction");
     let mut session = Writable::open(&path).unwrap();
     assert!(matches!(
         session.commit(),
@@ -84,7 +82,7 @@ fn explicit_transaction_commits_and_rolls_back() {
 
 #[test]
 fn dropping_an_open_transaction_rolls_it_back() {
-    let path = fixture("drop");
+    let (_temp_guard_125, path) = fixture("drop");
     {
         let mut session = Writable::open(&path).unwrap();
         session.begin().unwrap();
@@ -98,7 +96,7 @@ fn dropping_an_open_transaction_rolls_it_back() {
 
 #[test]
 fn refused_statement_classes_never_run() {
-    let path = fixture("refused");
+    let (_temp_guard_126, path) = fixture("refused");
     let mut session = Writable::open(&path).unwrap();
     for sql in [
         "BEGIN",
@@ -123,7 +121,7 @@ fn refused_statement_classes_never_run() {
 
 #[test]
 fn schema_writes_and_returning_work() {
-    let path = fixture("schema");
+    let (_temp_guard_127, path) = fixture("schema");
     let mut session = Writable::open(&path).unwrap();
     session
         .execute("CREATE TABLE tags (name TEXT PRIMARY KEY)", &[])
@@ -143,10 +141,8 @@ fn schema_writes_and_returning_work() {
 
 #[test]
 fn write_open_never_creates_a_file() {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-write-{}-missing", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let _temp_guard_11 = tempfile::tempdir().unwrap();
+    let directory = _temp_guard_11.path().to_path_buf();
     let path = directory.join("missing.db");
     assert!(Writable::open(&path).is_err());
     assert!(!path.exists());

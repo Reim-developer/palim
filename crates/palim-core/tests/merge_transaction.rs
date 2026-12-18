@@ -648,17 +648,15 @@ fn empty_transaction_is_a_verified_no_op() {
     assert_eq!(table.text().unwrap(), "abc");
 }
 
-fn temp_document(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("palim-merge-tx-test-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir_all(&directory).unwrap();
-    directory.join("note.txt")
+fn temp_document(_name: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let directory = guard.path().to_path_buf();
+    (guard, directory.join("note.txt"))
 }
 
 #[test]
 fn document_apply_verified_is_journaled_and_rejected_ones_are_not() {
-    let path = temp_document("journaled");
+    let (_temp_guard_117, path) = temp_document("journaled");
     fs::write(&path, "one two").unwrap();
     {
         let mut document = Document::open(&path).unwrap();
@@ -681,8 +679,8 @@ fn document_apply_verified_is_journaled_and_rejected_ones_are_not() {
 
 #[test]
 fn multi_document_transaction_validates_all_before_applying_any() {
-    let first_path = temp_document("multi-first");
-    let second_path = temp_document("multi-second");
+    let (_temp_guard_118, first_path) = temp_document("multi-first");
+    let (_temp_guard_119, second_path) = temp_document("multi-second");
     fs::write(&first_path, "alpha").unwrap();
     fs::write(&second_path, "beta").unwrap();
     let mut first = Document::open(&first_path).unwrap();
@@ -734,7 +732,7 @@ fn multi_document_transaction_validates_all_before_applying_any() {
 
 #[test]
 fn multi_document_plan_shape_errors() {
-    let path = temp_document("multi-shape");
+    let (_temp_guard_120, path) = temp_document("multi-shape");
     fs::write(&path, "alpha").unwrap();
     let mut document = Document::open(&path).unwrap();
     let plan = |id: &str| DocumentPlan {
@@ -751,7 +749,7 @@ fn multi_document_plan_shape_errors() {
         missing.apply(&mut [("a", &mut document)]),
         Err(TransactionError::MissingDocument(_))
     ));
-    let other_path = temp_document("multi-shape-other");
+    let (_temp_guard_121, other_path) = temp_document("multi-shape-other");
     fs::write(&other_path, "alpha").unwrap();
     let mut other = Document::open(&other_path).unwrap();
     let single = MultiDocumentTransaction::new(vec![plan("a")]);

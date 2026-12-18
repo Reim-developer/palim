@@ -17,13 +17,12 @@ fn server_available(env_override: &str, binary: &str) -> bool {
 }
 
 /// Scratch project root for one server scenario.
-fn scratch_root(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("palim-lsp-test-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+fn scratch_root(_tag: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let root = guard.path().to_path_buf();
     std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
     std::fs::write(root.join("package.json"), "{ \"name\": \"demo\" }").unwrap();
-    root
+    (guard, root)
 }
 
 /// Whether the live gate must run: CI sets
@@ -53,7 +52,7 @@ fn real_pyright_answers() {
         eprintln!("skipping real_pyright_answers: pyright-langserver not found");
         return;
     }
-    let root = scratch_root("pyright");
+    let (_temp_guard_150, root) = scratch_root("pyright");
     let manager = LspManager::default();
     let python_path = root.join("main.py");
     let python_text = "def greet(name: str) -> str:\n    return f\"hi {name}\"\n\n\nmessage = greet(\"palim\")\nbad = undefined_name\nxs = [1, 2]\nxs.\n";
@@ -139,8 +138,6 @@ fn real_pyright_answers() {
         completion.iter().any(|item| item.label == "append"),
         "pyright completion missing append"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Real vtsls round trip, with the same discovery rule as
@@ -156,7 +153,7 @@ fn real_vtsls_answers() {
         eprintln!("skipping real_vtsls_answers: vtsls not found");
         return;
     }
-    let root = scratch_root("vtsls");
+    let (_temp_guard_151, root) = scratch_root("vtsls");
     let manager = LspManager::default();
     let ts_path = root.join("main.ts");
     let ts_text = "function greet(name: string): string {\n  return `hi ${name}`;\n}\nconst message: number = greet(\"palim\");\nconst xs = [1, 2];\nxs.\n";
@@ -275,5 +272,4 @@ fn real_vtsls_answers() {
             "vtsls resolved action has no edit or command"
         );
     }
-    let _ = std::fs::remove_dir_all(&root);
 }

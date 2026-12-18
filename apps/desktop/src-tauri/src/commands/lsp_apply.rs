@@ -287,15 +287,14 @@ mod containment_tests {
     use super::*;
     use crate::lsp::{LspFileEdits, LspTextEdit};
 
-    fn fixture(name: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("palim-lsp-apply-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().to_path_buf();
         std::fs::create_dir_all(root.join("workspace")).unwrap();
         std::fs::create_dir_all(root.join("outside")).unwrap();
         std::fs::write(root.join("workspace").join("a.py"), "old = 1\n").unwrap();
         std::fs::write(root.join("outside").join("b.py"), "old = 2\n").unwrap();
-        root
+        (guard, root)
     }
 
     fn edit_for(path: &Path, expected_version: Option<i64>) -> LspWorkspaceEdit {
@@ -316,7 +315,7 @@ mod containment_tests {
 
     #[test]
     fn outside_workspace_closed_file_is_refused_untouched() {
-        let root = fixture("outside");
+        let (_temp_guard_141, root) = fixture("outside");
         let state = EditorState::default();
         let target = root.join("outside").join("b.py");
         let outcome = apply_workspace_edit(
@@ -331,12 +330,11 @@ mod containment_tests {
          * documents may be edited. */
         assert!(apply_workspace_edit(&state, None, &edit_for(&target, None)).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old = 2\n");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn inside_workspace_closed_file_applies_and_saves() {
-        let root = fixture("inside");
+        let (_temp_guard_142, root) = fixture("inside");
         let state = EditorState::default();
         let target = root.join("workspace").join("a.py");
         let outcome = apply_workspace_edit(
@@ -347,12 +345,11 @@ mod containment_tests {
         .unwrap();
         assert_eq!(outcome.summary.saved_files, 1);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new = 1\n");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn open_document_outside_workspace_applies_dirty() {
-        let root = fixture("open-outside");
+        let (_temp_guard_143, root) = fixture("open-outside");
         let state = EditorState::default();
         let target = root.join("outside").join("b.py");
         let id = {
@@ -369,13 +366,12 @@ mod containment_tests {
         assert_eq!(outcome.summary.saved_files, 0);
         /* Open edits stay dirty; disk is untouched. */
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old = 2\n");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn symlink_escaping_workspace_is_refused() {
-        let root = fixture("symlink");
+        let (_temp_guard_144, root) = fixture("symlink");
         let link = root.join("workspace").join("link.py");
         std::os::unix::fs::symlink(root.join("outside").join("b.py"), &link).unwrap();
         let state = EditorState::default();
@@ -392,12 +388,11 @@ mod containment_tests {
             std::fs::read_to_string(root.join("outside").join("b.py")).unwrap(),
             "old = 2\n"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn stale_expected_version_is_refused_current_one_passes() {
-        let root = fixture("version");
+        let (_temp_guard_145, root) = fixture("version");
         let target = root.join("workspace").join("a.py");
         let documents = Documents::default();
         let workspace = root.join("workspace");
@@ -432,6 +427,5 @@ mod containment_tests {
             &|_| None,
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -73,9 +73,8 @@ fn unsolicited_apply_edit_is_refused_and_solicited_one_applies() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let root = std::env::temp_dir().join(format!("palim-lsp-fake-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _temp_guard_22 = tempfile::tempdir().unwrap();
+    let root = _temp_guard_22.path().to_path_buf();
     let marker = root.join("applied.txt");
     let script = root.join("fake-server.py");
     std::fs::write(&script, fake_server_script(&root, &marker)).unwrap();
@@ -134,5 +133,4 @@ fn unsolicited_apply_edit_is_refused_and_solicited_one_applies() {
         started.elapsed()
     );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "False\nTrue\n");
-    let _ = std::fs::remove_dir_all(&root);
 }

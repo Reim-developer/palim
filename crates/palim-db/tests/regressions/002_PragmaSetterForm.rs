@@ -8,23 +8,21 @@ use std::path::PathBuf;
 
 use palim_db::Viewer;
 
-fn fixture(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-regression-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let directory = guard.path().to_path_buf();
     let path = directory.join("fixture.db");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);")
         .unwrap();
     drop(connection);
-    path
+    (guard, path)
 }
 
 #[test]
 fn pragma_setter_form_is_denied() {
-    let path = fixture("pragma");
+    let (_temp_guard_128, path) = fixture("pragma");
     let before = std::fs::read(&path).unwrap();
     let viewer = Viewer::open(&path).unwrap();
     for sql in [

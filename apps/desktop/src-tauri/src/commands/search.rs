@@ -629,10 +629,9 @@ pub async fn search_folder(
 mod folder_search_tests {
     use super::*;
 
-    fn fixture(name: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("palim-folder-search-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().to_path_buf();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
             root.join("src").join("main.rs"),
@@ -653,12 +652,12 @@ mod folder_search_tests {
             "needle journal\n",
         )
         .unwrap();
-        root
+        (guard, root)
     }
 
     #[test]
     fn search_respects_ignore_rules_and_skips_binary() {
-        let root = fixture("ignore");
+        let (_temp_guard_135, root) = fixture("ignore");
         let result = search_folder_at(&root, "needle", false, false, &[]).unwrap();
         assert_eq!(result.total, 5);
         assert_eq!(result.files, 3);
@@ -682,22 +681,20 @@ mod folder_search_tests {
         assert_eq!((first.line, first.column), (1, 8));
         assert_eq!(first.preview, "let needle = 1;");
         assert_eq!(first.preview_column, 4);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn case_and_whole_word_narrow_matches() {
-        let root = fixture("options");
+        let (_temp_guard_136, root) = fixture("options");
         let sensitive = search_folder_at(&root, "needle", true, false, &[]).unwrap();
         assert_eq!(sensitive.total, 4);
         let whole = search_folder_at(&root, "needle", false, true, &[]).unwrap();
         assert_eq!(whole.total, 4);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn utf16_files_are_searched_as_text() {
-        let root = fixture("utf16");
+        let (_temp_guard_137, root) = fixture("utf16");
         let text = "first\nsecond needle\n";
         let mut bytes = vec![0xff, 0xfe];
         for unit in text.encode_utf16() {
@@ -712,12 +709,11 @@ mod folder_search_tests {
             .unwrap();
         assert_eq!((wide.line, wide.column), (1, 7));
         assert_eq!(wide.preview, "second needle");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn dirty_override_replaces_disk_content() {
-        let root = fixture("override");
+        let (_temp_guard_138, root) = fixture("override");
         let path = root.join("notes.md");
         let overrides = vec![(path, "unsaved needle\n".to_owned())];
         let result = search_folder_at(&root, "needle", false, false, &overrides).unwrap();
@@ -730,25 +726,22 @@ mod folder_search_tests {
             .matches
             .iter()
             .any(|found| found.preview.contains("plural")));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn subfolder_root_searches_only_that_tree() {
-        let root = fixture("subfolder");
+        let (_temp_guard_139, root) = fixture("subfolder");
         let result = search_folder_at(&root.join("src"), "needle", false, false, &[]).unwrap();
         assert_eq!(result.total, 2);
         assert_eq!(result.files, 1);
         assert_eq!(result.matches[0].relative_path, "main.rs");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn empty_query_and_missing_root() {
-        let root = fixture("empty");
+        let (_temp_guard_140, root) = fixture("empty");
         let result = search_folder_at(&root, "", false, false, &[]).unwrap();
         assert_eq!(result.total, 0);
         assert!(search_folder_at(&root.join("notes.md"), "x", false, false, &[]).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

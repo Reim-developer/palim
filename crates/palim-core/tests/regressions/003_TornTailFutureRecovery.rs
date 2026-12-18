@@ -9,10 +9,8 @@ use palim_core::Document;
 
 #[test]
 fn edits_after_torn_tail_still_recover() {
-    let directory =
-        std::env::temp_dir().join(format!("palim-regression-003-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&directory);
-    fs::create_dir_all(&directory).unwrap();
+    let _temp_guard_5 = tempfile::tempdir().unwrap();
+    let directory = _temp_guard_5.path().to_path_buf();
     let path = directory.join("note.txt");
     fs::write(&path, "base").unwrap();
     {

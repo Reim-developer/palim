@@ -24,13 +24,11 @@ pub(crate) mod agent;
 pub(crate) mod merge;
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use palim_core::{AppliedTransaction, MergeOutcome, VerifiedTransaction};
 
 pub(super) use super::blocking;
-use super::file_name;
 use serde::Serialize;
 use tauri::State;
 
@@ -254,18 +252,18 @@ mod tests {
         text
     }
 
-    fn scratch_file(tag: &str, text: &str) -> String {
-        let path =
-            std::env::temp_dir().join(format!("palim-review-{tag}-{}.txt", std::process::id()));
+    fn scratch_file(_tag: &str, text: &str) -> (tempfile::TempDir, String) {
+        let guard = tempfile::tempdir().unwrap();
+        let path = guard.path().join("scratch.txt");
         std::fs::write(&path, text).unwrap();
-        path.display().to_string()
+        (guard, path.display().to_string())
     }
 
     #[test]
     fn merge_review_resolves_and_applies() {
         let (editor, id) = editor_with("one\nours\nthree\n");
-        let base = scratch_file("base", "one\ntwo\nthree\n");
-        let theirs = scratch_file("theirs", "one\ntheirs\nthree\n");
+        let (_temp_guard_146, base) = scratch_file("base", "one\ntwo\nthree\n");
+        let (_temp_guard_147, theirs) = scratch_file("theirs", "one\ntheirs\nthree\n");
         let state = ReviewState::default();
         let session = start_merge(&state, &editor, id, &base, &theirs, MergeUnitDto::Line).unwrap();
         assert_eq!(session.conflicts, 1);
@@ -279,8 +277,8 @@ mod tests {
     #[test]
     fn merge_apply_refuses_when_the_document_moved_on() {
         let (editor, id) = editor_with("one\nours\n");
-        let base = scratch_file("base2", "one\ntwo\n");
-        let theirs = scratch_file("theirs2", "one\ntheirs\n");
+        let (_temp_guard_148, base) = scratch_file("base2", "one\ntwo\n");
+        let (_temp_guard_149, theirs) = scratch_file("theirs2", "one\ntheirs\n");
         let state = ReviewState::default();
         let session = start_merge(&state, &editor, id, &base, &theirs, MergeUnitDto::Line).unwrap();
         {

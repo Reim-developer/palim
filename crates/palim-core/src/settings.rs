@@ -331,24 +331,15 @@ fn sync_directory(_parent: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_root(label: &str) -> PathBuf {
-        let root = env::temp_dir().join(format!(
-            "palim-settings-{label}-{}-{}",
-            process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        root
+    fn temp_root(_label: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().to_path_buf();
+        (guard, root)
     }
 
     #[test]
     fn workspace_path_searches_ancestors_then_falls_back() {
-        let root = temp_root("search");
+        let (_temp_guard_101, root) = temp_root("search");
         let nested = root.join("a").join("b");
         fs::create_dir_all(&nested).unwrap();
         let document = nested.join("note.md");
@@ -369,12 +360,11 @@ mod tests {
             ancestor,
             "a settings file hint resolves to itself"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn write_creates_directories_and_replaces_atomically() {
-        let root = temp_root("write");
+        let (_temp_guard_102, root) = temp_root("write");
         let document = root.join("src").join("main.rs");
         fs::create_dir_all(document.parent().unwrap()).unwrap();
 
@@ -406,24 +396,22 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "no temporary file survives");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn ensure_writes_the_template_once() {
-        let root = temp_root("ensure");
+        let (_temp_guard_103, root) = temp_root("ensure");
         let document = root.join("note.md");
         let created = ensure_settings(SettingsScope::Workspace, Some(&document)).unwrap();
         assert_eq!(created.text, SETTINGS_TEMPLATE);
         fs::write(&created.path, "{ \"editor\": {} }\n").unwrap();
         let again = ensure_settings(SettingsScope::Workspace, Some(&document)).unwrap();
         assert_eq!(again.text, "{ \"editor\": {} }\n");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn load_recovers_unsaved_journaled_edits() {
-        let root = temp_root("recover");
+        let (_temp_guard_104, root) = temp_root("recover");
         let document = root.join("note.md");
         let written = write_settings(SettingsScope::Workspace, "{}\n", Some(&document)).unwrap();
         /* Edit the settings document without saving: the journal
@@ -435,7 +423,6 @@ mod tests {
 
         let files = load_settings(Some(&document)).unwrap();
         assert_eq!(files.workspace.text, "{ \"keyBindings\": []}\n");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

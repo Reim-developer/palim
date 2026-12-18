@@ -35,9 +35,8 @@ fn session_runs_commands_and_reports_exit() {
 #[cfg(unix)]
 #[test]
 fn session_starts_in_the_requested_folder() {
-    let directory = std::env::temp_dir().join(format!("palim-terminal-cwd-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let _temp_guard_23 = tempfile::tempdir().unwrap();
+    let directory = _temp_guard_23.path().to_path_buf();
     let manager = TerminalManager::default();
     let (sink, receiver) = collect_sink();
     let info = manager.spawn(&sh_request(&directory), sink).unwrap();
@@ -48,7 +47,6 @@ fn session_starts_in_the_requested_folder() {
     let expected = directory.canonicalize().unwrap().display().to_string();
     assert!(output.contains(&expected), "output: {output}");
     manager.close(info.id).unwrap();
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[cfg(unix)]

@@ -242,9 +242,8 @@ fn location_targets_must_be_regular_files() {
 
 #[test]
 fn location_cache_reads_only_needed_lines() {
-    let root = std::env::temp_dir().join(format!("palim-lsp-lines-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _temp_guard_19 = tempfile::tempdir().unwrap();
+    let root = _temp_guard_19.path().to_path_buf();
     let path = root.join("target.py");
     let big = "a".repeat(1_000_000);
     std::fs::write(&path, format!("{big}\nx\u{1F600}y\n{big}\n")).unwrap();
@@ -295,7 +294,6 @@ fn location_cache_reads_only_needed_lines() {
         &mut scan_budget,
     );
     assert!(cache.is_empty());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -304,9 +302,8 @@ fn location_cache_caps_total_bytes_across_files() {
      * the first fits the 4 MiB total cache budget and
      * converts its column, the rest keep raw columns
      * instead of multiplying the cache per file. */
-    let root = std::env::temp_dir().join(format!("palim-lsp-total-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _temp_guard_20 = tempfile::tempdir().unwrap();
+    let root = _temp_guard_20.path().to_path_buf();
     let line = "\u{1F600}".repeat(600_000);
     let mut items = Vec::new();
     for index in 0..3 {
@@ -323,7 +320,6 @@ fn location_cache_caps_total_bytes_across_files() {
     let locations = normalize_locations(&Value::Array(items), None);
     let columns: Vec<usize> = locations.iter().map(|location| location.column).collect();
     assert_eq!(columns, [600_000, 1_200_000, 1_200_000]);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

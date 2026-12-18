@@ -8,11 +8,9 @@ use std::path::PathBuf;
 
 use palim_db::{Cell, Viewer, MAX_PAGE_BYTES};
 
-fn fixture(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-regression-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let directory = guard.path().to_path_buf();
     let path = directory.join("fixture.db");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -35,12 +33,13 @@ fn fixture(name: &str) -> PathBuf {
             .unwrap();
     }
     drop(connection);
-    path
+    (guard, path)
 }
 
 #[test]
 fn wide_page_stops_at_the_byte_budget_and_says_so() {
-    let viewer = Viewer::open(&fixture("budget")).unwrap();
+    let (_temp_guard_207, _fixture_path_207) = fixture("budget");
+    let viewer = Viewer::open(&_fixture_path_207).unwrap();
     // Eight 8,000-byte previews per row: 200 rows would
     // materialize about 12.8 MB, past the 8 MiB budget.
     let page = viewer
@@ -84,7 +83,8 @@ fn wide_page_stops_at_the_byte_budget_and_says_so() {
 
 #[test]
 fn table_page_reports_byte_truncation() {
-    let viewer = Viewer::open(&fixture("table-budget")).unwrap();
+    let (_temp_guard_208, _fixture_path_208) = fixture("table-budget");
+    let viewer = Viewer::open(&_fixture_path_208).unwrap();
     let page = viewer.table_page("wide8", 0, 1_000).unwrap();
     assert!(page.truncated);
     assert!(page.has_more);
@@ -93,7 +93,8 @@ fn table_page_reports_byte_truncation() {
 
 #[test]
 fn ordinary_page_is_not_truncated() {
-    let viewer = Viewer::open(&fixture("ordinary")).unwrap();
+    let (_temp_guard_209, _fixture_path_209) = fixture("ordinary");
+    let viewer = Viewer::open(&_fixture_path_209).unwrap();
     let page = viewer.table_page("wide", 0, 10).unwrap();
     assert_eq!(page.rows.len(), 10);
     assert!(page.has_more);

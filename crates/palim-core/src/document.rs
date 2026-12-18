@@ -799,17 +799,15 @@ fn sync_directory(directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_document(name: &str) -> PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("palim-document-test-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).unwrap();
-        directory.join("note.txt")
+    fn temp_document(_name: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let directory = guard.path().to_path_buf();
+        (guard, directory.join("note.txt"))
     }
 
     #[test]
     fn unsaved_edits_survive_reopen() {
-        let path = temp_document("recover");
+        let (_temp_guard_105, path) = temp_document("recover");
         fs::write(&path, "hello").unwrap();
         {
             let mut document = Document::open(&path).unwrap();
@@ -833,7 +831,7 @@ mod tests {
 
     #[test]
     fn utf16_file_opens_edits_and_saves_as_utf16() {
-        let path = temp_document("utf16");
+        let (_temp_guard_106, path) = temp_document("utf16");
         fs::write(&path, TextEncoding::Utf16Le.encode("chào").unwrap()).unwrap();
         let mut document = Document::open(&path).unwrap();
         assert_eq!(document.encoding(), TextEncoding::Utf16Le);
@@ -848,7 +846,7 @@ mod tests {
 
     #[test]
     fn legacy_bytes_fall_back_and_reopen_reinterprets() {
-        let path = temp_document("legacy");
+        let (_temp_guard_107, path) = temp_document("legacy");
         // "tiếng" in Windows-1258 is not valid UTF-8.
         let bytes = TextEncoding::Windows1258.encode("tiếng Việt").unwrap();
         fs::write(&path, &bytes).unwrap();
@@ -863,7 +861,7 @@ mod tests {
 
     #[test]
     fn convert_encoding_and_line_ending_on_save() {
-        let path = temp_document("convert");
+        let (_temp_guard_108, path) = temp_document("convert");
         fs::write(&path, "one\ntwo\n").unwrap();
         let mut document = Document::open(&path).unwrap();
         assert_eq!(document.line_ending(), LineEnding::Lf);
@@ -881,7 +879,7 @@ mod tests {
 
     #[test]
     fn replace_all_is_one_undo_step() {
-        let path = temp_document("replace");
+        let (_temp_guard_109, path) = temp_document("replace");
         fs::write(&path, "cat cat cat").unwrap();
         let mut document = Document::open(&path).unwrap();
         assert_eq!(document.replace_all("cat", "dog").unwrap(), 3);
@@ -892,7 +890,7 @@ mod tests {
 
     #[test]
     fn undo_is_journaled_and_recovered() {
-        let path = temp_document("undo");
+        let (_temp_guard_110, path) = temp_document("undo");
         fs::write(&path, "abc").unwrap();
         {
             let mut document = Document::open(&path).unwrap();
@@ -905,7 +903,7 @@ mod tests {
 
     #[test]
     fn untitled_document_saves_as_and_starts_journaling() {
-        let path = temp_document("untitled");
+        let (_temp_guard_111, path) = temp_document("untitled");
         let mut document = Document::untitled();
         assert!(document.is_untitled());
         assert_eq!(document.path(), None);
@@ -927,7 +925,7 @@ mod tests {
 
     #[test]
     fn save_as_clears_old_and_stale_target_journals() {
-        let source = temp_document("save-as-source");
+        let (_temp_guard_112, source) = temp_document("save-as-source");
         let target = source.with_file_name("target.txt");
         fs::write(&source, "one").unwrap();
         fs::write(&target, "old").unwrap();
@@ -953,7 +951,7 @@ mod tests {
     #[test]
     fn tail_poll_folds_appends_and_rejects_rewrites() {
         use std::io::Write as _;
-        let path = temp_document("tail");
+        let (_temp_guard_113, path) = temp_document("tail");
         fs::write(&path, "one\ntwo\n").unwrap();
         let mut document = Document::open(&path).unwrap();
         assert_eq!(
@@ -998,7 +996,7 @@ mod tests {
 
     #[test]
     fn discard_journal_drops_unsaved_recovery() {
-        let path = temp_document("discard");
+        let (_temp_guard_114, path) = temp_document("discard");
         fs::write(&path, "kept").unwrap();
         {
             let mut document = Document::open(&path).unwrap();

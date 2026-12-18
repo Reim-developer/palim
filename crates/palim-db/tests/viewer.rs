@@ -7,11 +7,9 @@ use std::time::Duration;
 
 use palim_db::{Cell, DbError, Param, Viewer};
 
-fn fixture(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+fn fixture(_name: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::tempdir().unwrap();
+    let directory = guard.path().to_path_buf();
     let path = directory.join("fixture.db");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -34,12 +32,13 @@ fn fixture(name: &str) -> PathBuf {
         .execute("INSERT INTO \"odd \"\"name\"\"\" VALUES ('quoted')", [])
         .unwrap();
     drop(connection);
-    path
+    (guard, path)
 }
 
 #[test]
 fn schema_lists_tables_views_indexes_and_columns() {
-    let viewer = Viewer::open(&fixture("schema")).unwrap();
+    let (_temp_guard_201, _fixture_path_201) = fixture("schema");
+    let viewer = Viewer::open(&_fixture_path_201).unwrap();
     let schema = viewer.schema().unwrap();
     let tables: Vec<&str> = schema.tables.iter().map(|t| t.name.as_str()).collect();
     assert!(tables.contains(&"notes"), "{tables:?}");
@@ -59,7 +58,8 @@ fn schema_lists_tables_views_indexes_and_columns() {
 
 #[test]
 fn table_pages_stream_without_loading_everything() {
-    let viewer = Viewer::open(&fixture("pages")).unwrap();
+    let (_temp_guard_202, _fixture_path_202) = fixture("pages");
+    let viewer = Viewer::open(&_fixture_path_202).unwrap();
     let first = viewer.table_page("notes", 0, 100).unwrap();
     assert_eq!(first.rows.len(), 100);
     assert!(first.has_more);
@@ -85,7 +85,8 @@ fn table_pages_stream_without_loading_everything() {
 
 #[test]
 fn query_binds_parameters_and_pages() {
-    let viewer = Viewer::open(&fixture("query")).unwrap();
+    let (_temp_guard_203, _fixture_path_203) = fixture("query");
+    let viewer = Viewer::open(&_fixture_path_203).unwrap();
     let page = viewer
         .query_page(
             "SELECT id, body FROM notes WHERE id > ?1 ORDER BY id",
@@ -114,7 +115,7 @@ fn query_binds_parameters_and_pages() {
 
 #[test]
 fn writes_and_escapes_are_rejected() {
-    let path = fixture("hostile");
+    let (_temp_guard_122, path) = fixture("hostile");
     let before = std::fs::read(&path).unwrap();
     let viewer = Viewer::open(&path).unwrap();
     for sql in [
@@ -151,7 +152,8 @@ fn writes_and_escapes_are_rejected() {
 
 #[test]
 fn unbounded_query_is_interrupted_by_the_budget() {
-    let viewer = Viewer::open_with_budget(&fixture("budget"), Duration::from_millis(200)).unwrap();
+    let (_temp_guard_204, _fixture_path_204) = fixture("budget");
+    let viewer = Viewer::open_with_budget(&_fixture_path_204, Duration::from_millis(200)).unwrap();
     let result = viewer.query_page(
         "WITH RECURSIVE spin(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM spin) \
          SELECT count(*) FROM spin",
@@ -166,10 +168,8 @@ fn unbounded_query_is_interrupted_by_the_budget() {
 
 #[test]
 fn non_database_files_are_rejected() {
-    let directory =
-        std::env::temp_dir().join(format!("palim-db-test-{}-plain", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let _temp_guard_9 = tempfile::tempdir().unwrap();
+    let directory = _temp_guard_9.path().to_path_buf();
     let text = directory.join("notes.txt");
     std::fs::write(&text, "hello, not a database").unwrap();
     assert!(matches!(Viewer::open(&text), Err(DbError::NotSqlite(_))));
@@ -188,7 +188,8 @@ fn non_database_files_are_rejected() {
 
 #[test]
 fn hostile_sql_never_panics() {
-    let viewer = Viewer::open(&fixture("fuzz")).unwrap();
+    let (_temp_guard_205, _fixture_path_205) = fixture("fuzz");
+    let viewer = Viewer::open(&_fixture_path_205).unwrap();
     // Deterministic pseudo-random statements from SQL fragments.
     let fragments = [
         "SELECT",
@@ -230,7 +231,8 @@ fn hostile_sql_never_panics() {
 
 #[test]
 fn in_statement_limit_cannot_exceed_the_page_cap() {
-    let viewer = Viewer::open(&fixture("cap")).unwrap();
+    let (_temp_guard_206, _fixture_path_206) = fixture("cap");
+    let viewer = Viewer::open(&_fixture_path_206).unwrap();
     let page = viewer
         .query_page("SELECT id FROM notes LIMIT 1000000", &[], 0, 10)
         .unwrap();

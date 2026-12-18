@@ -24,4 +24,5 @@ uuid = "1"
 webpki-roots = "1"
 
 [dev-dependencies]
+tempfile = "3"
 rusqlite = { version = "0.39", default-features = false, features = ["bundled"] }

@@ -1,30 +1,24 @@
 //! Backend tests against real temporary Git repositories.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::actions::{commit, stage, unstage};
 use super::diff::diff_with_limits;
 use super::status::status_with_limit;
 use super::{diff, status as read_status, validate_relative_path};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
 /// A real repository in a fresh temporary directory, with a
 /// local identity so commits work without global config.
 pub(super) struct Repo {
     pub(super) root: PathBuf,
+    /// Removes the repository when the test ends.
+    _guard: tempfile::TempDir,
 }
 
 impl Repo {
-    pub(super) fn new(name: &str) -> Self {
-        let unique = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!(
-            "palim-git-test-{}-{name}-{unique}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+    pub(super) fn new(_name: &str) -> Self {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().to_path_buf();
         let repository = git2::Repository::init(&root).unwrap();
         let mut config = repository.config().unwrap();
         config.set_str("user.name", "Palim Test").unwrap();
@@ -33,7 +27,10 @@ impl Repo {
             .unwrap();
         drop(config);
         drop(repository);
-        Self { root }
+        Self {
+            root,
+            _guard: guard,
+        }
     }
 
     pub(super) fn write(&self, relative: &str, text: &str) {
@@ -97,15 +94,13 @@ fn unborn_repository_reports_branch_and_untracked() {
 
 #[test]
 fn folder_outside_a_repository_is_a_plain_state() {
-    let root = std::env::temp_dir().join(format!("palim-git-test-{}-plain", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _temp_guard_25 = tempfile::tempdir().unwrap();
+    let root = _temp_guard_25.path().to_path_buf();
     /* The temp directory itself must not be inside a repository
      * for this to hold; if it ever is, the state is "ok" and the
      * test says so instead of passing silently. */
     let status = read_status(&root).unwrap();
     assert_eq!(status.state, "not-repository");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -426,10 +421,8 @@ fn long_diff_lines_are_shortened_visibly() {
 
 #[test]
 fn commit_without_identity_says_what_to_set() {
-    let root =
-        std::env::temp_dir().join(format!("palim-git-test-{}-no-identity", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let _temp_guard_26 = tempfile::tempdir().unwrap();
+    let root = _temp_guard_26.path().to_path_buf();
     let repository = git2::Repository::init(&root).unwrap();
     /* Isolate from any global identity on the test machine. */
     let mut config = repository.config().unwrap();
@@ -443,7 +436,6 @@ fn commit_without_identity_says_what_to_set() {
     if let Err(error) = commit(&root, "first") {
         assert!(error.contains("user.name"), "{error}");
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

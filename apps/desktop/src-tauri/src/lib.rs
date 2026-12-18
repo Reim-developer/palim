@@ -190,20 +190,18 @@ mod tests {
     use crate::state::*;
     use crate::webview::stat_parent_pid;
 
-    fn temp_file(name: &str, text: &str) -> PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("palim-shell-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
+    fn temp_file(_name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
+        let guard = tempfile::tempdir().unwrap();
+        let directory = guard.path().to_path_buf();
         let path = directory.join("note.txt");
         std::fs::write(&path, text).unwrap();
-        path
+        (guard, path)
     }
 
     #[test]
     fn documents_keep_tab_order_and_find_by_path() {
-        let first = temp_file("order-first", "one");
-        let second = temp_file("order-second", "two");
+        let (_temp_guard_131, first) = temp_file("order-first", "one");
+        let (_temp_guard_132, second) = temp_file("order-second", "two");
         let mut documents = Documents::default();
         let first_id = documents.insert(Document::open(&first).unwrap(), None);
         let untitled_id = documents.insert(Document::untitled(), Some("Untitled-1".to_owned()));
@@ -232,9 +230,8 @@ mod tests {
 
     #[test]
     fn directory_listing_is_one_level_directories_first() {
-        let root =
-            std::env::temp_dir().join(format!("palim-shell-test-{}-listing", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let _temp_guard_16 = tempfile::tempdir().unwrap();
+        let root = _temp_guard_16.path().to_path_buf();
         std::fs::create_dir_all(root.join("src").join("nested")).unwrap();
         std::fs::create_dir_all(root.join(".palim")).unwrap();
         std::fs::write(root.join("README.md"), "hi").unwrap();
@@ -254,7 +251,6 @@ mod tests {
         assert_eq!(capped.entries.len(), 2);
         assert!(capped.truncated);
         assert!(list_directory_at(&root.join("README.md"), 2000).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -292,8 +288,8 @@ mod tests {
 
     #[test]
     fn editing_one_document_leaves_the_other_alone() {
-        let first = temp_file("independent-first", "one");
-        let second = temp_file("independent-second", "two");
+        let (_temp_guard_133, first) = temp_file("independent-first", "one");
+        let (_temp_guard_134, second) = temp_file("independent-second", "two");
         let mut documents = Documents::default();
         let first_id = documents.insert(Document::open(&first).unwrap(), None);
         let second_id = documents.insert(Document::open(&second).unwrap(), None);
