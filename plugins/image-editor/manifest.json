@@ -1,0 +1,1 @@
+{"api":1,"capabilities":[],"entry":"image-editor.wasm","limits":{"fuel_per_call":50000000,"memory_bytes":16777216},"name":"image-editor","version":"0.1.0"}

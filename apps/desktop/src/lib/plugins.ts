@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { PluginValue } from "@palim/editor-core";
+import type { PluginSummary, PluginValue } from "@palim/editor-core";
 
 /* Pure rules for the Plugins panel: parsing scalar call
  * arguments. The backend validates types against the
@@ -37,4 +37,27 @@ export function parsePluginArgs(text: string): PluginValue[] {
 /** Display text for one returned plugin value. */
 export function pluginValueText(value: PluginValue): string {
   return String(value.value);
+}
+
+
+/** Export a plugin provides to edit images. */
+export const IMAGE_TRANSFORM_EXPORT = "transform_image";
+
+/** Installed, enabled plugins that can edit images. */
+export function imageEditorPlugins(
+  installed: PluginSummary[],
+): PluginSummary[] {
+  return installed.filter(
+    (plugin) =>
+      plugin.enabled && plugin.textExports.includes(IMAGE_TRANSFORM_EXPORT),
+  );
+}
+
+/** Default file name for an edited copy: the image name
+ * with its extension replaced by "-edited.png", because
+ * the edited copy is always PNG. */
+export function editedCopyName(name: string): string {
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  return `${stem}-edited.png`;
 }

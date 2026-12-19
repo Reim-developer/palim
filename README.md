@@ -25,6 +25,11 @@ crash restores unsaved changes.
   Windows-1252/1258, Shift_JIS, GBK, Big5, and EUC-KR, plus
   LF/CRLF conversion.
 - Image viewing with header, EXIF, and ICC information.
+  The bundled image-editor plugin in `plugins/image-editor`
+  adds grayscale, invert, brightness, and flip editing;
+  install it from the Plugins panel, preview the result,
+  and save it as a new PNG copy. The original file is
+  never overwritten.
 - A Git panel, a database panel for SQLite and PostgreSQL,
   WebAssembly plugins, a merge and agent transaction
   review panel, and an integrated terminal.

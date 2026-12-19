@@ -511,7 +511,18 @@ kbd {
 .image-sheet:not(.fit) { cursor: zoom-out; max-width: none; }
 .image-bar {
   flex: none; display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 4px 12px;
   padding: 4px 14px 8px; color: var(--ink-faint); font-size: 11.5px;
+}
+.image-edit { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+.image-edit-note { color: var(--ink-faint); padding: 0 4px; }
+.image-edit-select {
+  height: 26px; border-radius: 8px; color: var(--ink-muted);
+  background: var(--sheet); border: 1px solid var(--line); font-size: 11.5px;
+}
+.image-edit-error {
+  flex: none; margin: 0; padding: 4px 14px; color: var(--red);
+  font-size: 11.5px;
 }
 .image-zoom { display: flex; align-items: center; gap: 2px; }
 .image-zoom-label {

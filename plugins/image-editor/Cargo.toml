@@ -1,0 +1,23 @@
+[package]
+name = "palim-image-editor"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.88"
+description = "Image transform plugin for Palim"
+publish = false
+
+# A plugin is built for wasm32-unknown-unknown and loaded by
+# the desktop host; it is not part of the host workspace, so
+# host builds never compile it for the wrong target.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -177,6 +177,32 @@ impl PluginState {
             .ok_or_else(|| format!("plugin {name} is disabled"))
     }
 
+    /// Calls a byte-convention function on an enabled
+    /// plugin, with the same generation check as the
+    /// command calls: a disable that landed while the call
+    /// waited for the plugin lock wins. Log output is
+    /// drained so it cannot accumulate across image bands.
+    pub(crate) fn call_bytes(
+        &self,
+        id: u64,
+        function: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let (plugin, generation) = self.plugin(id)?;
+        let mut plugin = plugin
+            .lock()
+            .map_err(|_| "plugin is unavailable".to_owned())?;
+        if !self.still_enabled(id, generation) {
+            return Err("plugin was disabled before the call ran".to_owned());
+        }
+        let bytes = plugin
+            .call_bytes(function, input)
+            .map_err(|error| error.to_string())?;
+        plugin.take_log();
+        drop(plugin);
+        Ok(bytes)
+    }
+
     /// Whether `generation` is still the enabled instance
     /// for `id`. Checked after taking the plugin lock: a
     /// disable that landed while the call waited must win.

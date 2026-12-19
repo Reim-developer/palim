@@ -67,6 +67,9 @@ import type {
   ReviewList,
 } from "./types-review";
 import type {
+  ImageEditOperation,
+  ImageEditResult,
+  ImageEditSaved,
   PluginCallResult,
   PluginManifestInfo,
   PluginSummary,
@@ -436,6 +439,20 @@ export interface PluginBackend {
     fn: string,
     text: string,
   ): Promise<PluginTextResult>;
+  /** Apply a pixel operation to an image document through
+   * an installed plugin. Returns a preview; the file on
+   * disk is not touched. */
+  imageApplyPlugin(
+    documentId: number,
+    pluginId: number,
+    operation: ImageEditOperation,
+    amount: number,
+  ): Promise<ImageEditResult>;
+  /** Write the pending edited copy to a new PNG file.
+   * Refused for an existing file or a non-PNG name. */
+  imageSaveEdit(documentId: number, path: string): Promise<ImageEditSaved>;
+  /** Drop the pending edited preview. */
+  imageDiscardEdit(documentId: number): Promise<void>;
 }
 
 /** The facets the browser preview implements for real. */

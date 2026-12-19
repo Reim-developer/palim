@@ -4,6 +4,7 @@ pub mod database;
 pub mod documents;
 pub mod files;
 pub mod git;
+pub mod image_edit;
 pub mod lsp;
 pub mod lsp_apply;
 pub mod plugin;

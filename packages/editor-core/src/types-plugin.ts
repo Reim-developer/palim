@@ -46,3 +46,29 @@ export interface PluginTextResult {
   droppedLogMessages: number;
 }
 
+
+/** Pixel operations an image plugin can apply. The amount
+ * is the brightness delta, -255..255, and is ignored by
+ * the other operations. */
+export type ImageEditOperation =
+  | "grayscale"
+  | "invert"
+  | "brightness"
+  | "flip_horizontal"
+  | "flip_vertical";
+
+/** Edited image preview held by the desktop core until
+ * the user saves or discards it. Nothing is on disk yet. */
+export interface ImageEditResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  /** Size of the encoded PNG preview. */
+  bytes: number;
+}
+
+/** Where an edited copy was written. */
+export interface ImageEditSaved {
+  path: string;
+  bytes: number;
+}

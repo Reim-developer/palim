@@ -11,6 +11,9 @@
 
 import type {
   Backend,
+  ImageEditOperation,
+  ImageEditResult,
+  ImageEditSaved,
   PluginCallResult,
   PluginManifestInfo,
   PluginSummary,
@@ -55,6 +58,9 @@ type PluginBackend = Pick<
   | "pluginUninstall"
   | "pluginCall"
   | "pluginCallText"
+  | "imageApplyPlugin"
+  | "imageSaveEdit"
+  | "imageDiscardEdit"
 >;
 
 export function createPluginBackend(invoke: Invoke): PluginBackend {
@@ -120,6 +126,30 @@ export function createPluginBackend(invoke: Invoke): PluginBackend {
         log: dto.log,
         droppedLogMessages: dto.dropped_log_messages,
       };
+    },
+    async imageApplyPlugin(
+      documentId: number,
+      pluginId: number,
+      operation: ImageEditOperation,
+      amount: number,
+    ): Promise<ImageEditResult> {
+      const dto = await invoke<{
+        data_url: string;
+        width: number;
+        height: number;
+        bytes: number;
+      }>("image_apply_plugin", { documentId, pluginId, operation, amount });
+      return {
+        dataUrl: dto.data_url,
+        width: dto.width,
+        height: dto.height,
+        bytes: dto.bytes,
+      };
+    },
+    imageSaveEdit: (documentId: number, path: string) =>
+      invoke<ImageEditSaved>("image_save_edit", { documentId, path }),
+    async imageDiscardEdit(documentId: number): Promise<void> {
+      await invoke("image_discard_edit", { documentId });
     },
   };
 }

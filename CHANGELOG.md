@@ -2,6 +2,15 @@
 
 ## 0.1.0
 
+- Image editing through the bundled image-editor plugin
+  (`plugins/image-editor`): the desktop core decodes PNG,
+  JPEG, GIF, BMP, WebP, and ICO images, the sandboxed
+  plugin transforms RGBA bands (grayscale, invert,
+  brightness, flip horizontal and vertical), and the
+  result previews in the image viewer. Saving writes a
+  new PNG copy the user names; existing files and the
+  original are never overwritten. The plugin requests no
+  capabilities.
 - Piece-table engine over a memory-mapped original buffer.
 - Transactional undo and redo.
 - Durable write-ahead journal with crash recovery and torn-tail
