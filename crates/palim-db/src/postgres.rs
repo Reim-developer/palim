@@ -18,7 +18,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use fallible_iterator::FallibleIterator as _;
+/* RowIter implements the fallible-iterator version postgres
+ * itself depends on; taking the trait through its re-export
+ * keeps the two from drifting apart. */
+use postgres::fallible_iterator::FallibleIterator as _;
 use postgres::types::ToSql;
 use postgres::{Client, Config, NoTls};
 use serde::{Deserialize, Serialize};

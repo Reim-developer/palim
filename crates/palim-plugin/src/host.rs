@@ -12,10 +12,9 @@
 
 use std::time::Instant;
 
-use wasmi::core::ValType;
 use wasmi::{
-    Caller, Config, Engine, Extern, ExternType, Linker, Module, StackLimits, Store, StoreLimits,
-    StoreLimitsBuilder, Val,
+    Caller, CompilationMode, Config, Engine, Extern, ExternType, Linker, Module, Store,
+    StoreLimits, StoreLimitsBuilder, TrapCode, Val, ValType,
 };
 
 use crate::capability::{Capability, CapabilitySet};
@@ -146,8 +145,7 @@ impl Plugin {
         let mut linker = <Linker<HostState>>::new(&engine);
         define_capabilities(&mut linker, &manifest.capabilities)?;
         let instance = linker
-            .instantiate(&mut store, &module)
-            .and_then(|instance| instance.start(&mut store))
+            .instantiate_and_start(&mut store, &module)
             .map_err(|error| map_trap(&error))?;
 
         Ok(Self {
@@ -249,15 +247,23 @@ impl Plugin {
 fn engine_config() -> Config {
     let mut config = Config::default();
     config.consume_fuel(true);
+    /* Translate eagerly at load: wasmi 2 defaults to lazy
+     * translation, which charges translation fuel to whichever
+     * call first touches a function, making a call's fuel use
+     * depend on execution history. */
+    config.compilation_mode(CompilationMode::Eager);
     // One memory, 32-bit addressing, no SIMD or tail calls:
     // the smallest surface that runs ordinary extensions.
+    // Memory64 and SIMD are compiled out (their wasmi crate
+    // features are off), so no config switch exists for them.
     config.wasm_multi_memory(false);
-    config.wasm_memory64(false);
-    // SIMD is compiled out (the wasmi `simd` feature is off).
     config.wasm_tail_call(false);
-    if let Ok(stack) = StackLimits::new(512, 16_384, 256) {
-        config.set_stack_limits(stack);
-    }
+    /* Stack heights are bytes in wasmi 2; these preserve the
+     * previous caps of 512 initial and 16,384 maximum
+     * 8-byte value-stack slots, at the same recursion depth. */
+    config.set_max_stack_height(16_384 * 8);
+    config.set_min_stack_height(512 * 8);
+    config.set_max_recursion_depth(256);
     config
 }
 
@@ -444,7 +450,7 @@ fn charge_fuel(
 ) -> std::result::Result<(), wasmi::Error> {
     let remaining = caller.get_fuel()?;
     let Some(left) = remaining.checked_sub(cost) else {
-        return Err(wasmi::core::TrapCode::OutOfFuel.into());
+        return Err(TrapCode::OutOfFuel.into());
     };
     caller.set_fuel(left)
 }
@@ -505,7 +511,7 @@ fn host_log(
 }
 
 pub fn map_trap(error: &wasmi::Error) -> PluginError {
-    if error.as_trap_code() == Some(wasmi::core::TrapCode::OutOfFuel) {
+    if error.as_trap_code() == Some(TrapCode::OutOfFuel) {
         PluginError::FuelExhausted
     } else {
         PluginError::Trap(error.to_string())

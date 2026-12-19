@@ -5,8 +5,7 @@
 //! vector types are deliberately not part of the host ABI.
 
 use serde::{Deserialize, Serialize};
-use wasmi::core::ValType;
-use wasmi::Val;
+use wasmi::{Val, ValType};
 
 use crate::{PluginError, Result};
 

@@ -26,8 +26,7 @@
 //! host read past its memory. Text is UTF-8 in both
 //! directions and is validated, never lossy-converted.
 
-use wasmi::core::ValType;
-use wasmi::{Extern, Func, Memory, Val};
+use wasmi::{Extern, Func, Memory, Val, ValType};
 
 use crate::host::{map_trap, Plugin};
 use crate::policy::MAX_PLUGIN_BYTES;
