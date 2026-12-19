@@ -82,5 +82,8 @@ export function createDesktopOnlyFacets(): DesktopOnlyFacets {
     pluginUninstall: plugins,
     pluginCall: plugins,
     pluginCallText: plugins,
+    imageApplyPlugin: plugins,
+    imageSaveEdit: plugins,
+    imageDiscardEdit: plugins,
   };
 }

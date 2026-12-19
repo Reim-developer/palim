@@ -125,6 +125,9 @@ fn command_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send +
         commands::plugin::plugin_disable,
         commands::plugin::plugin_uninstall,
         commands::plugin::plugin_call_text,
+        commands::image_edit::image_apply_plugin,
+        commands::image_edit::image_save_edit,
+        commands::image_edit::image_discard_edit,
         commands::review::merge::merge_start,
         commands::review::merge::merge_apply,
         commands::review::merge::merge_discard,
@@ -164,6 +167,7 @@ pub fn run() {
         .manage(EditorState::default())
         .manage(commands::database::DatabaseState::default())
         .manage(commands::plugin::PluginState::default())
+        .manage(commands::image_edit::ImageEditState::default())
         .manage(commands::review::ReviewState::default())
         .invoke_handler(command_handler())
         .build(tauri::generate_context!())
