@@ -53,7 +53,7 @@ url = "2.5.9"
 # local paths; HTTPS remotes fail with libgit2's protocol
 # error instead of downgrading.
 [target.'cfg(target_os = "linux")'.dependencies]
-git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
+git2 = { version = "0.22.0", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
 
 # macOS has no system OpenSSL to link: vendoring it keeps the
 # shipped .app from depending on a Homebrew dylib the bundler
